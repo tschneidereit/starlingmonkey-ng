@@ -60,6 +60,8 @@ struct ServeContext {
     request_handling_mode: RequestHandlingMode,
     timeouts: ServeTimeouts,
     limits: ServeLimits,
+    /// Whether `--debug` is set.
+    debugging: bool,
 }
 
 impl ServeContext {
@@ -101,7 +103,8 @@ pub fn serve(config: RuntimeConfig, port: u16) -> Result<(), String> {
 /// Run the serve loop on `listener`: print the listener's address on stderr, evaluate the script
 /// (registering handlers), then accept and dispatch requests until `shutdown` resolves. Requests
 /// still in flight at that point are abandoned. A caller that shuts the server down this way, such
-/// as a test, lets the runtime drop cleanly.
+/// as a test, lets the runtime drop cleanly. If `config.debug` is set, this first registers the
+/// debugger's hooks with [`debugger::register_for_serve`].
 pub fn serve_with_shutdown(
     config: RuntimeConfig,
     listener: std::net::TcpListener,
@@ -109,6 +112,9 @@ pub fn serve_with_shutdown(
 ) -> Result<(), String> {
     config.validate_serve_timeouts()?;
     config.serve_limits.validate()?;
+    if config.debug.is_some() {
+        debugger::register_for_serve();
+    }
     // Isolated mode has no process-wide content script: the script belongs to each request's own
     // global, and every request evaluates it there. Evaluating it here as well would run it (and
     // its side effects) one extra time, in a global that never serves a request, so that mode
@@ -206,6 +212,18 @@ async fn run_server(
     let background_loop = background
         .as_mut()
         .map(|(invocation, _)| invocation.state().event_loop());
+    // SAFETY: `raw_cx` is valid for the server's life, and `in_default_realm` enters the default
+    // global's realm for every poll. An isolated request holds its own realm entered across
+    // awaits, so the realm current between polls is not always the default one.
+    let mut debugger = std::pin::pin!(config.debug.is_some().then(|| {
+        in_default_realm(&runtime, unsafe {
+            debugger::serve_while_running(
+                raw_cx,
+                debugger::RunningLoop::Debugger,
+                tokio::time::sleep,
+            )
+        })
+    }));
 
     // We clone rather than move the caller's handle. `server_realm` points into this runtime, and
     // a local holding the last reference would free the runtime on the way out ahead of
@@ -216,6 +234,7 @@ async fn run_server(
         request_handling_mode: dispatch,
         timeouts: ServeTimeouts::from_config(&config),
         limits: config.serve_limits,
+        debugging: config.debug.is_some(),
     };
     // Connections run concurrently on the single thread, interleaving at their loops' await
     // points. Isolated mode serializes instead, whatever `--max-connections` is set to: each
@@ -232,7 +251,8 @@ async fn run_server(
     let mut work: FuturesUnordered<BackgroundWork> = FuturesUnordered::new();
 
     // Each iteration races the shutdown signal, a new connection, the registered request work,
-    // an in-flight connection finishing and the script's background work, so all make progress.
+    // an in-flight connection finishing, the script's background work and the debugger, so all
+    // make progress.
     let mut in_flight = FuturesUnordered::new();
     let mut shutdown = std::pin::pin!(shutdown);
     loop {
@@ -289,24 +309,38 @@ async fn run_server(
                             in_flight.next().await;
                             Step::ConnectionDone
                         },
-                        async {
-                            // Keep the content script's own loop running alongside serving, so a
-                            // `setInterval` it left running actually fires. This arm never yields
-                            // a `Step`: it runs for as long as the server does, and its timers
-                            // wake this task when they come due. A `setInterval(…, 0)` cannot
-                            // starve the accept loop, since the re-queued timer is clamped to a
-                            // non-zero delay.
-                            // TODO: same as in wasm: should reconsider this and abort work not
-                            // added to waitUntil.
-                            if let Some(event_loop) = background_loop {
-                                // SAFETY: `raw_cx` is valid, with the serve loop's realm entered,
-                                // for the server's life.
-                                unsafe {
-                                    run_to_completion(raw_cx, event_loop, tokio::time::sleep).await
-                                };
-                            }
-                            std::future::pending::<Step>().await
-                        },
+                        futures_lite::future::or(
+                            async {
+                                // Keep the content script's own loop running alongside serving, so
+                                // a `setInterval` it left running actually fires. This arm never
+                                // yields a `Step`: it runs for as long as the server does, and its
+                                // timers wake this task when they come due. A `setInterval(…, 0)`
+                                // cannot starve the accept loop, since the re-queued timer is
+                                // clamped to a non-zero delay.
+                                // TODO: same as in wasm: should reconsider this and abort work not
+                                // added to waitUntil.
+                                if let Some(event_loop) = background_loop {
+                                    // SAFETY: `raw_cx` is valid, with the serve loop's realm
+                                    // entered, for the server's life.
+                                    unsafe {
+                                        run_to_completion(raw_cx, event_loop, tokio::time::sleep)
+                                            .await
+                                    };
+                                }
+                                std::future::pending::<Step>().await
+                            },
+                            async {
+                                // Pass debugger messages that arrive while the debuggee is not
+                                // paused to the adapter, and drive the debugger's event loop. The
+                                // future completes once the client terminated the debuggee, which
+                                // shuts the server down.
+                                match debugger.as_mut().as_pin_mut() {
+                                    Some(debugger) => debugger.await,
+                                    None => std::future::pending().await,
+                                }
+                                Step::Shutdown
+                            },
+                        ),
                     ),
                 ),
             ),
@@ -317,7 +351,8 @@ async fn run_server(
                 // The script's own loop is abandoned here with whatever it still had in flight
                 // (e.g. a pending `fetch` or a timer), so it is released while the JSContext is
                 // alive rather than at thread teardown. See [`RequestLoop`] for what that means.
-                // The requests' loops release themselves as `work` and `in_flight` drop.
+                // The requests' loops release themselves as `work` and `in_flight` drop, and the
+                // debugger releases its loop when the runtime is dropped.
                 if let Some(event_loop) = background_loop {
                     event_loop.cancel_pending_futures();
                 }
@@ -336,6 +371,17 @@ async fn run_server(
             Step::ConnectionDone | Step::WorkDone => {}
         }
     }
+}
+
+/// Poll `future` with the default global's realm entered. The realm is entered at the start of
+/// each poll and left before the poll returns.
+async fn in_default_realm<F: Future>(runtime: &Runtime, future: F) -> F::Output {
+    let mut future = std::pin::pin!(future);
+    std::future::poll_fn(|cx| {
+        let _realm = runtime.default_global();
+        future.as_mut().poll(cx)
+    })
+    .await
 }
 
 /// A request's event loop, released once all work related to the request is done or abandoned.
@@ -481,6 +527,12 @@ async fn serve_request<'a>(
         // A declared length over the cap is refused here, before the handler runs.
         Err(status) => return Ok(status_response(status)),
     };
+
+    // In a `connect` debug session without a client, this connects and waits until the client
+    // is configured. That wait does not count towards the request's deadline.
+    if context.debugging {
+        debugger::before_request(&context.runtime);
+    }
 
     // Everything from here on (isolated mode's startup, the dispatch, the response) is this
     // request's own work, so its end-to-end deadline starts here.

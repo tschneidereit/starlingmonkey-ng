@@ -35,6 +35,7 @@ web-url.workspace = true
 cpp-builtins.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+debugger.workspace = true
 futures-channel.workspace = true
 http-body.workspace = true
 http-body-util.workspace = true

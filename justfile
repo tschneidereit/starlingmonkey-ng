@@ -129,6 +129,12 @@ check-gc:
     ./scripts/check-crown.sh -p starlingmonkey --target wasm32-wasip3
     cd crown && RUSTC_BOOTSTRAP=1 cargo test
 
+# Needs Node and npm. The `debugger` crate's build script bundles the adapter.
+#
+# Type-check and lint the debugger's DAP adapter, and run its unit tests.
+check-debugger-adapter:
+    cd crates/debugger/adapter && npm ci --silent && npm run --silent check && npm test
+
 # Run basic checks: formatting, clippy, tests, and the componentizer's unit tests.
 check:
     just fmt-check --all
@@ -136,8 +142,11 @@ check:
     just test --examples
     just test-componentize-unit
 
-# Run most checks: `check` + `check-gc` + `gc-zeal`.
+# `check-debugger-adapter` needs Node and npm.
+#
+# Run most checks: `check-debugger-adapter` + `check` + `check-gc` + `gc-zeal`.
 check-all:
+    just check-debugger-adapter
     just check
     just check-gc
     just gc-zeal

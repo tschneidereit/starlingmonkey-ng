@@ -25,6 +25,12 @@ fn main() {
     println!("cargo::rerun-if-changed=build.rs");
     println!("cargo::rerun-if-env-changed=WASI_SDK_PATH");
     println!("cargo::rustc-check-cfg=cfg(has_wasi_init_tp)");
+    // Without `dap_relay`, the tests in `tests/debugger_relay.rs` are ignored.
+    println!("cargo::rustc-check-cfg=cfg(dap_relay)");
+    println!("cargo::rerun-if-env-changed=STARLING_DAP_RELAY");
+    if std::env::var_os("STARLING_DAP_RELAY").is_some() {
+        println!("cargo::rustc-cfg=dap_relay");
+    }
 
     let target = std::env::var("TARGET").unwrap_or_default();
     if !target.starts_with("wasm32-") {

@@ -470,6 +470,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "dap-framing"
+version = "0.3.0"
+
+[[package]]
 name = "dashmap"
 version = "6.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -488,6 +492,22 @@ name = "data-url"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be1e0bca6c3637f992fc1cc7cbc52a78c1ef6db076dbf1059c4323d6a2048376"
+
+[[package]]
+name = "debugger"
+version = "0.3.0"
+dependencies = [
+ "core-runtime",
+ "cpp-builtins",
+ "dap-framing",
+ "data-url",
+ "event-listener",
+ "futures-lite",
+ "js",
+ "libc",
+ "platform",
+ "serde_json",
+]
 
 [[package]]
 name = "digest"
@@ -1552,6 +1572,7 @@ dependencies = [
  "bytes",
  "core-runtime",
  "cpp-builtins",
+ "debugger",
  "event-listener",
  "fetch-event",
  "futures-channel",
@@ -2504,6 +2525,11 @@ dependencies = [
 [[package]]
 name = "serve-test-support"
 version = "0.3.0"
+dependencies = [
+ "dap-framing",
+ "serde_json",
+ "tempfile",
+]
 
 [[package]]
 name = "sha1"
@@ -2619,10 +2645,13 @@ name = "starlingmonkey"
 version = "0.3.0"
 dependencies = [
  "core-runtime",
+ "dap-framing",
  "js",
  "libc",
  "libstarling",
  "platform",
+ "serde_json",
+ "serve-test-support",
  "tempfile",
  "wasip2",
  "wasip3",

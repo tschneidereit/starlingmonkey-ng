@@ -10,6 +10,7 @@ members = [
     "starling",
     "crates/wit-bridge",
     "crates/wit-name-mapping",
+    "crates/debugger",
     "crates/platform",
     "crates/builtins/*",
 ]
@@ -24,7 +25,9 @@ bitflags = "2"
 bytes = "1"
 clap = { version = "4.5.60", features = ["derive"] }
 core-runtime = { path = "crates/core-runtime" }
+dap-framing = { path = "crates/dap-framing" }
 data-url = "0.3"
+debugger = { path = "crates/debugger" }
 encoding_rs = "0.8"
 event-listener = "5"
 form_urlencoded = "1.2"
@@ -44,6 +47,7 @@ oxc_resolver = "11"
 platform = { path = "crates/platform" }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
 semver = "1.0.28"
+serde_json = "1.0.151"
 serve-test-support = { path = "crates/serve-test-support" }
 sha1 = "0.11"
 sha2 = "0.11"

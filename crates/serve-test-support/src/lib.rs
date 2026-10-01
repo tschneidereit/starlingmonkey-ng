@@ -2,12 +2,17 @@
 
 //! Shared plumbing for the serve-mode integration tests: speaking HTTP/1.1 to a server, the
 //! upstream servers a handler forwards to, and the `wasmtime serve` harness in [`wasm_serve`].
+//! For the debugger tests, it has a DAP client in [`dap`], helpers that start debuggees in
+//! [`debuggee`], and scenarios for both targets in [`scenarios`].
 //!
-//! This crate has no dependencies, so the wasm end-to-end suite in `tests/` builds without
-//! building the engine.
+//! None of this crate's dependencies links the engine, so the wasm suites in `tests/` build
+//! without building the engine.
 
 #![cfg(not(target_arch = "wasm32"))]
 
+pub mod dap;
+pub mod debuggee;
+pub mod scenarios;
 pub mod wasm_serve;
 
 use std::io::{Read, Write};

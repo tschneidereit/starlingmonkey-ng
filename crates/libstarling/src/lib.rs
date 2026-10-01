@@ -61,27 +61,57 @@ pub fn apply_pre_init_config(config: &config::RuntimeConfig) -> Result<(), Strin
 
 /// Run a JavaScript script or module on native targets.
 ///
-/// Registers all builtin globals and then delegates to [`core_runtime::run()`]
-/// with a tokio-based event loop driver.
+/// Registers all builtin globals, then delegates to [`serve_native::serve`] if `--serve` is set,
+/// and to [`core_runtime::run()`] with a tokio-based event loop driver otherwise. A run that a debug
+/// client terminated succeeds.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn run(config: config::RuntimeConfig) -> Result<(), String> {
+pub fn run(mut config: config::RuntimeConfig) -> Result<(), String> {
     apply_pre_init_config(&config)?;
     register_builtins();
-    if let Some(port) = config.serve {
-        return serve_native::serve(config, port);
+    let debug = config.debug.clone();
+    if debug.is_some() {
+        // The entry script's filename becomes its URL in the debugger, which maps only absolute
+        // paths to client paths. A path that cannot be canonicalized is kept as given.
+        if config.eval_script.is_none() {
+            if let Some(path) = std::fs::canonicalize(&config.script_path)
+                .ok()
+                .and_then(|path| path.into_os_string().into_string().ok())
+            {
+                config.script_path = path;
+            }
+        }
+        if config.serve.is_none() {
+            debugger::register();
+        }
     }
-    core_runtime::run(config, drive_event_loop_native)
+    let result = match config.serve {
+        Some(port) => serve_native::serve(config, port),
+        None => core_runtime::run(config, drive_event_loop_native),
+    };
+    let Some(debug) = debug else {
+        return result;
+    };
+    let result = if debugger::terminated() {
+        Ok(())
+    } else {
+        result
+    };
+    debugger::finish_run(&debug, &result);
+    result
 }
 
 /// Run a JavaScript script or module on wasm32 targets.
 ///
 /// On WASIp3, it must be `.await`ed from inside an async-lifted `wasi:cli/run.run` task, since
 /// the event loop awaits async-lowered imports such as `monotonic_clock::wait_for`. On WASIp2, it
-/// must run inside [`platform::task::block_on`].
+/// must run inside [`platform::task::block_on`]. A run that a debug client terminated succeeds.
 #[cfg(target_arch = "wasm32")]
 pub async fn run(config: config::RuntimeConfig) -> Result<(), String> {
     apply_pre_init_config(&config)?;
     register_builtins();
+    if config.debug.is_some() {
+        return Err("--debug is only supported by the native `starlingmonkey` binary".to_string());
+    }
 
     // `--serve` has no meaning for this entry point. Serving on wasm is the `wasi:http/handler`
     // export (see `serve_wasm`), which the host invokes directly — the component exports both, and
@@ -124,6 +154,9 @@ pub async fn run(config: config::RuntimeConfig) -> Result<(), String> {
             .run_to_completion(raw_cx, el, platform::clock::sleep)
             .await;
     }
+    // The debugger's future completes first once a client terminated the debuggee, which
+    // abandons the loop.
+    el.cancel_pending_futures();
 
     let settled = evaluation.settled(&scope, "Script evaluation failed");
     drop(evaluation);
@@ -165,12 +198,24 @@ fn drive_event_loop_native(
         // SAFETY: the scope (and its Runtime) outlives this future. Since the caller owns both
         // and `block_on` runs synchronously on the same thread, this is guaranteed.
         let raw_cx = unsafe { scope.raw_cx_no_gc() };
-        unsafe {
-            evaluation
-                .run_to_completion(raw_cx, el, tokio::time::sleep)
-                .await
-        }
+        // SAFETY: as above, and `scope` keeps the default realm entered while either future runs.
+        let content =
+            std::pin::pin!(unsafe { evaluation.run_to_completion(raw_cx, el, tokio::time::sleep) });
+        // SAFETY: as above.
+        let debugger = std::pin::pin!(unsafe {
+            debugger::serve_while_running(
+                raw_cx,
+                debugger::RunningLoop::Content(el),
+                tokio::time::sleep,
+            )
+        });
+        futures_util::future::select(content, debugger).await;
+        // SAFETY: as above.
+        unsafe { debugger::dispatch_arrived(raw_cx, el) };
     });
+    // The debugger's future completes first once a client terminated the debuggee, which
+    // abandons the loop.
+    el.cancel_pending_futures();
 
     drop(scope);
     Ok(())
