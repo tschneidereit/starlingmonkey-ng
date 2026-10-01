@@ -10,6 +10,7 @@ members = [
     "starling",
     "crates/wit-bridge",
     "crates/wit-name-mapping",
+    "crates/dap-relay",
     "crates/debugger",
     "crates/platform",
     "crates/builtins/*",

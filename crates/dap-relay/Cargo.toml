@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: Apache-2.0-WITH-LLVM-exception
+
+[package]
+name = "dap-relay"
+version.workspace = true
+repository.workspace = true
+license.workspace = true
+authors.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+test = false
+doctest = false
+
+[target.'cfg(all(target_arch = "wasm32", target_env = "p3"))'.dependencies]
+dap-framing.workspace = true
+# Declared without the workspace entry's `http-compat` feature, which the relay does not use.
+wasip3 = "0.12.0"
+
+[lints]
+workspace = true

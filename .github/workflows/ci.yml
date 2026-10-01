@@ -126,6 +126,16 @@ jobs:
         if: matrix.target == 'wasm32-wasip3' && matrix.profile == 'debug'
         run: just test-debugger-wasm
 
+      # The relay runs under wasmtime. Its debuggee is the native binary that `just test` built.
+      - name: Install wasmtime
+        if: matrix.target == 'native' && matrix.profile == 'debug'
+        run: ./.github/actions/setup/install-tool.sh wasmtime
+
+      # A DAP client debugs a native debuggee through the relay component.
+      - name: Run the DAP relay tests
+        if: matrix.target == 'native' && matrix.profile == 'debug'
+        run: just test-dap-relay
+
   # ---------------------------------------------------------------------------
   # Componentization suites against the debug runtime (`just test-componentize`),
   # built for each wasm target (`RUNTIME_TARGET`).
