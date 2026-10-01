@@ -1,5 +1,6 @@
 #include "console.h"
 #include "encode.h"
+#include <atomic>
 #include <chrono>
 #include <map>
 #include <string_view>
@@ -406,14 +407,35 @@ JS::Result<mozilla::Ok> ToSource(JSContext *cx, std::string &sourceOut, JS::Hand
 
 namespace builtins::web::console {
 
-// `log`, `info` and `debug` print the bare message on stdout. `warn` and `error` print it on
-// stderr, prefixed with the level. The message is written with its length, so NUL characters in
+namespace {
+// Set by `starling_set_console_sink`. While set, each console message is passed to it first, with
+// the context of the console call, and it returns whether it handled the message.
+std::atomic<bool (*)(JSContext *cx, uint8_t level, const char *msg, size_t len)> console_sink{
+    nullptr};
+} // namespace
+
+extern "C" void starling_set_console_sink(bool (*sink)(JSContext *cx, uint8_t level,
+                                                       const char *msg, size_t len)) {
+  console_sink.store(sink, std::memory_order_relaxed);
+}
+
+// If a sink is set, the message and its level are passed to it. If no sink is set, or the sink
+// doesn't handle the message, `log`, `info`, `debug`, `group` and `groupCollapsed` print the bare
+// message on stdout, `warn` and `error` print it on stderr, prefixed with the level, and
+// `groupEnd` doesn't print anything. The message is written with its length, so NUL characters in
 // it are printed too.
 __attribute__((weak))
-void builtin_impl_console_log(Console::LogType log_ty, std::string_view msg) {
+void builtin_impl_console_log(JSContext *cx, Console::LogType log_ty, std::string_view msg) {
+  if (auto sink = console_sink.load(std::memory_order_relaxed)) {
+    if (sink(cx, static_cast<uint8_t>(log_ty), msg.data(), msg.size())) {
+      return;
+    }
+  }
   FILE *stream = stdout;
   const char *prefix = "";
   switch (log_ty) {
+  case Console::LogType::GroupEnd:
+    return;
   case Console::LogType::Warn:
     stream = stderr;
     prefix = "Warn: ";
@@ -456,7 +478,7 @@ static bool console_out(JSContext *cx, unsigned argc, JS::Value *vp) {
     }
   }
 
-  builtin_impl_console_log(log_ty, fullLogLine);
+  builtin_impl_console_log(cx, log_ty, fullLogLine);
 
   args.rval().setUndefined();
   return true;
@@ -508,7 +530,7 @@ static bool assert_(JSContext *cx, unsigned argc, JS::Value *vp) {
   }
 
   // 5. Perform Logger("assert", data).
-  builtin_impl_console_log(Console::LogType::Error, message);
+  builtin_impl_console_log(cx, Console::LogType::Error, message);
   return true;
 }
 
@@ -541,7 +563,7 @@ static bool count(JSContext *cx, unsigned argc, JS::Value *vp) {
   concat += ": ";
   concat += std::to_string(count);
   // 5. Perform Logger("count", « concat »).
-  builtin_impl_console_log(Console::LogType::Log, concat);
+  builtin_impl_console_log(cx, Console::LogType::Log, concat);
   args.rval().setUndefined();
   return true;
 }
@@ -572,9 +594,16 @@ static bool countReset(JSContext *cx, unsigned argc, JS::Value *vp) {
     std::string message = "Count for '";
     message += label;
     message += "' does not exist";
-    builtin_impl_console_log(Console::LogType::Warn, message);
+    builtin_impl_console_log(cx, Console::LogType::Warn, message);
   }
 
+  args.rval().setUndefined();
+  return true;
+}
+
+static bool group_end(JSContext *cx, unsigned argc, JS::Value *vp) {
+  JS::CallArgs args = CallArgsFromVp(argc, vp);
+  builtin_impl_console_log(cx, Console::LogType::GroupEnd, "");
   args.rval().setUndefined();
   return true;
 }
@@ -629,7 +658,7 @@ static bool timeLog(JSContext *cx, unsigned argc, JS::Value *vp) {
     std::string message = "No such label '";
     message += label;
     message += "' for console.timeLog()";
-    builtin_impl_console_log(Console::LogType::Warn, message);
+    builtin_impl_console_log(cx, Console::LogType::Warn, message);
     args.rval().setUndefined();
     return true;
   }
@@ -678,7 +707,7 @@ static bool timeLog(JSContext *cx, unsigned argc, JS::Value *vp) {
   concat += data;
 
   // 6. Perform Printer("timeLog", « concat »).
-  builtin_impl_console_log(Console::LogType::Log, concat);
+  builtin_impl_console_log(cx, Console::LogType::Log, concat);
 
   args.rval().setUndefined();
   return true;
@@ -702,7 +731,7 @@ static bool timeEnd(JSContext *cx, unsigned argc, JS::Value *vp) {
     std::string message = "No such label '";
     message += label;
     message += "' for console.timeEnd()";
-    builtin_impl_console_log(Console::LogType::Warn, message);
+    builtin_impl_console_log(cx, Console::LogType::Warn, message);
     args.rval().setUndefined();
     return true;
   }
@@ -723,7 +752,7 @@ static bool timeEnd(JSContext *cx, unsigned argc, JS::Value *vp) {
   concat += "ms";
 
   // 6. Perform Printer("timeEnd", « concat »).
-  builtin_impl_console_log(Console::LogType::Info, concat);
+  builtin_impl_console_log(cx, Console::LogType::Info, concat);
 
   args.rval().setUndefined();
   return true;
@@ -750,7 +779,7 @@ static bool dir(JSContext *cx, unsigned argc, JS::Value *vp) {
     fullLogLine += source;
   }
 
-  builtin_impl_console_log(Console::LogType::Log, fullLogLine);
+  builtin_impl_console_log(cx, Console::LogType::Log, fullLogLine);
 
   args.rval().setUndefined();
   return true;
@@ -801,7 +830,7 @@ static bool trace(JSContext *cx, unsigned argc, JS::Value *vp) {
   fullLogLine += stack_string.begin();
 
   // 3. Perform Printer("trace", « trace »).
-  builtin_impl_console_log(Console::LogType::Log, fullLogLine);
+  builtin_impl_console_log(cx, Console::LogType::Log, fullLogLine);
   args.rval().setUndefined();
   return true;
 }
@@ -815,9 +844,9 @@ const JSFunctionSpec Console::methods[] = {
     JS_FN("dir", dir, 0, JSPROP_ENUMERATE),
     JS_FN("dirxml", (console_out<Console::LogType::Log>), 0, JSPROP_ENUMERATE),
     JS_FN("error", (console_out<Console::LogType::Error>), 0, JSPROP_ENUMERATE),
-    JS_FN("group", (console_out<Console::LogType::Log>), 0, JSPROP_ENUMERATE),
-    JS_FN("groupCollapsed", (console_out<Console::LogType::Log>), 0, JSPROP_ENUMERATE),
-    JS_FN("groupEnd", no_op, 0, JSPROP_ENUMERATE),
+    JS_FN("group", (console_out<Console::LogType::Group>), 0, JSPROP_ENUMERATE),
+    JS_FN("groupCollapsed", (console_out<Console::LogType::GroupCollapsed>), 0, JSPROP_ENUMERATE),
+    JS_FN("groupEnd", group_end, 0, JSPROP_ENUMERATE),
     JS_FN("info", (console_out<Console::LogType::Info>), 0, JSPROP_ENUMERATE),
     JS_FN("log", (console_out<Console::LogType::Log>), 0, JSPROP_ENUMERATE),
     JS_FN("table", (console_out<Console::LogType::Log>), 0, JSPROP_ENUMERATE),

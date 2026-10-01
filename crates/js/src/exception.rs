@@ -6,6 +6,8 @@
 //! `JSContext`. For the higher-level error type that wraps these operations,
 //! see [`super::error::ExnThrown`].
 
+use std::cell::Cell;
+
 use crate::conversion::ToJSVal;
 use crate::gc::scope::Scope;
 use mozjs::jsapi::ExceptionStackBehavior;
@@ -86,7 +88,29 @@ pub fn clear(scope: &Scope<'_>) {
     unsafe { wrappers2::JS_ClearPendingException(scope.cx()) }
 }
 
-/// Report the pending exception to stderr with a context label, then clear it.
+/// Receives each message passed to [`report`] in place of stderr. The message has no trailing
+/// newline.
+pub type ReportSink = fn(message: &str);
+
+crate::instance_local! {
+    static REPORT_SINK: Cell<Option<ReportSink>> = const { Cell::new(None) };
+}
+
+/// Route the messages passed to [`report`] to `sink`, or to stderr if `sink` is `None`.
+pub fn set_report_sink(sink: Option<ReportSink>) {
+    REPORT_SINK.with(|slot| slot.set(sink));
+}
+
+/// Pass `message` to the sink installed by [`set_report_sink`], or write it and a newline to
+/// stderr if no sink is installed.
+pub fn report(message: &str) {
+    match REPORT_SINK.with(Cell::get) {
+        Some(sink) => sink(message),
+        None => eprintln!("{message}"),
+    }
+}
+
+/// Report the pending exception with a context label through [`report`], then clear it.
 ///
 /// For algorithms where a callback's throw is "reported" per spec but must not
 /// abort the surrounding algorithm — event listener invocation, abort
@@ -100,10 +124,10 @@ pub fn report_and_clear(scope: &Scope<'_>, context: &str) {
     }
     // `capture` clears the pending exception as part of extracting it.
     let captured = ExnThrown::capture(scope);
-    eprintln!(
+    report(&format!(
         "[{context}] Uncaught exception: {}",
         captured.to_string().trim_end()
-    );
+    ));
 }
 
 /// Get the `JSErrorReport` from an Error object.

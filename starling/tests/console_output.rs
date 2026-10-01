@@ -35,6 +35,18 @@ fn console_levels_write_to_their_streams() {
     assert_eq!(String::from_utf8_lossy(&out.stderr), "Warn: d\nError: e\n");
 }
 
+/// `group` and `groupCollapsed` print their label on stdout, and `groupEnd` doesn't print anything.
+#[test]
+fn console_groups_print_their_labels() {
+    let out = run_module(
+        "console.group('a'); console.log('b'); console.groupCollapsed('c');\n\
+         console.groupEnd(); console.groupEnd(); console.log('d');",
+    );
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "a\nb\nc\nd\n");
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+}
+
 /// Messages are written whole, including NUL characters in them.
 #[test]
 fn console_messages_keep_nul_characters() {

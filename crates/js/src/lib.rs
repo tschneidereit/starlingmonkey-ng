@@ -38,7 +38,7 @@
 //! | [`symbol`] | Symbol creation and well-known symbols |
 //! | [`bigint`] | BigInt creation and conversion |
 //! | [`typedarray`] | Typed array creation and access |
-//! | [`collections`] | Map, Set, and WeakMap operations |
+//! | [`collections`] | Map, Set, WeakMap and WeakSet operations |
 //! | [`comparison`] | Value comparison (===, ==, Object.is) |
 //! | [`conversion`] | ECMAScript abstract type coercion and introspection |
 //! | [`iteration`] | Iteration protocol: async iterator records, iterator results |
@@ -281,6 +281,9 @@ pub type Set<'s> = Stack<'s, collections::set::Set>;
 
 /// A scope-rooted handle to a JavaScript `WeakMap` object.
 pub type WeakMap<'s> = Stack<'s, collections::weak_map::WeakMap>;
+
+/// A scope-rooted handle to a JavaScript `WeakSet` object.
+pub type WeakSet<'s> = Stack<'s, collections::weak_set::WeakSet>;
 
 /// A scope-rooted handle to a JavaScript `Function` object.
 pub type Function<'s> = Stack<'s, function::Function>;

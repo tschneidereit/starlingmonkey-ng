@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: Apache-2.0-WITH-LLVM-exception
+
+//! Before-content hooks run once the default global exists, before the initializer script and the
+//! content script, and shutdown hooks run while the runtime's context is still alive.
+
+use std::cell::Cell;
+
+use core_runtime::config::RuntimeConfig;
+use core_runtime::runtime::{
+    clear_runtime_hooks, register_before_content_hook, register_shutdown_hook, Runtime,
+};
+
+/// Clears the registered hooks when dropped, so that a test's hooks don't run in later tests on the
+/// same thread.
+struct ClearHooks;
+
+impl Drop for ClearHooks {
+    fn drop(&mut self) {
+        clear_runtime_hooks();
+    }
+}
+
+fn define_marker(runtime: &Runtime, _: &RuntimeConfig) -> Result<(), String> {
+    let scope = runtime.default_global();
+    js::compile::evaluate(&scope, "globalThis.fromHook = 1")
+        .map(|_| ())
+        .map_err(|_| "defining the marker failed".to_string())
+}
+
+fn refuse(_: &Runtime, _: &RuntimeConfig) -> Result<(), String> {
+    Err("refused by hook".to_string())
+}
+
+#[test]
+fn before_content_hook_runs_before_the_content_script() {
+    let _clear = ClearHooks;
+    register_before_content_hook(define_marker);
+    let config = RuntimeConfig::from_arg_string(
+        "-e 'if (globalThis.fromHook !== 1) throw new Error(\"hook did not run first\")'",
+    )
+    .unwrap();
+    core_runtime::run(config, |_, _, _| Ok(())).expect("the content script saw the marker");
+}
+
+#[test]
+fn before_content_hook_runs_before_the_initializer_script() {
+    let _clear = ClearHooks;
+    register_before_content_hook(define_marker);
+    let dir = tempfile::tempdir().unwrap();
+    let init = dir.path().join("init.js");
+    std::fs::write(
+        &init,
+        "if (globalThis.fromHook !== 1) throw new Error('hook did not run first')",
+    )
+    .unwrap();
+    let config = RuntimeConfig::from_args([
+        "starling".to_string(),
+        "-i".to_string(),
+        init.to_str().unwrap().to_string(),
+        "-e".to_string(),
+        "1".to_string(),
+    ])
+    .unwrap();
+    core_runtime::run(config, |_, _, _| Ok(())).expect("the initializer saw the marker");
+}
+
+#[test]
+fn before_content_hook_error_aborts_the_run() {
+    let _clear = ClearHooks;
+    register_before_content_hook(refuse);
+    let config = RuntimeConfig::from_arg_string("-e 'globalThis.ran = true'").unwrap();
+    let err = core_runtime::run(config, |_, _, _| Ok(())).unwrap_err();
+    assert_eq!(err, "refused by hook");
+}
+
+thread_local! {
+    static SHUTDOWN_SAW_GLOBAL: Cell<bool> = const { Cell::new(false) };
+}
+
+fn read_global_at_shutdown(runtime: &Runtime) {
+    let scope = runtime.default_global();
+    let ok = js::compile::evaluate(&scope, "typeof globalThis")
+        .map(|value| !value.is_undefined())
+        .unwrap_or(false);
+    SHUTDOWN_SAW_GLOBAL.set(ok);
+}
+
+#[test]
+fn shutdown_hook_runs_while_the_context_is_alive() {
+    let _clear = ClearHooks;
+    register_shutdown_hook(read_global_at_shutdown);
+    let runtime = Runtime::init(&RuntimeConfig::default()).expect("runtime init");
+    drop(runtime);
+    assert!(SHUTDOWN_SAW_GLOBAL.get());
+}

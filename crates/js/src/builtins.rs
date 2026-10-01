@@ -3,8 +3,8 @@
 //! Traits for built-in type checking and checked conversion, plus primitive
 //! type markers.
 //!
-//! Object newtypes (Array, Map, Set, Promise, Date, RegExp, WeakMap) live in
-//! their own modules. This module provides the shared [`IsPrimitive`] trait, plus
+//! Object newtypes (Array, Map, Set, Promise, Date, RegExp, WeakMap, WeakSet)
+//! live in their own modules. This module provides the shared [`IsPrimitive`] trait, plus
 //! primitive marker types for value-level type tests.
 
 use mozjs::{

@@ -644,6 +644,96 @@ fn test_queue_microtask() {
     assert_eq!(joined, "abc");
 }
 
+/// Jobs queued while `hold_jobs_queued_during` runs its closure are held until a `run_jobs` after
+/// it, which runs them behind the jobs queued since.
+#[test]
+fn held_jobs_run_on_the_next_drain_after_the_hold() {
+    let rt = Runtime::init(&RuntimeConfig::default()).expect("runtime init");
+    let scope = rt.default_global();
+    let order = |tag: char| {
+        let src = format!("() => globalThis.__order.push('{tag}')");
+        let f = js::compile::evaluate(&scope, &src).unwrap();
+        js::Function::from_jsval(&scope, f, ()).unwrap()
+    };
+    js::compile::evaluate(&scope, "globalThis.__order = []; 0").unwrap();
+    let held = order('h');
+    let later = order('l');
+
+    js::jobs::hold_jobs_queued_during(&scope, || {
+        js::jobs::queue_microtask(&scope, &held).unwrap();
+    });
+    assert!(js::jobs::has_pending_jobs(&scope));
+
+    // A drain while a hold is in effect leaves held jobs held.
+    js::jobs::hold_jobs_queued_during(&scope, || {
+        assert!(!js::jobs::has_pending_jobs(&scope));
+        js::jobs::run_jobs(&scope);
+    });
+
+    js::jobs::queue_microtask(&scope, &later).unwrap();
+    js::jobs::run_jobs(&scope);
+    assert!(!js::jobs::has_pending_jobs(&scope));
+    let joined = js::compile::evaluate(&scope, "globalThis.__order.join('')").unwrap();
+    let joined = String::from_jsval(&scope, joined, ()).unwrap();
+    assert_eq!(joined, "lh");
+}
+
+/// Jobs held while `run_jobs` drains the queue, as by a breakpoint in a microtask, run in the same
+/// `run_jobs` call.
+#[test]
+fn held_jobs_run_in_the_drain_that_held_them() {
+    let rt = Runtime::init(&RuntimeConfig::default()).expect("runtime init");
+    let scope = rt.default_global();
+    js::compile::evaluate(&scope, "globalThis.__ran = false; 0").unwrap();
+    let held = js::compile::evaluate(&scope, "() => { globalThis.__ran = true; }").unwrap();
+    let held = js::Function::from_jsval(&scope, held, ()).unwrap();
+    let pause = js::Function::new_callback(
+        &scope,
+        c"pause",
+        0,
+        |scope, _args, payload| {
+            let held = js::function::cast_payload::<js::Function>(scope, payload);
+            js::jobs::hold_jobs_queued_during(scope, || {
+                js::jobs::queue_microtask(scope, &held).unwrap();
+            });
+            Ok(value::undefined())
+        },
+        held,
+    )
+    .unwrap();
+
+    js::jobs::queue_microtask(&scope, &pause).unwrap();
+    js::jobs::run_jobs(&scope);
+    assert!(!js::jobs::has_pending_jobs(&scope));
+    let ran = js::compile::evaluate(&scope, "globalThis.__ran").unwrap();
+    assert!(ran.to_boolean());
+}
+
+/// `report_and_clear` passes the report to the sink installed with `set_report_sink`.
+#[test]
+fn reported_exceptions_go_to_the_report_sink() {
+    thread_local! {
+        static REPORTS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    fn record(message: &str) {
+        REPORTS.with(|reports| reports.borrow_mut().push(message.to_string()));
+    }
+
+    let rt = Runtime::init(&RuntimeConfig::default()).expect("runtime init");
+    let scope = rt.default_global();
+    js::exception::set_report_sink(Some(record));
+    let thrown = js::compile::evaluate(&scope, "throw new Error('boom')");
+    js::exception::report_and_clear(&scope, "test");
+    js::exception::set_report_sink(None);
+    assert!(thrown.is_err());
+    let reports = REPORTS.with(std::cell::RefCell::take);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert!(
+        reports[0].starts_with("[test] Uncaught exception: boom"),
+        "{reports:?}"
+    );
+}
+
 /// `ArrayBuffer::transfer` moves the contents into a new buffer and detaches the original, for
 /// empty buffers too.
 #[test]
@@ -686,6 +776,80 @@ fn byte_access_reads_through_cross_compartment_wrappers() {
     let buffer = wrapped_buffer.cast::<js::ArrayBuffer>().unwrap();
     assert_eq!(buffer.with_bytes(<[u8]>::to_vec), [5, 6]);
     assert_eq!(buffer.copy_bytes(&other).unwrap(), [5, 6]);
+}
+
+/// The keys of a `WeakMap` or a `WeakSet` are read from the collection itself and through a
+/// cross-compartment wrapper of it. Other objects yield `None`.
+#[test]
+fn weak_collection_keys_read_through_cross_compartment_wrappers() {
+    let rt = Runtime::init(&RuntimeConfig::default()).expect("runtime init");
+    let scope = rt.default_global();
+    let object = |source| {
+        let value = js::compile::evaluate(&scope, source).unwrap();
+        Object::from_value(&scope, value).unwrap()
+    };
+    let key = object("globalThis.key = {}; key");
+    let map = object("new WeakMap([[key, 1]])");
+    let set = object("new WeakSet([key])");
+    let plain = object("({})");
+
+    map.cast::<js::WeakMap>().unwrap();
+    set.cast::<js::WeakSet>().unwrap();
+    assert!(set.cast::<js::WeakMap>().is_err());
+    assert!(map.cast::<js::WeakSet>().is_err());
+
+    let map_keys = js::WeakMap::nondeterministic_keys(&scope, map)
+        .unwrap()
+        .unwrap();
+    assert_eq!(map_keys.length(&scope).unwrap(), 1);
+    assert_eq!(
+        map_keys.get_element(&scope, 0).unwrap().to_object(),
+        key.as_raw()
+    );
+    let set_keys = js::WeakSet::nondeterministic_keys(&scope, set)
+        .unwrap()
+        .unwrap();
+    assert_eq!(set_keys.length(&scope).unwrap(), 1);
+    assert_eq!(
+        set_keys.get_element(&scope, 0).unwrap().to_object(),
+        key.as_raw()
+    );
+    assert!(js::WeakMap::nondeterministic_keys(&scope, set)
+        .unwrap()
+        .is_none());
+    assert!(js::WeakSet::nondeterministic_keys(&scope, map)
+        .unwrap()
+        .is_none());
+    assert!(js::WeakMap::nondeterministic_keys(&scope, plain)
+        .unwrap()
+        .is_none());
+    assert!(js::WeakSet::nondeterministic_keys(&scope, plain)
+        .unwrap()
+        .is_none());
+
+    let other = rt.new_global();
+    let wrapped_key = key.wrap_object(&other).unwrap();
+    let wrapped_map = map.wrap_object(&other).unwrap();
+    let wrapped_set = set.wrap_object(&other).unwrap();
+    assert!(wrapped_map.cast::<js::WeakMap>().is_err());
+    let map_keys = js::WeakMap::nondeterministic_keys(&other, wrapped_map)
+        .unwrap()
+        .unwrap();
+    assert_eq!(map_keys.length(&other).unwrap(), 1);
+    let map_key = map_keys.get_element(&other, 0).unwrap().to_object();
+    assert_eq!(map_key, wrapped_key.as_raw());
+    let set_keys = js::WeakSet::nondeterministic_keys(&other, wrapped_set)
+        .unwrap()
+        .unwrap();
+    assert_eq!(set_keys.length(&other).unwrap(), 1);
+    let set_key = set_keys.get_element(&other, 0).unwrap().to_object();
+    assert_eq!(set_key, wrapped_key.as_raw());
+    assert!(js::WeakMap::nondeterministic_keys(&other, wrapped_set)
+        .unwrap()
+        .is_none());
+    assert!(js::WeakSet::nondeterministic_keys(&other, wrapped_map)
+        .unwrap()
+        .is_none());
 }
 
 /// Strings created from Rust text hold the same UTF-16 code units as the text, whether it is

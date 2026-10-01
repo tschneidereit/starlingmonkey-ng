@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0-WITH-LLVM-exception
 
-//! Map, Set, and WeakMap collection types.
+//! Map, Set, WeakMap, and WeakSet collection types.
 //!
 //! Each collection is represented by a scope-rooted newtype wrapping `Handle<'s, *mut JSObject>`.
 //! Create instances with the `new()` constructor and use methods for operations.
@@ -18,3 +18,4 @@
 pub mod map;
 pub mod set;
 pub mod weak_map;
+pub mod weak_set;

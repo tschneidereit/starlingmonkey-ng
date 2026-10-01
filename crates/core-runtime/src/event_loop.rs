@@ -122,6 +122,88 @@ js::instance_local! {
     static NO_LOOP_REASON: Cell<Option<*const NoLoopReason>> = const { Cell::new(None) };
 }
 
+/// Whether code running now may block the current task. Returns `false` inside
+/// [`without_event_loop`].
+pub fn blocking_allowed() -> bool {
+    NO_LOOP_REASON.with(|cell| cell.get().is_none())
+}
+
+js::instance_local! {
+    /// Set while the event loops are suspended (see [`set_suspended`]).
+    static SUSPENDED: Cell<bool> = const { Cell::new(false) };
+    /// Notified when [`set_suspended`] clears the flag.
+    static SUSPENSION_ENDED: Event = const { Event::new() };
+}
+
+js::instance_local! {
+    /// When the current suspension began. `None` while the event loops are not suspended.
+    static SUSPENDED_SINCE: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// The total duration of the suspensions that ended.
+    static SUSPENDED_TOTAL: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+}
+
+/// Suspend or resume every event loop. While suspended, [`EventLoop::step`] runs no task and
+/// [`run_until`] waits for the suspension to end before it steps or polls futures.
+///
+/// A suspension that begins while [`run_until`] polls futures must end before that poll returns.
+pub fn set_suspended(suspended: bool) {
+    SUSPENDED.with(|cell| cell.set(suspended));
+    let since = SUSPENDED_SINCE.with(Cell::take);
+    if suspended {
+        SUSPENDED_SINCE.with(|cell| cell.set(Some(since.unwrap_or_else(Instant::now))));
+    } else {
+        if let Some(since) = since {
+            SUSPENDED_TOTAL.with(|total| {
+                total.set(total.get() + Instant::now().saturating_duration_since(since))
+            });
+        }
+        SUSPENSION_ENDED.with(|event| event.notify(usize::MAX));
+    }
+}
+
+/// The total time for which [`set_suspended`] suspended the event loops, including the current
+/// suspension.
+pub fn suspended_time() -> Duration {
+    let current = SUSPENDED_SINCE
+        .with(Cell::get)
+        .map_or(Duration::ZERO, |since| {
+            Instant::now().saturating_duration_since(since)
+        });
+    SUSPENDED_TOTAL.with(Cell::get) + current
+}
+
+/// Resolves once [`set_suspended`] does not suspend the event loops.
+pub async fn suspension_ended() {
+    while is_suspended() {
+        let ended = SUSPENSION_ENDED.with(Event::listen);
+        if is_suspended() {
+            ended.await;
+        }
+    }
+}
+
+/// Whether [`set_suspended`] last suspended the event loops.
+pub fn is_suspended() -> bool {
+    SUSPENDED.with(Cell::get)
+}
+
+js::instance_local! {
+    /// Set by [`terminate`].
+    static TERMINATED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Stop every event loop of this instance permanently. Afterwards, [`EventLoop::step`] runs no
+/// further task, not even the rest of the batch it is running, [`run_microtasks`] does nothing, and
+/// [`run_until`] returns after its current step, as it does for a loop whose stop was requested.
+pub fn terminate() {
+    TERMINATED.with(|terminated| terminated.set(true));
+}
+
+/// Whether [`terminate`] was called.
+pub fn is_terminated() -> bool {
+    TERMINATED.with(Cell::get)
+}
+
 /// Run `f` with no active event loop. `reason` returns the explanation that
 /// [`throw_no_event_loop`] gives for work that needs one. It is called only
 /// when that explanation is needed, and can be called more than once. The
@@ -1113,6 +1195,14 @@ pub async unsafe fn run_until<S, F>(
     F: std::future::Future<Output = ()>,
 {
     loop {
+        if is_suspended() {
+            let ended = SUSPENSION_ENDED.with(Event::listen);
+            if is_suspended() {
+                ended.await;
+            }
+            continue;
+        }
+
         // Create a fresh rooting scope each iteration — the same
         // technique JSNative trampolines use. It is dropped before any
         // await point so GC roots don't span a suspension.
@@ -1123,7 +1213,7 @@ pub async unsafe fn run_until<S, F>(
 
         // A step may request the loop end, e.g. in WPT mode once a test's completion callback
         // fired even though there are still async tasks, such as timers, pending.
-        if event_loop.stop_requested.get() {
+        if event_loop.stop_requested.get() || is_terminated() {
             event_loop.cancel_pending_futures();
             return;
         }
@@ -1153,6 +1243,9 @@ pub async unsafe fn run_until<S, F>(
                 // one poll before re-stepping; completions settle with the
                 // loop active, same as in the await arm.
                 futures_lite::future::yield_now().await;
+                if is_suspended() {
+                    continue;
+                }
                 let completed = std::future::poll_fn(|cx| {
                     std::task::Poll::Ready(with_event_loop(event_loop, |_| {
                         js::promise::poll_pending_futures(owner, cx)
@@ -1185,7 +1278,19 @@ pub async unsafe fn run_until<S, F>(
                 // A poll that left jobs queued completes this branch as well, so they are drained
                 // below, since the jobs can start work, such as a write, that the futures wait on.
                 let mut completed = Vec::new();
+                let mut suspension_ended: Option<EventListener> = None;
                 let drive_futures = std::future::poll_fn(|cx| {
+                    // While suspended, don't poll the futures, and wait for the suspension to end.
+                    if is_suspended() {
+                        let ended = suspension_ended
+                            .get_or_insert_with(|| SUSPENSION_ENDED.with(Event::listen));
+                        if std::future::Future::poll(std::pin::Pin::new(ended), cx).is_ready() {
+                            suspension_ended = None;
+                            cx.waker().wake_by_ref();
+                        }
+                        return std::task::Poll::Pending;
+                    }
+                    suspension_ended = None;
                     let (done, jobs) = with_event_loop(event_loop, |_| {
                         let done = js::promise::poll_pending_futures(owner, cx);
                         // SAFETY: guaranteed by this function's caller.
@@ -1209,6 +1314,12 @@ pub async unsafe fn run_until<S, F>(
                 )
                 .await;
 
+                if is_suspended() {
+                    // A poll only completes futures while no suspension is in effect, and a
+                    // suspension that begins during a poll ends before it returns.
+                    debug_assert!(completed.is_empty());
+                    continue;
+                }
                 // SAFETY: guaranteed by this function's caller.
                 unsafe { settle_completed_futures(raw_cx, event_loop, completed) };
             }
@@ -1222,30 +1333,37 @@ pub async unsafe fn run_until<S, F>(
 
 /// Handle and clear a pending JS exception.
 ///
-/// Prints the exception to stderr as `Uncaught` followed by its message,
-/// location and stack, and clears the pending state, allowing the event loop to
-/// continue. This is called by [`EventLoop::step`] when a task or microtask
-/// throws.
+/// Reports the exception as `Uncaught` followed by its message, location and
+/// stack through [`js::exception::report`], and clears the pending state, allowing
+/// the event loop to continue. This is called by [`EventLoop::step`] when a
+/// task or microtask throws.
 fn handle_and_clear_exception(scope: &Scope<'_>) {
     if js::exception::is_pending(scope) {
         let captured = js::error::ExnThrown::capture(scope);
-        eprintln!("Uncaught {}", captured.to_string().trim_end());
+        js::exception::report(&format!("Uncaught {}", captured.to_string().trim_end()));
     }
 }
 
 impl EventLoop {
     /// Advance the event loop by one step: advance timers, then run the tasks that are ready,
-    /// draining microtasks and checking for exceptions after each. The [`StepOutcome`] tells the
-    /// driver what to do next.
+    /// draining microtasks and checking for exceptions after each. Once [`terminate`] was called,
+    /// no further task runs. The [`StepOutcome`] tells the driver what to do next.
     pub fn step(&self, scope: &Scope<'_>) -> StepOutcome {
         debug_assert!(
-            !js::jobs::has_pending_jobs(scope),
+            is_terminated() || !js::jobs::has_pending_jobs(scope),
             "Pending microtask detected"
         );
         debug_assert!(
             !js::exception::is_pending(scope),
             "Pending JS exception detected"
         );
+        if is_suspended() {
+            return if self.is_alive() {
+                StepOutcome::Idle
+            } else {
+                StepOutcome::Done
+            };
+        }
         self.advance_timers();
 
         // One batch per step: a task that becomes ready while the batch runs — a zero-delay
@@ -1268,6 +1386,9 @@ impl EventLoop {
         );
         let mut ran_any = false;
         for &id in &batch {
+            if is_terminated() {
+                break;
+            }
             // Take the task out before running it, ending the borrow: the
             // task's JS can re-enter this loop (setTimeout, clearTimeout)
             // through `with_active_event_loop`. Re-locate by id — an earlier
@@ -1353,13 +1474,19 @@ impl Drop for EventLoop {
 ///
 /// Any `FinalizationRegistry` cleanup a collection queued runs first, so a
 /// callback's own microtasks are drained in the same turn. A promise rejected
-/// with no handler attached by the end of the drain is reported on stderr. The
-/// messages [`crate::diagnostics::report_later`] queued are reported last.
+/// with no handler attached by the end of the drain is reported by
+/// [`report_unhandled_rejections`]. The messages
+/// [`crate::diagnostics::report_later`] queued are reported last.
+///
+/// Does nothing once [`terminate`] was called.
 pub fn run_microtasks(scope: &Scope<'_>) {
     debug_assert!(
         !js::exception::is_pending(scope),
         "Cannot run microtasks with pending exception"
     );
+    if is_terminated() {
+        return;
+    }
     crate::finalization::run_pending(scope);
     jobs::run_jobs(scope);
     // Weak-ref set is cleared by run_jobs.
@@ -1367,8 +1494,8 @@ pub fn run_microtasks(scope: &Scope<'_>) {
     crate::diagnostics::report_queued();
 }
 
-/// Report each promise that was rejected with no handler attached, and still has none, on
-/// stderr, with the rejection reason's message and stack.
+/// Report each promise that was rejected with no handler attached, and still has none, with the
+/// rejection reason's message and stack, through [`js::exception::report`].
 pub fn report_unhandled_rejections(scope: &Scope<'_>) {
     for promise in jobs::take_unhandled_rejections(scope) {
         let Some(reason) = promise.result(scope) else {
@@ -1376,6 +1503,9 @@ pub fn report_unhandled_rejections(scope: &Scope<'_>) {
         };
         js::exception::set_pending(scope, reason, js::native::ExceptionStackBehavior::Capture);
         let captured = js::error::ExnThrown::capture(scope);
-        eprintln!("Uncaught (in promise) {}", captured.to_string().trim_end());
+        js::exception::report(&format!(
+            "Uncaught (in promise) {}",
+            captured.to_string().trim_end()
+        ));
     }
 }
