@@ -137,6 +137,9 @@ pub mod host_globals {
     /// file. Returns `None` if the URL doesn't decode to UTF-8, if `location` names something
     /// other than a regular file, such as a FIFO or a device, if the file can't be read as UTF-8,
     /// and if the location or the file is longer than [`MAX_SOURCE_MAP_BYTES`].
+    ///
+    /// Files aren't read, and `None` is returned for them, if
+    /// [`crate::session::filesystem_disabled`] returns `true`.
     pub fn load_source_map(location: String) -> Option<String> {
         use std::io::Read;
 
@@ -147,6 +150,9 @@ pub mod host_globals {
             let url = data_url::DataUrl::process(&location).ok()?;
             let (body, _) = url.decode_to_vec().ok()?;
             return String::from_utf8(body).ok();
+        }
+        if crate::session::filesystem_disabled() {
+            return None;
         }
         // Opening a FIFO for reading blocks until a writer opens it, so the type is checked
         // first. `File::metadata` then checks the file that was opened.

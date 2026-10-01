@@ -29,6 +29,7 @@ JavaScript application and a WIT world.
   - [Refused worlds](#refused-worlds)
   - [WASIp2 runtimes](#wasip2-runtimes)
   - [Disabling WASI features](#disabling-wasi-features)
+  - [Debuggable components](#debuggable-components)
   - [The interfaces the runtime imports](#the-interfaces-the-runtime-imports)
   - [WIT values in JavaScript](#wit-values-in-javascript)
   - [Bundling and build caching](#bundling-and-build-caching)
@@ -131,10 +132,9 @@ condition or a logpoint's expression runs are ignored.
 Scripts with a source map are debugged in their original sources, such as TypeScript files. The
 map is named by the script's `//# sourceMappingURL=` comment: a `data:` URL, or a path or `file:`
 URL relative to the script, which the runtime must be able to read. On wasm, that means a file in
-a directory the host mounts into the guest. A component built with `starling-componentize
---debug`, and a snapshot taken with `--debug`, read only `data:` URLs, so their scripts need inline
-maps. Maps of other URLs, and maps longer than 64 MiB, are ignored. A map's `sources` are resolved against the map's path, or against the script's path for
-a `data:` URL. Breakpoints set in an original source bind to the code that maps to their line, and
+a directory the host mounts into the guest. A component built with `starling-componentize --debug
+--disable filesystem` reads only `data:` URLs, so its scripts need inline maps. Maps of other URLs, and maps longer than 64 MiB, are ignored. A map's `sources` are
+resolved against the map's path, or against the script's path for a `data:` URL. Breakpoints set in an original source bind to the code that maps to their line, and
 stack frames, stops, steps and console output are reported at original positions. A step doesn't
 stop in code that the map doesn't map. An original source that isn't a path, such as
 `webpack:///app.ts`, is served from the map's `sourcesContent` by the `source` request.
@@ -185,9 +185,12 @@ needs a port after it. The `debugger listening on` line prints an IPv6 address i
 (`[::1]:9229`).
 
 A debug session can evaluate arbitrary code in the debuggee, and the connection is unauthenticated
-plain TCP. Bind `listen` to a loopback address unless everyone who can reach the port is trusted,
-and reach a remote instance through an SSH tunnel or a similar private channel. `connect` trusts
-whatever answers at the configured host.
+plain TCP. The debugger closes a connection whose header isn't DAP framing, such as an HTTP
+request, and answers every request before `initialize` with an error. Any local process can still
+speak DAP to the port, so bind `listen` to a loopback address unless everyone who can reach the
+port is trusted, and reach a remote instance through an SSH tunnel or a similar private channel.
+`connect` doesn't authenticate the peer at the configured host. A component that
+`starling-componentize` builds without `--debug` cannot be debugged.
 
 ### Serving
 
@@ -215,6 +218,54 @@ Promise
 reactions an `evaluate` queues while paused run at the next microtask checkpoint after the resume,
 which can belong to another request. Timers and `fetch` an `evaluate` starts before
 `configurationDone` run once the session is configured.
+
+### WebAssembly
+
+The wasm32-wasip3 component supports `--debug` when it runs a script under `wasmtime run`.
+Script paths are the ones the component sees. `listen` and `connect` need the host network
+(`-Sinherit-network=y`), and `connect` to a host name needs name lookup
+(`-Sallow-ip-name-lookup=y`):
+
+```sh
+wasmtime run -Shttp=y,inherit-network=y,allow-ip-name-lookup=y \
+    --dir .::/ starling.wasm --debug=stdio /main.js
+```
+
+Under `wasmtime serve`, `--debug` goes in `STARLINGMONKEY_CONFIG`. The session starts with the
+first request, since no guest code runs before it, and with `listen:<port>,wait` that request
+waits until a client has configured the session. The debug socket needs `-Scli=y` and the host
+network:
+
+```sh
+STARLINGMONKEY_CONFIG="--debug=listen:9229,wait /main.js" \
+    wasmtime serve -Scli=y,inherit-env=y,inherit-network=y,http=y \
+    --max-instance-reuse-count 100000 --dir .::/ starling.wasm
+```
+
+While a paused debuggee waits for its client, the whole instance is blocked: other requests in
+flight on the same instance, and their timers, don't progress until it resumes. The same holds
+while a `listen:<port>,wait` or `connect` session waits for its client to configure the session.
+On wasm, a `pause` request and every other request are handled only when the debuggee yields to
+the event loop or is already paused. A `listen` client that connects while the debuggee runs
+synchronous code is accepted once that code yields. If a write to the client accepts no bytes for
+10 s, for example because the client stopped reading, the session ends. When a session ends, the
+debugger waits at most 10 s for the client to read the last messages, then closes the connection.
+Under `wasmtime serve`, `terminate` exits the instance with code 0, which wasmtime logs as a failed
+worker, and the paused request fails.
+
+A session ends with the instance that runs it. `wasmtime serve` retires an instance after
+`--max-instance-reuse-count` requests (128 by default), and `-W timeout` ends an instance that
+long after its last response, so debug with a high `--max-instance-reuse-count` and without
+`-W timeout`. Each instance binds its own listener: when the host runs a second instance, its
+bind fails, the failure is logged, and that instance serves without debugging.
+
+A snapshot taken by `wasmtime wizer` with `--debug` in its `STARLINGMONKEY_CONFIG` reads the
+transport from `STARLING_DEBUG` when its first export runs, for example with
+`--env STARLING_DEBUG=listen:9229,wait`. A snapshot taken without `--debug` ignores the variable.
+A component built with `starling-componentize --debug` reads `STARLING_DEBUG` when its first
+export runs, and one built without `--debug` ignores the variable (see
+[Componentizing JavaScript](#componentizing-javascript)). Top-level code in a snapshot ran when
+the snapshot was taken, so it cannot be debugged there.
 
 ### Clients
 
@@ -380,6 +431,7 @@ after the subcommand:
 | `--init-location <URL>` | The URL `globalThis.location` reflects while the application's top level runs. Without it, reading `location` there throws a `TypeError`, which fails componentization unless the application catches it. |
 | `--deterministic-insecure-random-seed <SEED>` | Leave out `wasi:random/insecure-seed` ([Disabling WASI features](#disabling-wasi-features)). |
 | `--no-cache` | Keep the compiled component out of wasmtime's compilation cache, which otherwise speeds up componentizing the same world again. |
+| `--debug` | Build a component that can be debugged ([Debuggable components](#debuggable-components)). |
 
 `-w`, `--export-cli` or `--export-http` is required. A directory passed to `-w` brings the packages
 in its `deps` directory along. Repeated `-w`s are read in order, so a package comes after the
@@ -581,12 +633,13 @@ if it is used with such a runtime.
 
 ### Disabling WASI features
 
-`--disable` takes a comma-separated list of `stdio`, `random`, `clocks`, `http` and `filesystem`,
-and may be repeated. The interfaces of the named WASI features are left out of the component's
-imports, and stubs that trap when called take their place. With all five disabled, a world that
-imports no WASI produces a component that imports nothing beyond `wasi:cli/environment`,
-`wasi:cli/exit` and `wasi:random/insecure-seed`. The application's top level still runs with every feature during
-componentization.
+`--disable` takes a comma-separated list of `stdio`, `random`, `clocks`, `http`, `filesystem` and
+`sockets`, and may be repeated. The interfaces of the named WASI features are left out of the
+component's imports, and stubs that trap when called take their place. Unless `--debug` is given,
+`sockets` is always disabled, except for the `wasi:sockets` interfaces that the world itself
+imports. With all six disabled, a world that imports no WASI produces a component that imports
+nothing beyond `wasi:cli/environment`, `wasi:cli/exit` and `wasi:random/insecure-seed`. The
+application's top level still runs with every feature during componentization.
 
 A disabled clock's `now` returns zero instead of trapping, since the runtime reads it whatever the
 application does. `Date.now()` and `performance.now()` then return constants, and only waiting on
@@ -604,13 +657,35 @@ or with a `0x` prefix in hex, and `get-insecure-seed` then always returns its hi
 With SEED, an attacker can craft input that collides in those hash tables and degrades the
 application's performance, so use it only with trusted input.
 
+### Debuggable components
+
+`componentize --debug` builds a debuggable component. An instance starts a debug session from the
+`STARLING_DEBUG` environment variable when its first `wasi:cli/run`, `wasi:http/handler` or async
+export call runs, with the transports `--debug` takes (see [Debugging](#debugging)), and the
+component imports the `wasi:sockets` interfaces the `listen` and `connect` transports use. A
+synchronous export never starts a session, and a breakpoint hit in one is skipped with a message
+in the client's debug console. The entry module is named by its path in the guest, `/` followed by
+its path relative to the base directory, so breakpoints set on the file bind. An input outside the
+base directory keeps the name it was given on the command line, and breakpoints bind to it only if
+that name is an absolute path, so pass a `--base-directory` that contains it. A source map file
+named by a module is read from the guest's filesystem, so the host must mount the base directory
+at `/` for the map to be found. A component built without `--debug` ignores `STARLING_DEBUG` and imports only the `wasi:sockets` interfaces its
+world imports. `--debug` cannot be combined with `--disable sockets`, and it needs a runtime built
+for wasm32-wasip3: with a wasm32-wasip2 runtime, `componentize --debug` fails.
+
+```sh
+starling-componentize --export-http componentize --debug app.js -o app.wasm
+wasmtime serve -Scli=y,inherit-network=y --env STARLING_DEBUG=listen:9229,wait app.wasm
+```
+
 ### The interfaces the runtime imports
 
 The targeted world also imports every interface the runtime imports, whether it comes from `-w`,
 `--export-cli` or `--export-http`: `wasi:cli`'s environment, exit, standard streams and terminals,
 `wasi:clocks`, `wasi:filesystem`, `wasi:random`, `wasi:http/types` and `wasi:http/client`, except
-those of the features `--disable` names. Each has the functions the runtime itself imports, so the
-application can import them without adding to what the component imports:
+those of the features `--disable` names. It doesn't import `wasi:sockets`, which the runtime
+imports for its debugger. Each of the listed interfaces has the functions the runtime itself
+imports, so the application can import them without adding to what the component imports:
 
 ```js
 import { getEnvironment } from "wasi:cli/environment@0.3";

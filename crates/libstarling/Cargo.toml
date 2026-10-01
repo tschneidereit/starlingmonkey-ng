@@ -33,8 +33,11 @@ web-streams.workspace = true
 web-url.workspace = true
 cpp-builtins.workspace = true
 
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# The debugger supports native builds and wasm32-wasip3. A wasm32-wasip2 build refuses `--debug`.
+[target.'cfg(any(not(target_arch = "wasm32"), target_env = "p3"))'.dependencies]
 debugger.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 futures-channel.workspace = true
 http-body.workspace = true
 http-body-util.workspace = true

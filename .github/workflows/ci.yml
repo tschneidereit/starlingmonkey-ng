@@ -118,6 +118,11 @@ jobs:
         if: matrix.target != 'native'
         run: just ${{ matrix.recipe }} --examples
 
+      # A DAP client debugs the p3 component under `wasmtime run` and `wasmtime serve`.
+      - name: Run the wasm debugger tests
+        if: matrix.target == 'wasm32-wasip3' && matrix.profile == 'debug'
+        run: just test-debugger-wasm
+
   # ---------------------------------------------------------------------------
   # Componentization suites against the debug runtime (`just test-componentize`),
   # built for each wasm target (`RUNTIME_TARGET`). A wasm32-wasip3 build needs

@@ -28,7 +28,10 @@ use serde_json::json;
 
 use crate::connection::{Connection, Listener, LocalFuture, Received};
 use crate::debugger_global;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::native::tcp;
+#[cfg(target_arch = "wasm32")]
+use crate::wasm::tcp;
 
 /// Passed to the adapter when the client of a `listen` or `connect` session closes the connection
 /// without sending `disconnect`.
@@ -122,6 +125,23 @@ pub(crate) struct Client {
 js::instance_local! {
     static SESSION: RefCell<Option<Rc<Session>>> = const { RefCell::new(None) };
 
+    /// Set while a snapshot is taken with debugging enabled, so it is set in the snapshot. See
+    /// [`allow_debugging_in_snapshot`].
+    static DEBUGGING_ALLOWED: Cell<bool> = const { Cell::new(false) };
+
+    /// Set while a snapshot is taken for instances that can't call `wasi:filesystem` functions.
+    /// See [`allow_debugging_in_snapshot`].
+    static FILESYSTEM_DISABLED: Cell<bool> = const { Cell::new(false) };
+
+    /// Set by the first `start_after_resume` call.
+    static RESUME_CHECKED: Cell<bool> = const { Cell::new(false) };
+
+    /// Set when a session starts, and cleared by `before_export`.
+    static STARTED_SINCE_EXPORT: Cell<bool> = const { Cell::new(false) };
+
+    /// Set once `before_export` spawned the running-mode task.
+    static RUNNING_TASK_SPAWNED: Cell<bool> = const { Cell::new(false) };
+
     /// The debugger's event loop (see [`debugger_loop`]). Registered for tracing with the runtime
     /// passed to [`debugger_loop`] until [`release`] runs.
     static DEBUGGER_LOOP: RefCell<Option<Rc<InvocationState>>> = const { RefCell::new(None) };
@@ -181,10 +201,15 @@ fn before_serving(runtime: &Runtime, config: &RuntimeConfig) -> Result<(), Strin
     }
 }
 
-/// Start a session from `--debug`. Fails if the session fails to start, or if the client
-/// terminated the debuggee before configuring the session.
+/// Start a session from `--debug`. While a snapshot is taken, this only allows debugging in the
+/// instances resumed from it. Fails if the session fails to start, or if the client terminated the
+/// debuggee before configuring the session.
 fn before_content(runtime: &Runtime, config: &RuntimeConfig) -> Result<(), String> {
     match &config.debug {
+        Some(_) if config.pre_initialize => {
+            allow_debugging_in_snapshot(true);
+            Ok(())
+        }
         Some(debug) => {
             start(runtime, debug)?;
             if terminated() {
@@ -201,6 +226,104 @@ fn before_content(runtime: &Runtime, config: &RuntimeConfig) -> Result<(), Strin
 /// its error.
 pub fn terminated() -> bool {
     core_runtime::event_loop::is_terminated()
+}
+
+/// Let instances resumed from the snapshot being taken start a session from `STARLING_DEBUG`
+/// (see `start_after_resume`). `filesystem` is whether those instances can call
+/// `wasi:filesystem` functions. If it is `false`, their sessions don't read source map files.
+pub fn allow_debugging_in_snapshot(filesystem: bool) {
+    DEBUGGING_ALLOWED.with(|allowed| allowed.set(true));
+    FILESYSTEM_DISABLED.with(|disabled| disabled.set(!filesystem));
+}
+
+/// Whether [`allow_debugging_in_snapshot`] was called with `filesystem` set to `false` for the
+/// snapshot this instance takes or was resumed from.
+pub(crate) fn filesystem_disabled() -> bool {
+    FILESYSTEM_DISABLED.with(Cell::get)
+}
+
+/// Start a session from the `STARLING_DEBUG` environment variable in an instance resumed from a
+/// snapshot that [`allow_debugging_in_snapshot`] allowed debugging in. Does nothing after the first
+/// call, without that permission, or without the variable.
+///
+/// The variable is read from `wasi:cli/environment`, since libc's environment is the one captured
+/// in the snapshot. A value that does not parse as a `--debug` configuration, and a
+/// session that fails to start, are reported on stderr, and the instance runs without a session.
+#[cfg(target_arch = "wasm32")]
+pub fn start_after_resume(runtime: &Runtime) {
+    if RESUME_CHECKED.with(|checked| checked.replace(true)) || !DEBUGGING_ALLOWED.with(Cell::get) {
+        return;
+    }
+    let Some((_, value)) = wasip3::cli::environment::get_environment()
+        .into_iter()
+        .find(|(name, _)| name == "STARLING_DEBUG")
+    else {
+        return;
+    };
+    let started = value
+        .parse::<DebugConfig>()
+        .map_err(|error| format!("STARLING_DEBUG is invalid: {error}"))
+        .and_then(|debug| start(runtime, &debug));
+    if let Err(error) = started {
+        eprintln!("debugger: {error}. Running without debugging.");
+    }
+}
+
+/// Prepare the debugger for an export call of a wasm instance, before the call runs any JS.
+///
+/// 1. In an instance resumed from a snapshot, the first call starts a session (see
+///    [`start_after_resume`]).
+/// 2. A `connect` session without a client connects (see [`before_request`]), unless the session
+///    started since the last call. Starting a `connect` session makes the first attempt.
+/// 3. Once a session exists, a task is spawned that runs for the instance's lifetime. It passes
+///    the messages arriving while nothing is paused to the adapter, with the debugger's event loop
+///    active, and drives that loop (see [`RunningLoop::Debugger`]).
+///
+/// Once the client terminated the debuggee, the instance exits with code 0. This happens in this
+/// call if the client terminated it while the call attached the client, and otherwise once the
+/// spawned task saw the termination.
+///
+/// # Safety
+///
+/// `raw_cx` must be valid for the instance's lifetime, with the default global's realm entered
+/// whenever the spawned task is polled.
+#[cfg(target_arch = "wasm32")]
+pub unsafe fn before_export(runtime: &Rc<Runtime>, raw_cx: *mut js::native::RawJSContext) {
+    start_after_resume(runtime);
+    if !STARTED_SINCE_EXPORT.with(|started| started.replace(false)) {
+        before_request(runtime);
+    }
+    exit_if_terminated();
+    if current_session().is_none() || RUNNING_TASK_SPAWNED.with(|spawned| spawned.replace(true)) {
+        return;
+    }
+    // The task holds the debugger's event loop, which `release` unregisters when the runtime is
+    // dropped, so it holds the runtime too.
+    let runtime = Rc::clone(runtime);
+    platform::task::spawn_background(async move {
+        // SAFETY: guaranteed by this function's caller.
+        unsafe {
+            serve_while_running(raw_cx, RunningLoop::Debugger, platform::clock::sleep).await;
+        }
+        drop(runtime);
+        exit_terminated();
+    });
+}
+
+/// If the client terminated the debuggee, end the session and exit the instance with code 0.
+#[cfg(target_arch = "wasm32")]
+pub fn exit_if_terminated() {
+    if terminated() {
+        exit_terminated();
+    }
+}
+
+/// End the session and exit the instance with code 0, after the client terminated the debuggee.
+/// The `exited` and `terminated` events were already sent by [`terminate`].
+#[cfg(target_arch = "wasm32")]
+fn exit_terminated() -> ! {
+    finish(&Ok(()));
+    crate::wasm::exit(0)
 }
 
 /// The debugger's event loop, created and registered with `runtime` for tracing on the first
@@ -243,8 +366,11 @@ fn start(runtime: &Runtime, debug: &DebugConfig) -> Result<(), String> {
     request_interrupts(runtime);
     let (source, connection): (_, Option<Box<dyn Connection>>) = match &debug.transport {
         DebugTransport::Stdio => {
+            #[cfg(not(target_arch = "wasm32"))]
             let connection = crate::native::stdio::connect()
                 .map_err(|e| format!("Starting the debugger's stdio transport failed: {e}"))?;
+            #[cfg(target_arch = "wasm32")]
+            let connection = crate::wasm::stdio::connect();
             (Source::Stdio, Some(Box::new(connection)))
         }
         DebugTransport::Listen { addr, port, .. } => {
@@ -279,6 +405,7 @@ fn start(runtime: &Runtime, debug: &DebugConfig) -> Result<(), String> {
         refused: RefCell::new(Vec::new()),
     });
     SESSION.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&session)));
+    STARTED_SINCE_EXPORT.with(|started| started.set(true));
     debugger_loop(runtime);
     let wait = matches!(debug.transport, DebugTransport::Listen { wait: true, .. });
     let attached = if wait {
@@ -1247,6 +1374,7 @@ pub(crate) fn may_pause() -> bool {
 pub(crate) fn terminate() {
     core_runtime::event_loop::terminate();
     js::jobs::clear_held_jobs();
+    #[cfg(not(target_arch = "wasm32"))]
     crate::native::threads::request_interrupt();
     let Some(session) = current_session() else {
         return;

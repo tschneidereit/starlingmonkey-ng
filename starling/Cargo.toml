@@ -42,13 +42,13 @@ libstarling.workspace = true
 libc = { version = "0.2", optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-wit-bridge.workspace = true
 platform.workspace = true
 web-fetch.workspace = true
+wit-bridge.workspace = true
 
-# The workspace pins `wit-bindgen` to the version `wasip2` and `wasip3` use, so the component
-# contains one wit-bindgen, and so one `run_ctors_once` guard. `__wrap___wasm_call_ctors` in
-# `lib.rs` makes the C++ constructors run once.
+# A wasm32-wasip2 component contains several copies of wit-bindgen: the workspace's, the 0.62 that
+# `wasip2` depends on, and the one std bundles. Each copy has its own `run_ctors_once` guard, and
+# `__wrap___wasm_call_ctors` in `lib.rs` makes the constructors run once.
 [target.'cfg(target_env = "p2")'.dependencies]
 wasip2.workspace = true
 wit-bindgen.workspace = true
@@ -59,6 +59,7 @@ wit-bindgen.workspace = true
 # executor panics when such a task is the only one left to wait on, as in a long-lived streamed
 # response such as server-sent events.
 [target.'cfg(target_env = "p3")'.dependencies]
+debugger.workspace = true
 wasip3.workspace = true
 wit-bindgen = { workspace = true, features = ["inter-task-wakeup"] }
 

@@ -199,6 +199,16 @@ test-serve-wasm-release *ARGS:
     STARLING_WASM_COMPONENT="{{_wasm_out}}/release/starling.wasm" \
         cargo test -p serve-test-support --test serve_wasm_e2e {{ARGS}}
 
+# The recipe builds the p3 component first, which needs `WASI_SDK_PATH` naming a wasi-sdk that
+# builds p3. The suite runs the component under `wasmtime run` and `wasmtime serve`, and needs
+# wasmtime on PATH.
+#
+# Run the wasm debugger tests: a DAP client debugs the p3 component.
+test-debugger-wasm *ARGS:
+    @WASM_TARGET=p3 just build-wasm -p starlingmonkey
+    STARLING_WASM_COMPONENT="{{_target}}/wasm32-wasip3/debug/starling.wasm" \
+        cargo test -p serve-test-support --test debugger_wasm {{ARGS}}
+
 # Run WPT tests against the wasm binary.
 [group('wpt')]
 wpt-test-wasm *PATTERN:

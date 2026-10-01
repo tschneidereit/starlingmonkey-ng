@@ -129,13 +129,15 @@ mod static_init {
 mod wasm_entry {
     use core_runtime::invocation::{InvocationState, OwnedInvocation};
     use libstarling::config::RuntimeConfig;
-    use wit_bridge::run::{report_run_outcome, run_main_export, MainModule};
+    use wit_bridge::run::{run_main_export, MainModule};
 
     /// The body of `wasi:cli/run.run`.
     ///
     /// Call the main module's `run` export in an instance whose top level ran before a
     /// snapshot: a componentized command, or a script wizened with `wizer-initialize`.
-    /// In any other instance, run the script the arguments name.
+    /// In any other instance, run the script the arguments name. A run that a debug client
+    /// terminated succeeds. If the client terminated the debuggee while attaching, `run` isn't
+    /// called.
     async fn run() -> Result<(), ()> {
         let snapshot = if wit_bridge::init::is_initialized() {
             Some((wit_bridge::init::runtime(), MainModule::Bootstrap))
@@ -159,8 +161,25 @@ mod wasm_entry {
         // any, so `run` starts on a fresh loop, after the resume fixups have repaired the
         // clocks.
         libstarling::serve_wasm::fix_up_after_resume();
+        #[cfg(target_env = "p3")]
+        {
+            debugger::start_after_resume(&runtime);
+            if debugger::terminated() {
+                debugger::finish(&Ok(()));
+                return Ok(());
+            }
+        }
         let invocation = OwnedInvocation::new(runtime, InvocationState::new());
-        report_run_outcome(run_main_export(&invocation, main).await)
+        let outcome = run_main_export(&invocation, main).await.into_result();
+        #[cfg(target_env = "p3")]
+        let outcome = if debugger::terminated() {
+            Ok(())
+        } else {
+            outcome
+        };
+        #[cfg(target_env = "p3")]
+        debugger::finish(&outcome);
+        outcome.map_err(|message| eprintln!("{message}"))
     }
 
     /// The body of `wizer-initialize`.
@@ -351,6 +370,8 @@ mod init_export {
             cli: bool,
             raw_http_handler: Option<String>,
             init_location: Option<String>,
+            debug: bool,
+            filesystem: bool,
         ) -> Result<bool, String> {
             init(
                 main,
@@ -359,6 +380,7 @@ mod init_export {
                 cli,
                 raw_http_handler,
                 init_location,
+                debug.then_some(filesystem),
             )
             .await
         }
@@ -381,12 +403,14 @@ mod init_export {
                 cli,
                 raw_http_handler,
                 init_location,
+                None,
             ))
         }
     }
 
     /// Bootstrap the runtime and evaluate the application's modules, as
-    /// `init` in `wit/init.wit` describes.
+    /// `init` in `wit/init.wit` describes. `debug` is the `filesystem`
+    /// argument if `debug` is `true`, and `None` otherwise.
     async fn init(
         main: String,
         main_name: String,
@@ -394,7 +418,12 @@ mod init_export {
         cli: bool,
         raw_http_handler: Option<String>,
         init_location: Option<String>,
+        #[cfg_attr(target_env = "p2", allow(unused_variables))] debug: Option<bool>,
     ) -> Result<bool, String> {
+        #[cfg(target_env = "p3")]
+        if let Some(filesystem) = debug {
+            debugger::allow_debugging_in_snapshot(filesystem);
+        }
         // Registered before `initialize_runtime` calls `Runtime::init`, which
         // fires every global initializer on the default global.
         libstarling::register_builtins();

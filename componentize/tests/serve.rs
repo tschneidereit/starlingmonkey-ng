@@ -279,8 +279,14 @@ async fn deterministic_insecure_seed_is_returned() -> anyhow::Result<()> {
     use componentize::finalize::WasiApiSet;
     let built = &wasi_imports().await.0;
     let finalize = |disabled: &[WasiApiSet], insecure_seed| {
-        let bytes =
-            componentize::finalize::finalize(built, &handler_export(), disabled, insecure_seed)?;
+        let bytes = componentize::finalize::finalize(
+            built,
+            &handler_export(),
+            disabled,
+            insecure_seed,
+            &[],
+            &[],
+        )?;
         anyhow::Ok(Component::new(&ENGINE, &bytes)?)
     };
     let imports = |component: &Component| -> Vec<String> {
@@ -807,6 +813,8 @@ async fn disabling_http_for_a_serve_component_is_refused() {
         &handler_export(),
         &[componentize::finalize::WasiApiSet::Http],
         None,
+        &[],
+        &[],
     )
     .expect_err("a serve component cannot go without `http`");
     let message = format!("{error:#}");

@@ -280,6 +280,7 @@ dependencies = [
  "anyhow",
  "bytes",
  "clap",
+ "dap-framing",
  "futures",
  "hex",
  "http",
@@ -289,6 +290,7 @@ dependencies = [
  "mimalloc",
  "preserve-component-type",
  "proptest",
+ "serde_json",
  "sha2 0.11.1",
  "tokio",
  "url",
@@ -543,6 +545,10 @@ checksum = "ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453"
 dependencies = [
  "hybrid-array",
 ]
+
+[[package]]
+name = "dap-framing"
+version = "0.3.0"
 
 [[package]]
 name = "debugid"

@@ -56,7 +56,8 @@ wit-parser = "0.263"
 mimalloc = "0.1.52"
 
 [dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt"] }
+# The debug suite bounds its requests with `tokio::time::timeout`.
+tokio = { version = "1", features = ["macros", "rt", "time"] }
 proptest = "1.11"
 # `default-features = false` drops `default-send-request`, so no request reaches a real network.
 wasmtime-wasi-http = { version = "50", features = ["p2", "p3"], default-features = false }
@@ -64,3 +65,7 @@ http = "1"
 http-body = "1"
 http-body-util = "0.1"
 futures = "0.3"
+# The debug suite's DAP client reads and writes the protocol's JSON messages, framed by
+# `dap-framing`.
+dap-framing = { path = "../crates/dap-framing" }
+serde_json = "1.0.151"

@@ -483,6 +483,8 @@ dependencies = [
  "libc",
  "platform",
  "serde_json",
+ "wasip3",
+ "wit-bindgen 0.63.0",
 ]
 
 [[package]]
@@ -2578,6 +2580,7 @@ version = "0.3.0"
 dependencies = [
  "core-runtime",
  "dap-framing",
+ "debugger",
  "js",
  "libc",
  "libstarling",
@@ -3471,6 +3474,7 @@ name = "wit-bridge"
 version = "0.3.0"
 dependencies = [
  "core-runtime",
+ "debugger",
  "js",
  "platform",
  "slab",

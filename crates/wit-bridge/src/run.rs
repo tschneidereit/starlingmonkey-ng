@@ -4,8 +4,13 @@
 //!
 //! The runtime's `wasi:cli/run` export calls the `run` function exported by
 //! the application's main module as a bare export. [`run_main_export`] calls it
-//! and runs the event loop until it settles. [`report_run_outcome`] converts the
-//! outcome into the result of `wasi:cli/run.run`.
+//! and runs the event loop until it settles. [`RunOutcome::into_result`]
+//! converts the outcome into a result with the message to report.
+
+#[cfg(target_env = "p3")]
+use std::future::Future as _;
+#[cfg(target_env = "p3")]
+use std::task::Poll;
 
 use core_runtime::event_loop::{run_until, with_event_loop};
 use core_runtime::invocation::OwnedInvocation;
@@ -32,24 +37,21 @@ pub enum RunOutcome {
     Ok,
     /// `run()` threw, rejected or didn't settle. Holds the error message.
     Failed(String),
+    /// A debug client terminated the run before `run()` settled.
+    Terminated,
 }
 
-/// Convert `outcome` into the result of `wasi:cli/run.run`, and print the error
-/// message of a failure to stderr. [`RunOutcome::NoRunExport`] is a failure.
-///
-/// The return type matches the result type of `wasi:cli/run.run`, whose cases
-/// have no values.
-#[allow(clippy::result_unit_err)]
-pub fn report_run_outcome(outcome: RunOutcome) -> Result<(), ()> {
-    match outcome {
-        RunOutcome::Ok => Ok(()),
-        RunOutcome::Failed(message) => {
-            eprintln!("{message}");
-            Err(())
-        }
-        RunOutcome::NoRunExport => {
-            eprintln!("this component exports no `run` function and cannot be run as a CLI tool");
-            Err(())
+impl RunOutcome {
+    /// Convert the outcome into `Ok`, or `Err` with the message to report.
+    /// [`RunOutcome::NoRunExport`] is a failure.
+    pub fn into_result(self) -> Result<(), String> {
+        match self {
+            RunOutcome::Ok | RunOutcome::Terminated => Ok(()),
+            RunOutcome::Failed(message) => Err(message),
+            RunOutcome::NoRunExport => Err(
+                "this component exports no `run` function and cannot be run as a CLI tool"
+                    .to_string(),
+            ),
         }
     }
 }
@@ -110,7 +112,46 @@ impl MainModule {
 /// is then run until the remaining async work is done (see `drain_async_work`).
 ///
 /// Returns [`RunOutcome::NoRunExport`] if `main` doesn't export `run`.
+///
+/// On WASIp3, while `run` runs, debugger messages that arrive while nothing is
+/// paused are passed to the adapter with `invocation`'s loop active (see
+/// `debugger::serve_while_running`). Once the debug client terminated the
+/// debuggee, this cancels the loop's pending futures and returns
+/// [`RunOutcome::Terminated`]. WASIp2 has no debugger.
 pub async fn run_main_export(invocation: &OwnedInvocation, main: MainModule) -> RunOutcome {
+    #[cfg(target_env = "p2")]
+    return run_undebugged(invocation, main).await;
+    #[cfg(target_env = "p3")]
+    {
+        let mut run = std::pin::pin!(run_undebugged(invocation, main));
+        // SAFETY: `MainModule` requires the main module's context to stay valid, with its
+        // default global's realm entered, for as long as the run lasts.
+        let mut debugger = std::pin::pin!(unsafe {
+            debugger::serve_while_running(
+                main.raw_cx(),
+                debugger::RunningLoop::Content(invocation.state().event_loop()),
+                platform::clock::sleep,
+            )
+        });
+        std::future::poll_fn(|cx| {
+            if let Poll::Ready(outcome) = run.as_mut().poll(cx) {
+                // SAFETY: as above.
+                unsafe {
+                    debugger::dispatch_arrived(main.raw_cx(), invocation.state().event_loop())
+                };
+                return Poll::Ready(outcome);
+            }
+            debugger.as_mut().poll(cx).map(|()| {
+                invocation.state().event_loop().cancel_pending_futures();
+                RunOutcome::Terminated
+            })
+        })
+        .await
+    }
+}
+
+/// Like [`run_main_export`], but without the debugger's running-mode dispatch.
+async fn run_undebugged(invocation: &OwnedInvocation, main: MainModule) -> RunOutcome {
     // Phase 1: resolve and call `run`, keeping the value it produced rooted
     // across the awaits below.
     let phase1 = main.with_namespace(|scope, ns| {

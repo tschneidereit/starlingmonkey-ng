@@ -2,7 +2,7 @@
 /// `init` under Wizer. Its version changes whenever the interface does, and the
 /// componentizer accepts a runtime whose version of it differs only in the
 /// patch number.
-package starling:componentize@0.1.0;
+package starling:componentize@0.2.0;
 
 interface init {
   /// `main` is the source of the application's main module, and `main-name` is
@@ -26,6 +26,13 @@ interface init {
   /// module's top level evaluates, or `none` to leave it unset, which makes
   /// reading `location` throw.
   ///
+  /// `debug` lets instances resumed from the snapshot start a debug session from
+  /// the `STARLING_DEBUG` environment variable.
+  ///
+  /// `filesystem` is whether instances resumed from the snapshot can call
+  /// `wasi:filesystem` functions. If it is `false`, the debugger doesn't read
+  /// source map files.
+  ///
   /// `init` returns once the main module's top level, including a top-level
   /// `await`, has finished evaluating.
   init: async func(
@@ -35,6 +42,8 @@ interface init {
     cli: bool,
     raw-http-handler: option<string>,
     init-location: option<string>,
+    debug: bool,
+    filesystem: bool,
   ) -> result<bool, string>;
 }
 
