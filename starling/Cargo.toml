@@ -63,6 +63,10 @@ wasip3.workspace = true
 wit-bindgen = { workspace = true, features = ["inter-task-wakeup"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+dap-framing.workspace = true
+libc = "0.2"
+serde_json.workspace = true
+serve-test-support.workspace = true
 tempfile = "3"
 
 [lints]

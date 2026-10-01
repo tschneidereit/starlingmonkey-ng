@@ -6,7 +6,9 @@
 //! `respondWith`/`waitUntil` settle, and take the response parts. Only the
 //! transport I/O around it differs per target.
 
-use core_runtime::event_loop::{run_until, with_event_loop, EventLoop};
+use core_runtime::event_loop::{
+    run_until, suspended_time, suspension_ended, with_event_loop, EventLoop,
+};
 use core_runtime::invocation::InvocationState;
 use fetch_event::fetch_event::FetchEvent;
 use js::conversion::ToJSVal;
@@ -50,25 +52,31 @@ impl ServeTimeouts {
         RequestClock {
             timeouts: *self,
             deadline: self.end_to_end.map(|limit| Instant::now() + limit),
+            suspended_at_start: suspended_time(),
         }
     }
 }
 
-/// One request's [`ServeTimeouts`], with the `end_to_end` window running.
+/// One request's [`ServeTimeouts`], with the `end_to_end` window running. Time for which the
+/// debugger suspends the event loops doesn't count towards any limit.
 ///
 /// Each phase takes its limit from the respective `*_time_limit` method and enforces it itself, since
 /// aborting means different things depending on the phase.
 pub(crate) struct RequestClock {
     timeouts: ServeTimeouts,
-    /// When the `end_to_end` window closes; `None` for no limit.
+    /// When the `end_to_end` window closes if the event loops are never suspended; `None` for no
+    /// limit.
     deadline: Option<Instant>,
+    /// The [`suspended_time`] when the window started.
+    suspended_at_start: Duration,
 }
 
 impl RequestClock {
     /// What is left of the `end_to_end` window, zero once it has expired.
     pub(crate) fn remaining(&self) -> Option<Duration> {
+        let suspended = suspended_time().saturating_sub(self.suspended_at_start);
         self.deadline
-            .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+            .map(|deadline| (deadline + suspended).saturating_duration_since(Instant::now()))
     }
 
     /// The smaller of a phase's own limit and [`remaining`](Self::remaining).
@@ -103,7 +111,8 @@ impl RequestClock {
 }
 
 /// Run `work` under `time_limit`: `Some(output)` if it finished, `None` if the limit was reached
-/// and `work` interrupted as a result.
+/// and `work` interrupted as a result. Time for which the debugger suspends the event loops
+/// doesn't count towards the limit.
 pub(crate) async fn with_timeout<S, F, W>(
     sleep: &S,
     time_limit: Option<Duration>,
@@ -118,7 +127,16 @@ where
         return Some(work.await);
     };
     futures_lite::future::or(async { Some(work.await) }, async {
-        sleep(limit).await;
+        // Each time a sleep ends, we sleep again for as long as the event loops were suspended
+        // during it.
+        let mut suspended = suspended_time();
+        let mut remaining = limit;
+        while !remaining.is_zero() {
+            sleep(remaining).await;
+            let now_suspended = suspended_time();
+            remaining = now_suspended.saturating_sub(suspended);
+            suspended = now_suspended;
+        }
         None
     })
     .await
@@ -321,6 +339,9 @@ where
     //     the `handle fetch task source`.
     // The task runs inline, on the request's own event loop. Discarding it is the timeout at step
     // 17.4.16.1.
+    // While the debugger suspends the event loops, such as during a pause, no handler starts
+    // running.
+    suspension_ended().await;
     // TODO: make this translation lazy, applied when headers are first changed by content.
     // TODO: and on wasm, don't even read headers from the host until necessary.
     let header_list = header_list(&headers);
@@ -457,34 +478,28 @@ where
         None => {
             // TODO: this should probably move into the `event_handled` promise rejection instead.
             // The `network error` of steps 21.1.2 and 22.2. Which of the failures produced it
-            // only shows up here, in the log.
-            if timed_out {
-                eprintln!(
-                    "serve: the fetch event did not respond within the dispatch or end-to-end \
-                     timeout; answering with a network error"
-                );
+            // only shows up here, in the log. After a debug client terminated the debuggee, the
+            // handler was unwound, and none of these explains the error.
+            let reason = if core_runtime::event_loop::is_terminated() {
+                None
+            } else if timed_out {
+                Some("the fetch event did not respond within the dispatch or end-to-end timeout")
             } else if event.respond_with_error_set() {
-                eprintln!(
-                    "serve: the promise passed to respondWith did not produce a Response; \
-                     answering with a network error"
-                );
+                Some("the promise passed to respondWith did not produce a Response")
             } else if event.is_canceled() && !event.respond_with_entered() {
-                eprintln!(
-                    "serve: the fetch event was canceled with preventDefault() and not responded \
-                     to; answering with a network error"
-                );
+                Some("the fetch event was canceled with preventDefault() and not responded to")
             } else if !FetchEvent::has_listener(scope) {
                 // The script never registered a handler at all. The startup paths refuse that
                 // outright where they can (see [`NO_FETCH_LISTENER`]), so reaching here means they
                 // couldn't: a per-request evaluation under `--serve-isolated`, a snapshot of a
                 // script that exports `run` instead, or a host that owns the instance's lifecycle
                 // and leaves the guest no way to decline.
-                eprintln!("serve: {NO_FETCH_LISTENER}; answering with a network error");
+                Some(NO_FETCH_LISTENER)
             } else {
-                eprintln!(
-                    "serve: no fetch handler responded to the request (respondWith was not \
-                     called); answering with a network error"
-                );
+                Some("no fetch handler responded to the request (respondWith was not called)")
+            };
+            if let Some(reason) = reason {
+                eprintln!("serve: {reason}; answering with a network error");
             }
             return Some(DispatchedFetch {
                 response: None,

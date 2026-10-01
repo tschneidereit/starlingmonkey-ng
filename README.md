@@ -15,6 +15,7 @@ JavaScript application and a WIT world.
 ## Contents
 
 - [Running JavaScript](#running-javascript)
+- [Debugging](#debugging)
 - [Built-in APIs](#built-in-apis)
 - [CLI Reference](#cli-reference)
 - [Componentizing JavaScript](#componentizing-javascript)
@@ -100,6 +101,147 @@ starlingmonkey --legacy-script old-code.js
 
 ---
 
+## Debugging
+
+`starlingmonkey --debug=stdio main.js` runs as a [Debug Adapter Protocol](https://microsoft.github.io/debug-adapter-protocol/)
+adapter on stdin and stdout. The script starts once the client sends `configurationDone`, so
+breakpoints set during configuration apply to its first line. Console output and the runtime's
+own diagnostics appear in the client's debug console. Each console message is located at the line
+of its console call, and `console.group`, `console.groupCollapsed` and `console.groupEnd` group
+the messages between them.
+
+The debugger supports line and column breakpoints (bound when their module loads), `debugger;`
+statements, pausing, stepping (including over `await` and `yield`), call stacks, scopes, variables
+and `setVariable`, evaluation while paused or running, and source text for code without a file
+path. A `fetch` or timer an
+`evaluate` starts while paused makes progress once the debuggee resumes. A promise reaction it
+queues while paused, as in `Promise.resolve().then(f)`, runs at the next microtask checkpoint
+after the debuggee resumes. An `evaluate` before `configurationDone` can start timers and `fetch`,
+but only serve modes run them (see [Serving](#serving)).
+
+Breakpoints can have a condition, a hit condition and a log message. A breakpoint counts a hit
+when its condition evaluates to a truthy value, or on every execution without a condition. A
+condition that throws doesn't count a hit, and its error appears in the debug console. A hit
+condition is a count with an optional operator: `>`, `>=`, `<`, `<=`, `==` (or `=`, `===`), or `%`
+for every multiple of the count. A count without an operator works as `>=`. A breakpoint with a log
+message is a logpoint: instead of stopping, it writes the message to the debug console, with each
+`{expression}` replaced by its value and `{{`, `}}` by single braces. Breakpoints reached while a
+condition or a logpoint's expression runs are ignored.
+
+Scripts with a source map are debugged in their original sources, such as TypeScript files. The
+map is named by the script's `//# sourceMappingURL=` comment: a `data:` URL, or a path or `file:`
+URL relative to the script, which the runtime must be able to read. On wasm, that means a file in
+a directory the host mounts into the guest. A component built with `starling-componentize
+--debug`, and a snapshot taken with `--debug`, read only `data:` URLs, so their scripts need inline
+maps. Maps of other URLs, and maps longer than 64 MiB, are ignored. A map's `sources` are resolved against the map's path, or against the script's path for
+a `data:` URL. Breakpoints set in an original source bind to the code that maps to their line, and
+stack frames, stops, steps and console output are reported at original positions. A step doesn't
+stop in code that the map doesn't map. An original source that isn't a path, such as
+`webpack:///app.ts`, is served from the map's `sourcesContent` by the `source` request.
+With `"sourceMaps": false` in the launch or attach configuration, maps aren't loaded, and
+breakpoints, stack frames and steps use the generated scripts.
+
+The exception filters stop at thrown exceptions. "All Exceptions" stops where any exception is
+thrown. "Uncaught Exceptions" stops where an exception is thrown that no `try` block with a `catch`
+clause is expected to catch. In an async function, a rejection counts as caught if an `await`
+inside a `try` block, a rejection handler, or a promise chain leading to one of these is attached
+to its promise when the exception is thrown. An async function whose promise has none of these
+yet counts as awaited by its caller. Exceptions thrown by `evaluate`, by conditions and by
+logpoints don't stop.
+
+Natively, a `pause` request interrupts running JavaScript, including a loop that calls no
+function, such as `while (true) n++`. `terminate`, or `disconnect` with `terminateDebuggee`, ends
+the paused or running code uncatchably and exits with code 0. After it, no further task or promise
+reaction runs, including timers that are already due.
+
+Hover evaluations stop at a possible side effect or after 100 ms. Expanding an accessor property
+calls its getter, which is stopped after 100 ms. A `variables` response lists at most 1000 array
+elements, and strings are shortened to 10000 characters except when copied (`evaluate` with
+context `clipboard`). Promises show their state and result. Maps, Sets, WeakMaps and WeakSets list
+their entries under `[[Entries]]`, paged like array elements, without running any of the script's
+code.
+
+With `--debug=stdio`, stderr is forwarded to the client as `output` events. Output written right
+before a crash, such as a failed assertion, can be lost with the process.
+
+### Transports
+
+`--debug` takes one of these forms:
+
+- `stdio`: the process is the adapter, on stdin and stdout.
+- `listen:<port>` or `listen:<addr>:<port>`: a TCP listener on `<addr>`, or on `127.0.0.1` without
+  one. Once bound, it prints `debugger listening on <addr>:<port>` to stderr, and port `0` picks a
+  free port. It serves one client at a time, and accepts the next client after one disconnects.
+  With `,wait` (`listen:9229,wait`), the script starts once a client has attached and sent
+  `configurationDone`. Without it, the script starts at once and a client can attach at any time.
+- `connect:<host>:<port>`: a TCP connection to a client listening on `<host>`. The connection
+  attempt times out after 1000 ms, or after `<ms>` with `,timeout=<ms>`
+  (`connect:127.0.0.1:9230,timeout=250`). `timeout=0` sets no limit. If no client accepts the
+  connection, the failure is printed to stderr and the script runs without debugging.
+
+`stdio` and `connect` start the script once the client sends `configurationDone`. An IPv6 address
+can be written with or without brackets (`listen:[::1]:9229`, `connect:::1:9230`), and `listen`
+needs a port after it. The `debugger listening on` line prints an IPv6 address in brackets
+(`[::1]:9229`).
+
+A debug session can evaluate arbitrary code in the debuggee, and the connection is unauthenticated
+plain TCP. Bind `listen` to a loopback address unless everyone who can reach the port is trusted,
+and reach a remote instance through an SSH tunnel or a similar private channel. `connect` trusts
+whatever answers at the configured host.
+
+### Serving
+
+`--debug` also works with `--serve`:
+
+- `stdio` starts the session before the content script, and the server starts once the client
+  sends `configurationDone`.
+- `listen:<port>,wait` waits for a client to attach and configure the session before the server
+  starts. Without `,wait`, the server starts at once and a client can attach at any time.
+- `connect:<host>:<port>` connects at startup. After a client disconnects, the next request
+  connects again and waits until the new client is configured. If nothing listens, requests are
+  served without debugging, and the failure is reported once until a connection succeeds again.
+  After a failed attempt, requests don't try again until the connect timeout (1000 ms if it is
+  `0`) has elapsed. Then the next request makes one attempt. Resolving a host name takes extra
+  time the timeout doesn't cover.
+- With `--serve-isolated`, each request's global is a debuggee, so breakpoints bind when the
+  request evaluates the script. An `evaluate` while nothing is paused runs in the default global,
+  so it cannot see the state the script sets up in a request's global.
+
+A pause stops the whole server. No request handler starts while the debuggee is paused, and
+requests in flight wait until it resumes. The time spent paused doesn't count towards the
+dispatch, response-body, `waitUntil`, end-to-end and request-read timeouts. Natively, the
+idle timeout of a connection that hasn't sent a complete request head still runs during a pause.
+Promise
+reactions an `evaluate` queues while paused run at the next microtask checkpoint after the resume,
+which can belong to another request. Timers and `fetch` an `evaluate` starts before
+`configurationDone` run once the session is configured.
+
+### Clients
+
+With nvim-dap, the `starling` adapter runs a script over stdio, and `starling_listen` attaches to
+a debuggee started with `--debug=listen:9229`:
+
+```lua
+local dap = require("dap")
+dap.adapters.starling = function(callback, config)
+  callback({ type = "executable", command = "starlingmonkey", args = { "--debug=stdio", config.program } })
+end
+dap.adapters.starling_listen = { type = "server", host = "127.0.0.1", port = 9229 }
+dap.configurations.javascript = {
+  { type = "starling", request = "launch", name = "Debug with Starling", program = "${file}" },
+  { type = "starling_listen", request = "attach", name = "Attach to port 9229" },
+}
+```
+
+`launch` and `attach` accept `stopOnEntry`, `sourceMaps`, and `localRoot`/`remoteRoot` to map
+paths inside the runtime to paths on the client. `"sourceMaps": false` turns source maps off.
+Under `--debug`, the entry script's path is canonicalized, and imported modules are named by their
+canonical paths too, so `remoteRoot` has to be a canonical path: on macOS, `/private/tmp/app`
+rather than `/tmp/app`. Without them, a client path and a script path match when one ends with the
+other at a path segment boundary.
+
+---
+
 ## Built-in APIs
 
 ### C++ built-ins
@@ -143,7 +285,7 @@ Options:
       --request-read-timeout <SECONDS> Give up on a client that stopped sending (default 30)
       --keepalive-timeout <SECONDS>    Close an idle kept-alive connection (default 30)
   -v, --verbose                        No effect
-  -d, --debug                          No effect
+  -d, --debug <TRANSPORT>              Debug over the Debug Adapter Protocol (`stdio`, `listen:[<addr>:]<port>[,wait]`, `connect:<host>:<port>[,timeout=<ms>]`)
       --strip-path-prefix <PREFIX>     No effect
   -h, --help                           Print help
 ```
@@ -433,6 +575,9 @@ the runtime targets. That is, a runtime built for `wasm32-wasip2` will export
 Trying to target a world with `async` functions, or using `stream` or `future`, will fail with a
 `wasm32-wasip2` runtime. That limitation could be lifted, though it's advisable to use a P3 runtime
 when targeting host environments that support WASIp3.
+
+A `wasm32-wasip2` runtime has no debugger. It refuses `--debug`, and `componentize --debug` fails
+if it is used with such a runtime.
 
 ### Disabling WASI features
 
@@ -1188,8 +1333,11 @@ settling that needs the scope.
 - [wasmtime](https://github.com/bytecodealliance/wasmtime), to run the wasm tests and the wasm WPT
   harness
 - [wasm-tools](https://github.com/bytecodealliance/wasm-tools), to build the runtime component
-- [Node.js](https://nodejs.org/), to run the WPT harness, the componentizer's TypeScript test and
-  `just npm-componentize`
+- [Node.js](https://nodejs.org/) and npm, to build the runtime, and to run the WPT harness, the
+  componentizer's TypeScript test, `just npm-componentize` and the debugger adapter's checks in
+  `just check-all`. A build of the runtime bundles the debugger's DAP adapter with esbuild, and
+  the first build installs esbuild with `npm ci` in `crates/debugger/adapter`, which needs network
+  access
 
 [`.github/tool-versions.env`](.github/tool-versions.env) lists the versions CI uses.
 
@@ -1205,6 +1353,11 @@ just clippy            # run clippy
 just check             # fmt-check + clippy + the examples' tests + the componentizer's unit tests
 just check-all         # more extensive tests, including GC checks
 ```
+
+The debugger's end-to-end tests are one binary, `cargo test --features debugmozjs -p starlingmonkey
+--test debugger`. `just test-debugger-wasm` runs them against the wasm32-wasip3 component, and
+`just test-dap-relay` runs the relay's. Both need wasmtime: with `STARLING_WASM_COMPONENT` or
+`STARLING_DAP_RELAY` set and no wasmtime on `PATH`, the suite fails.
 
 `just test` invokes `cargo test` with the right feature set and passes
 `--workspace` by default. It accepts all additional arguments to `cargo test`,

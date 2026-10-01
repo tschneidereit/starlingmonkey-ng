@@ -5,9 +5,9 @@
 # SpiderMonkey's GC zeal is controlled by the JS_GC_ZEAL environment variable:
 #   JS_GC_ZEAL="mode,frequency" or "mode1;mode2,frequency"
 #
-# Without package arguments, the tests of `js`, `core-runtime`, `wit-bridge` and the builtin
-# crates run. `libstarling` is left out: its serve tests have wall-clock timeouts that GC zeal
-# exceeds.
+# Without package arguments, the tests of `js`, `core-runtime`, `wit-bridge`, `debugger` and the
+# builtin crates run. `libstarling` is left out: its serve tests have wall-clock timeouts that GC
+# zeal exceeds.
 #
 # Usage:
 #   ./scripts/test-gc-zeal.sh                     # Quick zeal modes, the default packages
@@ -88,7 +88,7 @@ done
 
 if [[ "$PACKAGE_SELECTED" == false ]]; then
     CARGO_ARGS=(
-        -p js -p core-runtime -p wit-bridge
+        -p js -p core-runtime -p wit-bridge -p debugger
         -p cpp-builtins -p fetch-event -p web-encoding -p web-fetch -p web-globals -p web-streams -p web-url
         ${CARGO_ARGS[@]+"${CARGO_ARGS[@]}"}
     )

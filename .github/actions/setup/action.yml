@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0-WITH-LLVM-exception
 name: Setup build environment
-description: Install system deps, Rust toolchain, WASI SDK, wasmtime, wasm-tools, and configure sccache.
+description: Install system deps, Rust toolchain, Node, WASI SDK, wasmtime, wasm-tools, and configure sccache.
 
 inputs:
   target:
@@ -28,6 +28,11 @@ runs:
     - name: Install Rust toolchain
       shell: bash
       run: rustup show
+
+    # The `debugger` crate's build script bundles the debugger's DAP adapter with esbuild.
+    - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      with:
+        node-version: ${{ env.NODE_VERSION }}
 
     - name: Add wasm32-wasip2 target
       if: inputs.target == 'wasm32-wasip2'

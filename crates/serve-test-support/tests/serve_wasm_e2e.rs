@@ -8,8 +8,8 @@
 //! parsing, connection management, instance lifecycle — in which case the divergence is commented
 //! at the code site and the test pins whatever contract the guest does have.
 //!
-//! Skipped, loudly, unless `STARLING_WASM_COMPONENT` names the component to test and `wasmtime`
-//! is on PATH; `just test-serve-wasm` builds the component and runs the suite.
+//! Skipped, loudly, unless `STARLING_WASM_COMPONENT` names the component to test, which needs
+//! `wasmtime` on PATH; `just test-serve-wasm` builds the component and runs the suite.
 
 #![cfg(not(target_arch = "wasm32"))]
 

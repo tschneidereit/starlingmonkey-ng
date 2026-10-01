@@ -8,11 +8,15 @@ license.workspace = true
 authors.workspace = true
 edition.workspace = true
 
-# Deliberately dependency-free: the wasm serve end-to-end suite lives here so that running it
-# builds only this crate and the component, not the native engine.
+# The wasm serve end-to-end suite and the wasm debugger suite live here so that running them builds
+# only this crate, its engine-free dependencies and the component, not the native engine.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+dap-framing.workspace = true
+serde_json.workspace = true
+tempfile = "3"
 
 [lib]
-# No unit tests. The integration test in `tests/` links the lib.
+# No unit tests. The integration tests in `tests/` link the lib.
 test = false
 
 [lints]

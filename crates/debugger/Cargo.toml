@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: Apache-2.0-WITH-LLVM-exception
+
+[package]
+name = "debugger"
+version.workspace = true
+repository.workspace = true
+license.workspace = true
+authors.workspace = true
+edition.workspace = true
+
+[features]
+debugmozjs = ["js/debugmozjs", "cpp-builtins/debugmozjs"]
+
+# The tests are in `tests/internals.rs`. A wasm build of the lib's test harness links the engine.
+[lib]
+test = false
+
+[dependencies]
+core-runtime.workspace = true
+cpp-builtins.workspace = true
+dap-framing.workspace = true
+data-url.workspace = true
+event-listener.workspace = true
+js.workspace = true
+platform.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+libc = "0.2.189"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+futures-lite.workspace = true
+
+[lints]
+workspace = true

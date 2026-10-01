@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 const WASI_FLAGS: &str = "-Scli=y,inherit-env=y,inherit-network=y,http=y";
 
 /// The prefix `core_runtime::event_loop::trace_idle` writes before its tag. Duplicated from
-/// `core_runtime::event_loop::IDLE_TRACE` to keep this crate dependency-free; `libstarling`'s
-/// test support checks the copies against each other at compile time.
+/// `core_runtime::event_loop::IDLE_TRACE` to keep this crate independent of the engine.
+/// `libstarling`'s test support checks the copies against each other at compile time.
 pub const IDLE_TRACE: &str = "starling: event loop idle ";
 
 /// Codegen options for every `wasmtime` invocation here.
@@ -29,7 +29,7 @@ pub const IDLE_TRACE: &str = "starling: event loop idle ";
 /// over a component this size. The cost is that native profilers can no longer unwind through wasm
 /// frames. JS exceptions and wasm traps have their own stacks, so a failure's serve log is
 /// unchanged.
-const CODEGEN_FLAGS: [&str; 2] = ["-C", "native-unwind-info=n"];
+pub const CODEGEN_FLAGS: [&str; 2] = ["-C", "native-unwind-info=n"];
 
 /// How long a request may take before the harness calls the server hung. Generous: every case here
 /// responds in milliseconds unless it is testing a bound of its own.
@@ -148,8 +148,14 @@ impl Serve {
     /// Run the guest's SpiderMonkey under a GC zeal mode (`mode,frequency`, as
     /// `scripts/test-gc-zeal.sh` documents them). Reaches the engine through the environment,
     /// which `-Sinherit-env=y` passes on; only a `debugmozjs` build acts on it.
-    pub fn gc_zeal(mut self, mode: &str) -> Self {
-        self.env.push(("JS_GC_ZEAL".into(), mode.into()));
+    pub fn gc_zeal(self, mode: &str) -> Self {
+        self.env("JS_GC_ZEAL", mode)
+    }
+
+    /// Set the environment variable `name` to `value` for the server, which `-Sinherit-env=y`
+    /// passes on to the guest.
+    pub fn env(mut self, name: &str, value: &str) -> Self {
+        self.env.push((name.into(), value.into()));
         self
     }
 
@@ -174,7 +180,7 @@ impl Serve {
         self
     }
 
-    /// Start the server, or return `None` when the wasm component or `wasmtime` is missing.
+    /// Start the server, or return `None` to skip if [`component`] returns `None`.
     pub fn start(self) -> Option<WasmServer> {
         let component = component()?;
         let dir = work_dir();
@@ -455,37 +461,44 @@ pub fn message_body(response: &str) -> String {
 /// The component under test, or `None` to skip the suite, with one note per test run.
 ///
 /// `STARLING_WASM_COMPONENT` set and present: run against it, so the suite only ever tests a
-/// component something just built. Set but missing: panic, so a stale path does not turn into a
-/// skip. Unset, or `wasmtime` not on PATH: skip; `just test-serve-wasm` builds the component and
-/// runs the suite.
+/// component something just built. Set but missing, or set without `wasmtime` on PATH: panic, so a
+/// stale path or a missing host does not turn into a skip. Unset: skip; `just test-serve-wasm`
+/// builds the component and runs the suite.
 pub fn component() -> Option<PathBuf> {
+    component_for(
+        "STARLING_WASM_COMPONENT",
+        "the wasm serve end-to-end tests",
+        "just test-serve-wasm",
+    )
+}
+
+/// Return the component the environment variable `variable` names, or `None` to skip the suite
+/// `tests`, following the rules [`component`] documents for `STARLING_WASM_COMPONENT`. The skip
+/// note names `tests` and `recipe`, the just recipe that builds the component and runs the suite.
+pub fn component_for(variable: &str, tests: &str, recipe: &str) -> Option<PathBuf> {
     static NOTED: std::sync::Once = std::sync::Once::new();
-    let configured = std::env::var_os("STARLING_WASM_COMPONENT").map(PathBuf::from);
-    if let Some(component) = &configured {
+    if let Some(component) = std::env::var_os(variable).map(PathBuf::from) {
         assert!(
             component.is_file(),
-            "STARLING_WASM_COMPONENT is set, but there is no component at {}",
+            "{variable} is set, but there is no component at {}",
             component.display()
         );
-        if wasmtime_version().is_some() {
-            // Absolutized: each server runs in a work directory of its own and hands the path to
-            // `wasmtime` from there.
-            return Some(component.canonicalize().unwrap());
-        }
+        assert!(
+            wasmtime_version().is_some(),
+            "{variable} is set, but wasmtime is not on PATH"
+        );
+        // Absolutized: each server runs in a work directory of its own and hands the path to
+        // `wasmtime` from there.
+        return Some(component.canonicalize().unwrap());
     }
     NOTED.call_once(|| {
-        let missing = if configured.is_some() {
-            "wasmtime is not on PATH"
-        } else {
-            "STARLING_WASM_COMPONENT is not set"
-        };
         // Written to `stderr` directly: `eprintln!` inside a test is captured and only shown for
         // a failure, and every test here passes when it skips.
         use std::io::Write;
         let _ = writeln!(
             std::io::stderr(),
-            "SKIPPING the wasm serve end-to-end tests: {missing}\n\
-             Run `just test-serve-wasm` to build the component and run them."
+            "SKIPPING {tests}: {variable} is not set\n\
+             Run `{recipe}` to build the component and run them."
         );
     });
     None
@@ -542,7 +555,7 @@ fn wasmtime_version() -> Option<&'static str> {
 ///
 /// A precompiled artifact loads only into a runtime configured the same way, so the stamp covers
 /// the `wasmtime` version and [`CODEGEN_FLAGS`] alongside the component's own timestamp.
-fn precompiled(component: &Path) -> Option<PathBuf> {
+pub fn precompiled(component: &Path) -> Option<PathBuf> {
     let out = component.with_extension("cwasm");
     let stamp_path = component.with_extension("cwasm.stamp");
     let version = wasmtime_version()?;
@@ -634,7 +647,7 @@ fn work_dir() -> PathBuf {
 ///
 /// `--keep-init-func` because dropping the init export — wizer's default — leaves the component
 /// referring to a core export that is no longer there, and the snapshot then fails to load at all.
-fn snapshot_with_wizer(dir: &Path, component: &Path, out: &Path, config: &str, no_zeal: bool) {
+pub fn snapshot_with_wizer(dir: &Path, component: &Path, out: &Path, config: &str, no_zeal: bool) {
     let mut command = Command::new("wasmtime");
     command
         .current_dir(dir)
