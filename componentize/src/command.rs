@@ -122,7 +122,8 @@ pub struct Common {
     ///
     /// The target world also imports every interface that the runtime imports,
     /// with the functions that the runtime imports, except those of the WASI
-    /// APIs named by `--disable`.
+    /// APIs named by `--disable` and `wasi:sockets`, which the runtime imports
+    /// for its debugger.
     ///
     /// `-w`, `--export-cli` or `--export-http` is required.
     #[arg(short = 'w', long, global = true, value_name = "PATH")]
@@ -190,7 +191,9 @@ pub struct Common {
     /// The component imports none of the interfaces of a disabled API. Calling
     /// one of their functions traps, except that a disabled clock returns zero.
     /// An API whose interfaces are used by the interfaces of another API can't
-    /// be disabled alone. The error names the API to disable with it.
+    /// be disabled alone. The error names the API to disable with it. Without
+    /// `--debug`, `sockets` is disabled, except for the interfaces the world
+    /// imports itself.
     #[arg(long, global = true, value_delimiter = ',', value_enum)]
     pub disable: Vec<crate::finalize::WasiApiSet>,
 }
@@ -254,6 +257,15 @@ pub struct Componentize {
     /// Keep the compiled component out of wasmtime's global compilation cache.
     #[arg(long)]
     pub no_cache: bool,
+
+    /// Build a debuggable component: it starts a debug session from the
+    /// `STARLING_DEBUG` environment variable, for example
+    /// `STARLING_DEBUG=listen:9229,wait`, and imports the `wasi:sockets`
+    /// interfaces the debug connection uses. A component built without it
+    /// ignores the variable and imports no `wasi:sockets` interface the world
+    /// does not import itself.
+    #[arg(long)]
+    pub debug: bool,
 }
 
 #[derive(clap::Args, Debug)]
@@ -529,6 +541,7 @@ fn componentize(
                 base_directory: Some(&base_directory),
                 disabled: &common.disable,
                 insecure_seed: componentize.deterministic_insecure_random_seed,
+                debug: componentize.debug,
                 init_location: componentize.init_location.as_ref().map(url::Url::as_str),
                 cache: !componentize.no_cache,
             },
@@ -576,6 +589,23 @@ mod tests {
         // `STARLING_RUNTIME` is read when the runtime is loaded, not parsed into
         // the option.
         assert_eq!(c.runtime.runtime, None);
+        assert!(!c.debug);
+    }
+
+    #[test]
+    fn debug_flag_parses() {
+        let options = Options::try_parse_from([
+            "starling-componentize",
+            "--export-http",
+            "componentize",
+            "app.js",
+            "--debug",
+        ])
+        .unwrap();
+        let Some(Command::Componentize(c)) = &options.command else {
+            panic!("expected the componentize subcommand");
+        };
+        assert!(c.debug);
     }
 
     /// The seed is a 128-bit number in decimal or `0x`-prefixed hex.

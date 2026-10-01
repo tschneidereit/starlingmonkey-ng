@@ -5,24 +5,24 @@
 //! [`register`] installs the runtime hooks. If `--debug` is set, the session starts before the
 //! content script. For `stdio`, for `connect` with a reachable client, and for `listen` with
 //! `,wait`, the content script waits until the DAP client sends `configurationDone`. [`finish`]
-//! ends the session before the process exits.
+//! ends the session before the process exits. In an instance resumed from a snapshot,
+//! `start_after_resume` starts the session from `STARLING_DEBUG` instead.
 
-#[cfg(not(target_arch = "wasm32"))]
 mod connection;
-#[cfg(not(target_arch = "wasm32"))]
 mod debugger_global;
 #[cfg(not(target_arch = "wasm32"))]
 mod native;
-#[cfg(not(target_arch = "wasm32"))]
 mod sequencer;
-#[cfg(not(target_arch = "wasm32"))]
 mod session;
+#[cfg(target_arch = "wasm32")]
+mod wasm;
 
-#[cfg(not(target_arch = "wasm32"))]
 pub use session::{
-    before_request, dispatch_arrived, finish, finish_run, register, register_for_serve,
-    serve_while_running, terminated, RunningLoop,
+    allow_debugging_in_snapshot, before_request, dispatch_arrived, finish, finish_run, register,
+    register_for_serve, serve_while_running, terminated, RunningLoop,
 };
+#[cfg(target_arch = "wasm32")]
+pub use session::{before_export, exit_if_terminated, start_after_resume};
 
 /// Exported for `tests/internals.rs` only.
 #[doc(hidden)]

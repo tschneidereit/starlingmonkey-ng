@@ -67,36 +67,36 @@ impl LintPass for NotracePass {
     }
 }
 
-fn get_must_not_have_traceable(sym: &Symbols, attrs: &[hir::Attribute]) -> Option<usize> {
-    attrs
-        .iter()
-        .find(|attr| {
-            attr.path_matches(&[
-                sym.crown,
-                sym.trace_in_no_trace_lint,
-                sym.must_not_have_traceable,
-            ])
-        })
-        .map(|x| match &x.get_normal_item().args {
-            AttrArgs::Empty => 0,
-            AttrArgs::Delimited(a) => match a
-                .tokens
-                .iter()
-                .next()
-                .expect("Arguments not found for must_not_have_traceable")
-            {
-                TokenTree::Token(tok, _) => match tok.kind {
-                    TokenKind::Literal(lit) => lit.symbol.as_str().parse().unwrap(),
-                    _ => panic!("must_not_have_traceable expected integer literal here"),
-                },
-                TokenTree::Delimited(..) => {
-                    todo!("must_not_have_traceable does not support multiple notraceable positions")
-                },
+fn get_must_not_have_traceable(sym: &Symbols, tcx: ty::TyCtxt<'_>, did: DefId) -> Option<usize> {
+    tcx.tool_attrs(
+        did,
+        &[
+            sym.crown,
+            sym.trace_in_no_trace_lint,
+            sym.must_not_have_traceable,
+        ],
+    )
+    .next()
+    .map(|x| match &x.args {
+        AttrArgs::Empty => 0,
+        AttrArgs::Delimited(a) => match a
+            .tokens
+            .iter()
+            .next()
+            .expect("Arguments not found for must_not_have_traceable")
+        {
+            TokenTree::Token(tok, _) => match tok.kind {
+                TokenKind::Literal(lit) => lit.symbol.as_str().parse().unwrap(),
+                _ => panic!("must_not_have_traceable expected integer literal here"),
             },
-            _ => {
-                panic!("must_not_have_traceable does not support key-value arguments")
+            TokenTree::Delimited(..) => {
+                todo!("must_not_have_traceable does not support multiple notraceable positions")
             },
-        })
+        },
+        _ => {
+            panic!("must_not_have_traceable does not support key-value arguments")
+        },
+    })
 }
 
 fn find_jstraceable<'tcx>(cx: &LateContext<'tcx>) -> Option<DefId> {
@@ -133,10 +133,7 @@ fn incorrect_no_trace<'tcx, I: Into<MultiSpan> + Copy>(
         };
         let recur_into_subtree = match t.kind() {
             ty::Adt(did, substs) => {
-                if let Some(pos) = get_must_not_have_traceable(sym, {
-                    #[allow(deprecated)]
-                    cx.tcx.get_all_attrs(did.did())
-                }) {
+                if let Some(pos) = get_must_not_have_traceable(sym, cx.tcx, did.did()) {
                     let inner = substs.type_at(pos);
                     if inner.is_primitive_ty() {
                         cx.lint(EMPTY_TRACE_IN_NO_TRACE, |lint| {

@@ -9,7 +9,7 @@
 #   ./scripts/test-wizer.sh            # build the component, then run every case
 #   ./scripts/test-wizer.sh --no-build # reuse the component already in target/
 #
-# `WASM_TARGET` selects the target, as `p2`, `p3` or a full triple. It defaults to `p2`.
+# `WASM_TARGET` selects the target, as `p2`, `p3` or a full triple. It defaults to `p3`.
 #
 # Requires `wasmtime` on PATH (for both the `wizer` subcommand and `serve`).
 
@@ -18,13 +18,12 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 . scripts/wasm-target.sh
 
-TARGET="$(wasm_target "${WASM_TARGET:-p2}")"
-read -r -a CARGO <<<"$(wasm_cargo "$TARGET")"
+TARGET="$(wasm_target "${WASM_TARGET:-p3}")"
 COMPONENT="${CARGO_TARGET_DIR:-target}/$TARGET/debug/starling.wasm"
 WASI_FLAGS=(-Scli=y,inherit-env=y,http=y)
 
 if [[ "${1:-}" != "--no-build" ]]; then
-    "${CARGO[@]}" build --target "$TARGET" --features debugmozjs -p starlingmonkey
+    cargo build --target "$TARGET" --features debugmozjs -p starlingmonkey
 fi
 
 if ! command -v wasmtime >/dev/null; then
@@ -186,7 +185,8 @@ JS
 else
     echo "SKIP - host I/O still in flight fails the snapshot (no hanging upstream)"
 fi
-kill "$hang_server" 2>/dev/null || true
+# On SIGTERM, `wasmtime serve` waits for the requests in flight, and these never finish.
+kill -KILL "$hang_server" 2>/dev/null || true
 wait "$hang_server" 2>/dev/null || true
 
 # A resumed instance starts from state captured in another process, so anything anchored to that

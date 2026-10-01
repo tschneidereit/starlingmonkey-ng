@@ -34,7 +34,7 @@ pub trait TyCtxtExt {
 
 impl TyCtxtExt for TyCtxt<'_> {
     fn has_attrs_with_path(self, did: impl Into<DefId>, attrs: &[Symbol]) -> bool {
-        self.get_attrs_by_path(did.into(), attrs).next().is_some()
+        self.tool_attrs(did, attrs).next().is_some()
     }
 }
 

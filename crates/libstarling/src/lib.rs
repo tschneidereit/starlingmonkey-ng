@@ -59,6 +59,22 @@ pub fn apply_pre_init_config(config: &config::RuntimeConfig) -> Result<(), Strin
     Ok(())
 }
 
+/// Canonicalize the entry script's path. The entry script's filename becomes its URL in the
+/// debugger, which maps only absolute paths to client paths. A path that cannot be canonicalized
+/// is kept as given. Does nothing for a `-e` script.
+#[cfg(any(not(target_arch = "wasm32"), target_env = "p3"))]
+fn canonicalize_script_path(config: &mut config::RuntimeConfig) {
+    if config.eval_script.is_some() {
+        return;
+    }
+    if let Some(path) = std::fs::canonicalize(&config.script_path)
+        .ok()
+        .and_then(|path| path.into_os_string().into_string().ok())
+    {
+        config.script_path = path;
+    }
+}
+
 /// Run a JavaScript script or module on native targets.
 ///
 /// Registers all builtin globals, then delegates to [`serve_native::serve`] if `--serve` is set,
@@ -70,16 +86,7 @@ pub fn run(mut config: config::RuntimeConfig) -> Result<(), String> {
     register_builtins();
     let debug = config.debug.clone();
     if debug.is_some() {
-        // The entry script's filename becomes its URL in the debugger, which maps only absolute
-        // paths to client paths. A path that cannot be canonicalized is kept as given.
-        if config.eval_script.is_none() {
-            if let Some(path) = std::fs::canonicalize(&config.script_path)
-                .ok()
-                .and_then(|path| path.into_os_string().into_string().ok())
-            {
-                config.script_path = path;
-            }
-        }
+        canonicalize_script_path(&mut config);
         if config.serve.is_none() {
             debugger::register();
         }
@@ -106,13 +113,38 @@ pub fn run(mut config: config::RuntimeConfig) -> Result<(), String> {
 /// the event loop awaits async-lowered imports such as `monotonic_clock::wait_for`. On WASIp2, it
 /// must run inside [`platform::task::block_on`]. A run that a debug client terminated succeeds.
 #[cfg(target_arch = "wasm32")]
-pub async fn run(config: config::RuntimeConfig) -> Result<(), String> {
+pub async fn run(
+    #[cfg_attr(target_env = "p2", allow(unused_mut))] mut config: config::RuntimeConfig,
+) -> Result<(), String> {
     apply_pre_init_config(&config)?;
     register_builtins();
-    if config.debug.is_some() {
-        return Err("--debug is only supported by the native `starlingmonkey` binary".to_string());
+    #[cfg(target_env = "p3")]
+    let debug = config.debug.clone();
+    #[cfg(target_env = "p3")]
+    if debug.is_some() {
+        canonicalize_script_path(&mut config);
+        debugger::register();
     }
+    let result = run_wasm(config).await;
+    #[cfg(target_env = "p3")]
+    let result = match debug {
+        Some(debug) => {
+            let result = if debugger::terminated() {
+                Ok(())
+            } else {
+                result
+            };
+            debugger::finish_run(&debug, &result);
+            result
+        }
+        None => result,
+    };
+    result
+}
 
+/// The body of the wasm32 [`run`], after the builtins are registered.
+#[cfg(target_arch = "wasm32")]
+async fn run_wasm(config: config::RuntimeConfig) -> Result<(), String> {
     // `--serve` has no meaning for this entry point. Serving on wasm is the `wasi:http/handler`
     // export (see `serve_wasm`), which the host invokes directly — the component exports both, and
     // running it as a command is the host having picked the other one. Say so rather than running
@@ -147,12 +179,30 @@ pub async fn run(config: config::RuntimeConfig) -> Result<(), String> {
     let raw_cx = unsafe { scope.raw_cx_no_gc() };
     let el = invocation.event_loop();
 
-    // SAFETY: `raw_cx` is valid for the duration of the await. `scope`
-    // keeps the `Runtime` alive and the realm entered.
-    unsafe {
-        evaluation
-            .run_to_completion(raw_cx, el, platform::clock::sleep)
-            .await;
+    {
+        // SAFETY: `raw_cx` is valid for the duration of the await. `scope`
+        // keeps the `Runtime` alive and the realm entered.
+        let content = std::pin::pin!(unsafe {
+            evaluation.run_to_completion(raw_cx, el, platform::clock::sleep)
+        });
+        #[cfg(target_env = "p2")]
+        content.await;
+        // SAFETY: as above.
+        #[cfg(target_env = "p3")]
+        let debugger = std::pin::pin!(unsafe {
+            debugger::serve_while_running(
+                raw_cx,
+                debugger::RunningLoop::Content(el),
+                platform::clock::sleep,
+            )
+        });
+        #[cfg(target_env = "p3")]
+        futures_util::future::select(content, debugger).await;
+        // SAFETY: as above.
+        #[cfg(target_env = "p3")]
+        unsafe {
+            debugger::dispatch_arrived(raw_cx, el)
+        };
     }
     // The debugger's future completes first once a client terminated the debuggee, which
     // abandons the loop.

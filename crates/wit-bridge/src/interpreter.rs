@@ -601,6 +601,11 @@ impl Interpreter for StarlingInterpreter {
     /// the timers, `fetch` calls and async imports of concurrent calls are kept
     /// apart. The returned promise is kept on the call's stack, because no
     /// [`Scope`] can be held across an `await`.
+    ///
+    /// Before any JS runs, the debugger starts a session in an instance resumed
+    /// from a snapshot, or connects a `connect` session's client (see
+    /// `debugger::before_export`). [`Self::export_call`] does neither, since a
+    /// synchronous export cannot block.
     #[cfg(target_env = "p3")]
     #[allow(clippy::manual_async_fn)]
     fn export_call_async(
@@ -610,6 +615,12 @@ impl Interpreter for StarlingInterpreter {
     ) -> impl std::future::Future<Output = ()> {
         async move {
             init::before_export();
+            // While the debugger suspends the event loops, such as during a pause, no export
+            // call starts running JS.
+            core_runtime::event_loop::suspension_ended().await;
+            // SAFETY: `initialize_runtime` left the default global's realm entered for the
+            // process, and keeps its runtime and context alive for the process.
+            unsafe { debugger::before_export(&init::runtime(), init::raw_cx()) };
             let mut cx = cx;
             let invocation =
                 core_runtime::invocation::OwnedInvocation::new(init::runtime(), Default::default());
@@ -1792,6 +1803,11 @@ async fn call_export_on_loop(
         .await;
     }
 
+    // Once the debug client terminated the debuggee, the instance exits instead of reading a
+    // result that the termination left pending.
+    #[cfg(target_env = "p3")]
+    debugger::exit_if_terminated();
+
     // Phase 3: convert the value on top of the stack into an `Outcome`,
     // and push the result in the form expected by the generated lowering
     // code.
@@ -1890,6 +1906,8 @@ fn dispatch_export<'s>(
 
     let resolved = crate::exports::with_export_table(|table| table.resolved(scope, index));
     crate::exports::call_export(scope, resolved, &args, result).unwrap_or_else(|err| {
+        #[cfg(target_env = "p3")]
+        debugger::exit_if_terminated();
         let func = wit().export_func(index);
         trap_with(
             &format!(

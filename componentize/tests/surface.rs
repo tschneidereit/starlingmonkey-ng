@@ -56,7 +56,7 @@ async fn component() -> &'static [u8] {
 /// [`component`] finalized again with the features `disabled`.
 async fn disable(disabled: &[WasiApiSet]) -> anyhow::Result<Vec<u8>> {
     let exports = ["run", "random", "now"].map(|name| KeptExport::unrenamed(name.to_string()));
-    componentize::finalize::finalize(component().await, &exports, disabled, None)
+    componentize::finalize::finalize(component().await, &exports, disabled, None, &[], &[])
 }
 
 const WIT: &str = include_str!("fixtures/surface.wit");
@@ -80,8 +80,8 @@ async fn instantiate(component: &[u8]) -> anyhow::Result<(Store<Ctx>, Surface)> 
 }
 
 /// With nothing disabled the component exports the world's three functions and
-/// nothing else, and still imports the runtime's WASI surface. `run` calls the
-/// world's `log` import with a string.
+/// nothing else, and still imports the runtime's WASI surface other than
+/// `wasi:sockets`. `run` calls the world's `log` import with a string.
 #[tokio::test]
 async fn exports_are_exactly_the_worlds() -> anyhow::Result<()> {
     let component = component().await;
@@ -90,6 +90,10 @@ async fn exports_are_exactly_the_worlds() -> anyhow::Result<()> {
     assert!(
         imports.iter().any(|i| i.starts_with("wasi:random/")),
         "random stays imported when enabled: {imports:?}"
+    );
+    assert!(
+        !imports.iter().any(|i| i.starts_with("wasi:sockets/")),
+        "a component built without `debug` imports no `wasi:sockets`: {imports:?}"
     );
     // The dependency-only interface the standard streams use stays as well: a
     // wasm32-wasip2 runtime reaches them through `wasi:io`, a wasm32-wasip3 one
@@ -122,6 +126,7 @@ async fn disabled_features_are_stubbed() -> anyhow::Result<()> {
         WasiApiSet::Clocks,
         WasiApiSet::Http,
         WasiApiSet::Filesystem,
+        WasiApiSet::Sockets,
     ])
     .await?;
     let (imports, exports) = shared::surface(&component);

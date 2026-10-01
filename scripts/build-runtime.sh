@@ -25,7 +25,6 @@ case "${1:-}" in
 esac
 
 TARGET="$(wasm_target "${RUNTIME_TARGET:-p3}")"
-read -r -a CARGO <<<"$(wasm_cargo "$TARGET")"
 
 # SpiderMonkey compiles against the WASI SDK sysroot for the target, and `starling/build.rs`
 # inspects its libc. A sysroot for wasm32-wasip3 first ships in wasi-sdk 34, and a build against
@@ -47,18 +46,32 @@ OUT="$(runtime_path "$TARGET" "$PROFILE")"
 # `--skip-wit-component` makes the link produce the core module, whose `component-type` sections
 # `preserve-component-type` copies before `wasm-tools component new` turns it into the
 # component. `starling-componentize` links against the complete worlds in those copies.
-"${CARGO[@]}" rustc \
-    -p starlingmonkey \
-    --lib \
-    --target "$TARGET" \
-    "${PROFILE_ARGS[@]}" \
-    -- -C link-arg=--skip-wit-component
+link() {
+    cargo rustc \
+        -p starlingmonkey \
+        --lib \
+        --target "$TARGET" \
+        "${PROFILE_ARGS[@]}" \
+        -- -C link-arg=--skip-wit-component
+}
 
 # The wasm header's version field: 1 for a core module, 0x1000d for a component.
 wasm_version() {
     od -An -tx1 -j4 -N4 "$1" | tr -d ' \n'
 }
 
+link
+case "$(wasm_version "$OUT")" in
+    0d000100)
+        # cargo did not relink, so this is the component an earlier run produced, unless a plain
+        # `cargo build` or `cargo test` of the same profile replaced it. Without its output, cargo
+        # links again.
+        if ! grep -q 'custom "starling:component-type' <<<"$(wasm-tools objdump "$OUT")"; then
+            rm "$OUT"
+            link
+        fi
+        ;;
+esac
 case "$(wasm_version "$OUT")" in
     01000000)
         cp "$OUT" "$OUT.tmp"
@@ -68,8 +81,6 @@ case "$(wasm_version "$OUT")" in
         mv "$OUT.tmp" "$OUT"
         ;;
     0d000100)
-        # cargo did not relink, so this is the component an earlier run produced, unless a plain
-        # `cargo build` of the same profile replaced it.
         if ! grep -q 'custom "starling:component-type' <<<"$(wasm-tools objdump "$OUT")"; then
             echo "$OUT is a component without the preserved worlds: remove it and rerun" >&2
             exit 1

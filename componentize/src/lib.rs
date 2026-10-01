@@ -27,7 +27,7 @@ use {
     wit_component::metadata,
     wit_dylib::{AsyncFilterSet, DylibOpts, StackPointer},
     wit_name_mapping::{same_interface, unversioned},
-    wit_parser::{Resolve, WorldId, WorldKey},
+    wit_parser::{Resolve, WorldId, WorldItem, WorldKey},
 };
 
 /// Host bindings of the `init` interface of a runtime built for WASIp3,
@@ -60,7 +60,7 @@ pub(crate) const INIT_INTERFACE_PREFIX: &str = "starling:componentize/init";
 
 /// The name of the interface implemented by the runtime's `init` export, with
 /// the version of `starling/wit/init.wit` this componentizer calls, such as
-/// `starling:componentize/init@0.1.0`.
+/// `starling:componentize/init@0.2.0`.
 pub fn init_interface_name() -> String {
     let mut resolve = Resolve::default();
     let package = resolve
@@ -78,7 +78,7 @@ pub fn init_interface_name() -> String {
 }
 
 /// Return the name of `runtime`'s export of the `init` interface, such as
-/// `starling:componentize/init@0.1.0`, or `None` if `runtime` doesn't export
+/// `starling:componentize/init@0.2.0`, or `None` if `runtime` doesn't export
 /// the interface.
 pub fn runtime_init_interface(runtime: &Runtime) -> anyhow::Result<Option<String>> {
     builtin_export_name(runtime, INIT_INTERFACE_PREFIX)
@@ -191,7 +191,7 @@ impl Runtime {
         if restored == 0 {
             anyhow::bail!(
                 "the runtime component has no `{}component-type` sections. Build it with \
-                 `just build-runtime`, which adds them.",
+                 `just build-runtime` or `just build-runtime-debug`, which add them.",
                 preserve_component_type::PREFIX
             );
         }
@@ -430,7 +430,8 @@ pub fn load_world<'a>(
 const RUNTIME_IMPORTS_PACKAGE: &str = "starling:runtime-imports";
 
 /// Return a world that imports every interface imported by the runtime, except
-/// those of the `disabled` features. The interfaces have only the functions
+/// those of the `disabled` features and of [`finalize::WasiApiSet::Sockets`],
+/// which the runtime imports only for its debugger. The interfaces have only the functions
 /// that the runtime's core module imports, so bindings generated from the world
 /// import nothing that the runtime doesn't.
 ///
@@ -468,6 +469,7 @@ pub fn runtime_imports_world(
         .into_iter()
         .filter(|name| known.contains(*name))
         .filter(|name| !disabled.iter().any(|feature| feature.owns(name)))
+        .filter(|name| !finalize::WasiApiSet::Sockets.owns(name))
         .map(|name| format!("  import {name};\n"))
         .collect();
     let package = resolve.push_str(
@@ -534,8 +536,8 @@ pub fn load_world_for_types<'a>(
 }
 
 /// The settings of a [`componentize`] call besides its inputs. The default
-/// enables no WIT features, sets no base directory, disables no WASI APIs, and uses
-/// the compilation cache.
+/// enables no WIT features, sets no base directory, disables no WASI APIs except
+/// `wasi:sockets`, builds no debuggable component, and uses the compilation cache.
 #[derive(Clone, Copy, Debug)]
 pub struct ComponentizeOptions<'a> {
     /// WIT feature names to enable, each entry comma- or whitespace-separated.
@@ -556,6 +558,17 @@ pub struct ComponentizeOptions<'a> {
     /// The URL `globalThis.location` reflects while the application's top level
     /// runs, if any.
     pub init_location: Option<&'a str>,
+    /// Whether to build a debuggable component. Instances resumed from its
+    /// snapshot start a debug session from the `STARLING_DEBUG` environment
+    /// variable, and the component keeps the `wasi:sockets` imports that the
+    /// debug connection uses. The entry module is then named by its path in
+    /// the guest, `/` followed by its path relative to `base_directory`, if it
+    /// is a file there. `disabled` can't contain
+    /// [`finalize::WasiApiSet::Sockets`] if this is set.
+    ///
+    /// If this isn't set, [`finalize::WasiApiSet::Sockets`] is disabled, except
+    /// for the `wasi:sockets` interfaces the world imports itself.
+    pub debug: bool,
     /// Whether to cache the compiled component in wasmtime's global
     /// compilation cache.
     pub cache: bool,
@@ -570,6 +583,7 @@ impl Default for ComponentizeOptions<'_> {
             disabled: &[],
             insecure_seed: None,
             init_location: None,
+            debug: false,
             cache: true,
         }
     }
@@ -609,10 +623,17 @@ pub async fn componentize(
         disabled,
         insecure_seed,
         init_location,
+        debug,
         cache,
     } = *options;
     check_runtime_interface(runtime)?;
     let wasi_version = runtime.wasi_version();
+    if debug && wasi_version == WasiVersion::P2 {
+        anyhow::bail!(
+            "the runtime is built for WASIp2, which has no debugger. A debuggable component \
+             needs a runtime built for WASIp3."
+        );
+    }
     let (mut resolve, world) = load_world(wit, world, features, all_features)?;
     if wasi_version == WasiVersion::P2 {
         supported::check_wasip2_types(&resolve, world)?;
@@ -620,6 +641,32 @@ pub async fn componentize(
     supported::check_supported_types(&resolve, world)?;
     supported::reject_world_level_borrows(&resolve, world)?;
     check_export_names(&resolve, world)?;
+
+    let mut disabled = disabled.to_vec();
+    let mut kept_imports = Vec::new();
+    match (debug, disabled.contains(&finalize::WasiApiSet::Sockets)) {
+        (true, true) => anyhow::bail!(
+            "a debuggable component needs `wasi:sockets` for its debug connection, so the \
+             `sockets` feature cannot be disabled"
+        ),
+        (false, false) => {
+            disabled.push(finalize::WasiApiSet::Sockets);
+            // The `wasi:sockets` interfaces that the world imports itself are kept.
+            kept_imports = resolve.worlds[world]
+                .imports
+                .iter()
+                .filter(|(_, item)| matches!(item, WorldItem::Interface { .. }))
+                .map(|(key, _)| resolve.name_world_key(key))
+                .filter(|name| finalize::WasiApiSet::Sockets.owns(name))
+                .collect();
+        }
+        _ => {}
+    }
+    let required: &[finalize::WasiApiSet] = if debug {
+        &[finalize::WasiApiSet::Sockets]
+    } else {
+        &[]
+    };
 
     // The finalized component exports what the world declares, including the
     // two builtins removed from the world below, under the names the world gave
@@ -709,6 +756,10 @@ pub async fn componentize(
 
     let js = js.into();
     let main_path = base_directory.and_then(|base| path_in(Path::new(js.name), base));
+    let main_name = match &main_path {
+        Some(path) if debug => format!("/{path}"),
+        _ => js.name.to_string(),
+    };
     let mut wasi = WasiCtxBuilder::new();
     if let Some(dir) = base_directory {
         // `init` only reads the application's dependency modules.
@@ -784,11 +835,13 @@ pub async fn componentize(
                             .call_init(
                                 accessor,
                                 js.text.to_string(),
-                                js.name.to_string(),
+                                main_name,
                                 main_path,
                                 cli,
                                 raw_http_handler,
                                 init_location,
+                                debug,
+                                !disabled.contains(&finalize::WasiApiSet::Filesystem),
                             )
                             .await
                     })
@@ -855,7 +908,14 @@ pub async fn componentize(
         )
         .await?;
 
-    let component = finalize::finalize(&snapshot, &keep_exports, disabled, insecure_seed)?;
+    let component = finalize::finalize(
+        &snapshot,
+        &keep_exports,
+        &disabled,
+        insecure_seed,
+        &kept_imports,
+        required,
+    )?;
     Ok(Componentized {
         component,
         init_output,
@@ -1091,9 +1151,10 @@ fn component_type_worlds(module: &[u8]) -> anyhow::Result<Vec<(Resolve, WorldId)
     Ok(worlds)
 }
 
-/// From each interface imported by `world`, remove the functions that `module`
-/// doesn't import, either synchronously or as an `[async-lower]` import, from
-/// any version of the interface compatible with the world's (see
+/// From each interface imported by `world`, and each other named interface of
+/// `resolve` that no world of `resolve` exports, remove the functions that
+/// `module` doesn't import, either synchronously or as an `[async-lower]`
+/// import, from any version of the interface compatible with the world's (see
 /// [`same_interface`]).
 fn retain_imported_functions(
     resolve: &mut Resolve,
@@ -1106,14 +1167,29 @@ fn retain_imported_functions(
         let name = name.strip_prefix("[async-lower]").unwrap_or(name);
         imported.entry(name).or_default().push(module);
     }
-    let interfaces: Vec<_> = resolve.worlds[world]
+    let interface_id = |item: &WorldItem| match item {
+        WorldItem::Interface { id, .. } => Some(*id),
+        _ => None,
+    };
+    let world = &resolve.worlds[world];
+    let mut interfaces: Vec<_> = world
         .imports
         .iter()
-        .filter_map(|(key, item)| match item {
-            wit_parser::WorldItem::Interface { id, .. } => Some((resolve.name_world_key(key), *id)),
-            _ => None,
-        })
+        .filter_map(|(key, item)| Some((resolve.name_world_key(key), interface_id(item)?)))
         .collect();
+    let exported: Vec<_> = resolve
+        .worlds
+        .iter()
+        .flat_map(|(_, world)| world.exports.values())
+        .filter_map(interface_id)
+        .collect();
+    let others: Vec<_> = resolve
+        .interfaces
+        .iter()
+        .filter(|(id, _)| !exported.contains(id) && !interfaces.iter().any(|(_, i)| i == id))
+        .filter_map(|(id, _)| Some((resolve.id_of(id)?, id)))
+        .collect();
+    interfaces.extend(others);
     for (name, id) in interfaces {
         resolve.interfaces[id].functions.retain(|function, _| {
             imported
@@ -1444,31 +1520,35 @@ mod tests {
         }
     }
 
+    /// Returns a runtime whose core module is empty except for a
+    /// `component-type` section with the world `runtime` of the WIT source
+    /// `wit`.
+    fn runtime(wit: &str) -> Runtime {
+        let mut resolve = Resolve::default();
+        let package = resolve.push_str("runtime.wit", wit).unwrap();
+        let world = resolve.select_world(&[package], Some("runtime")).unwrap();
+        let mut module = wasm_encoder::Module::new().finish();
+        CustomSection {
+            name: Cow::Borrowed("component-type"),
+            data: Cow::Owned(
+                metadata::encode(
+                    &resolve,
+                    world,
+                    wit_component::StringEncoding::UTF8,
+                    None,
+                    false,
+                )
+                .unwrap(),
+            ),
+        }
+        .append_to(&mut module);
+        Runtime::new(module).unwrap()
+    }
+
     /// A runtime is accepted if its `init` interface is compatible with the
     /// componentizer's, and refused otherwise, or if it exports none.
     #[test]
     fn runtime_init_interface_versions_are_checked() {
-        let runtime = |wit: &str| {
-            let mut resolve = Resolve::default();
-            let package = resolve.push_str("runtime.wit", wit).unwrap();
-            let world = resolve.select_world(&[package], Some("runtime")).unwrap();
-            let mut module = wasm_encoder::Module::new().finish();
-            CustomSection {
-                name: Cow::Borrowed("component-type"),
-                data: Cow::Owned(
-                    metadata::encode(
-                        &resolve,
-                        world,
-                        wit_component::StringEncoding::UTF8,
-                        None,
-                        false,
-                    )
-                    .unwrap(),
-                ),
-            }
-            .append_to(&mut module);
-            Runtime::new(module).unwrap()
-        };
         let with_version = |version: &str| {
             runtime(&format!(
                 "package starling:componentize@{version};\n\
@@ -1497,6 +1577,39 @@ mod tests {
         assert!(
             error.contains("exports no `starling:componentize/init`"),
             "{error}"
+        );
+    }
+
+    /// A debuggable component is refused for a runtime built for WASIp2.
+    #[tokio::test]
+    async fn debug_is_refused_for_a_wasip2_runtime() {
+        let init = init_interface_name();
+        let version = init.rsplit_once('@').unwrap().1;
+        let runtime = runtime(&format!(
+            "package t:runtime;\n\
+             world runtime {{ export wasi:cli/run@0.2.0; export {init}; }}\n\
+             package wasi:cli@0.2.0 {{ interface run {{ run: func() -> result; }} }}\n\
+             package starling:componentize@{version} {{ interface init {{ init: func(); }} }}\n"
+        ));
+        assert_eq!(runtime.wasi_version(), WasiVersion::P2);
+        let error = componentize(
+            Wit::<PathBuf>::String("package t:w;\nworld w {}\n"),
+            Some("w"),
+            "",
+            &runtime,
+            &ComponentizeOptions {
+                debug: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .err()
+        .expect("`debug` with a WASIp2 runtime must be refused");
+        assert!(
+            error
+                .to_string()
+                .contains("the runtime is built for WASIp2, which has no debugger"),
+            "{error:#}"
         );
     }
 

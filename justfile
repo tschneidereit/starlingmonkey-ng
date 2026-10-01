@@ -1,10 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0-WITH-LLVM-exception
 
-# The wasm target the `-wasm` recipes build for. `WASM_TARGET=p3 just test-wasm` retargets them;
-# `p2`, `p3` and full triples are all accepted. `scripts/wasm-target.sh` maps the names to triples
-# and picks the toolchain.
-WASM_TARGET := `. ./scripts/wasm-target.sh && wasm_target "${WASM_TARGET:-p2}"`
-_wasm_cargo := `. ./scripts/wasm-target.sh && wasm_cargo "$(wasm_target "${WASM_TARGET:-p2}")"`
+# The wasm target the `-wasm` recipes build for. The default is `wasm32-wasip3`, which can be
+# overridden using `WASM_TARGET`. Valid values are `p2`, `p3` and full triples.
+WASM_TARGET := `. ./scripts/wasm-target.sh && wasm_target "${WASM_TARGET:-p3}"`
 
 # The cargo build directory, as a shell expression.
 _target := "${CARGO_TARGET_DIR:-" + justfile_directory() + "/target}"
@@ -108,7 +106,7 @@ clippy *ARGS:
 # Run clippy lints for the wasm target (`WASM_TARGET`), failing on any warning. ARGS go to
 # `cargo clippy`.
 clippy-wasm *ARGS:
-    {{_wasm_cargo}} clippy --target {{WASM_TARGET}} --features debugmozjs --workspace \
+    cargo clippy --target {{WASM_TARGET}} --features debugmozjs --workspace \
         --lib --bins --tests --examples {{ARGS}} -- -D warnings
 
 # Without arguments, it runs the quick zeal modes over `js`, `core-runtime`, `wit-bridge` and
@@ -157,27 +155,27 @@ check-wasm:
     just clippy-wasm
     just test-wasm --examples
 
-# Build for the wasm target (`WASM_TARGET`, default wasm32-wasip2).
+# Build for the wasm target (`WASM_TARGET`, default wasm32-wasip3).
 build-wasm *TARGET:
-    {{_wasm_cargo}} build --target {{WASM_TARGET}} --features debugmozjs {{TARGET}}
+    cargo build --target {{WASM_TARGET}} --features debugmozjs {{TARGET}}
 
 # Build for the wasm target in release mode.
 build-wasm-release *TARGET:
-    {{_wasm_cargo}} build --target {{WASM_TARGET}} --release {{TARGET}}
+    cargo build --target {{WASM_TARGET}} --release {{TARGET}}
 
 # A run with no arguments also runs the wasm serve end-to-end suite. Arguments (a filter,
 # `--examples`) reach only the cargo tests and leave that suite out.
 #
 # Run all Rust tests on the wasm target.
 test-wasm *TARGET:
-    {{_wasm_cargo}} test --target {{WASM_TARGET}} --features debugmozjs --workspace {{TARGET}}
+    cargo test --target {{WASM_TARGET}} --features debugmozjs --workspace {{TARGET}}
     @{{ if TARGET == "" { "just test-serve-wasm" } else { "echo 'Skipped the wasm serve end-to-end suite; run it with: just test-serve-wasm'" } }}
 
 # A run with no arguments also runs the wasm serve end-to-end suite against the release build.
 #
 # Run all Rust tests on the wasm target in the `test-release` profile.
 test-wasm-release *TARGET:
-    {{_wasm_cargo}} test --target {{WASM_TARGET}} --profile test-release --workspace {{TARGET}}
+    cargo test --target {{WASM_TARGET}} --profile test-release --workspace {{TARGET}}
     @{{ if TARGET == "" { "just test-serve-wasm-release" } else { "echo 'Skipped the wasm serve end-to-end suite; run it with: just test-serve-wasm-release'" } }}
 
 # Snapshot the component with `wasmtime wizer` and serve the result. Needs wasmtime on PATH.
@@ -198,6 +196,16 @@ test-serve-wasm-release *ARGS:
     @just build-wasm-release -p starlingmonkey
     STARLING_WASM_COMPONENT="{{_wasm_out}}/release/starling.wasm" \
         cargo test -p serve-test-support --test serve_wasm_e2e {{ARGS}}
+
+# The recipe builds the p3 component first, which needs `WASI_SDK_PATH` naming a wasi-sdk that
+# builds p3. The suite runs the component under `wasmtime run` and `wasmtime serve`, and needs
+# wasmtime on PATH.
+#
+# Run the wasm debugger tests: a DAP client debugs the p3 component.
+test-debugger-wasm *ARGS:
+    @WASM_TARGET=p3 just build-wasm -p starlingmonkey
+    STARLING_WASM_COMPONENT="{{_target}}/wasm32-wasip3/debug/starling.wasm" \
+        cargo test -p serve-test-support --test debugger_wasm {{ARGS}}
 
 # Run WPT tests against the wasm binary.
 [group('wpt')]

@@ -18,22 +18,24 @@ smallvec.workspace = true
 js.workspace = true
 web-streams.workspace = true
 
-# Only the wasm-only modules name `wit-dylib-ffi`. The rev is a `wasm-tools`
-# 1.262.0 commit, matching the `wit-dylib` 0.262 the componentizer uses, so both
-# sides agree on the wit-dylib ABI.
+# Only the wasm-only modules name `wit-dylib-ffi`. The rev is the first
+# `wasm-tools` commit after 1.264.0 whose `wit-dylib-ffi` uses the workspace's
+# `wit-bindgen` version. Its `wit-dylib` is the 0.264 the componentizer uses, so
+# both sides agree on the wit-dylib ABI.
 [target.'cfg(target_env = "p2")'.dependencies]
-wit-dylib-ffi = { git = "https://github.com/bytecodealliance/wasm-tools/", rev = "e22db44da4eaf17a0e46ec55b911c7539589a3cc" }
+wit-dylib-ffi = { git = "https://github.com/bytecodealliance/wasm-tools/", rev = "a0f7b659cbbe28a84cdcad1ff8aed7455ee8de74" }
 
 # `async-runtime` runs async-declared exports on wit-bindgen's executor, the one
 # the wasip3 builtins run on.
 [target.'cfg(target_env = "p3")'.dependencies]
-wit-dylib-ffi = { git = "https://github.com/bytecodealliance/wasm-tools/", rev = "e22db44da4eaf17a0e46ec55b911c7539589a3cc", features = [
+wit-dylib-ffi = { git = "https://github.com/bytecodealliance/wasm-tools/", rev = "a0f7b659cbbe28a84cdcad1ff8aed7455ee8de74", features = [
     "async-runtime",
 ] }
 # `src/streams.rs` reads and writes streams and futures through wit-bindgen's
 # readers and writers. wit-dylib-ffi depends on the same wit-bindgen version, so
 # the linked component holds one copy.
 wit-bindgen = { workspace = true, features = ["async-spawn"] }
+debugger.workspace = true
 
 [lints]
 workspace = true

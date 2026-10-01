@@ -90,11 +90,18 @@ pub fn wasi_version() -> componentize::WasiVersion {
 
 /// Whether the case that calls this has to be skipped, because it needs a
 /// runtime built for WASIp3 and the runtime build [`runtime`] reads was built
-/// for WASIp2. Prints that it was skipped if so.
+/// for WASIp2. Prints that it was skipped if so, to stderr directly, since
+/// `eprintln!` inside a test is shown only for a failure.
 pub fn needs_wasip3() -> bool {
     let skip = wasi_version() == componentize::WasiVersion::P2;
     if skip {
-        eprintln!("skipped: needs a runtime built for WASIp3");
+        use std::io::Write;
+        let thread = std::thread::current();
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPING {}: needs a runtime built for WASIp3",
+            thread.name().unwrap_or("a test")
+        );
     }
     skip
 }
@@ -297,7 +304,7 @@ impl<D> StreamConsumer<D> for BytesConsumer {
         mut source: Source<'_, u8>,
         _finish: bool,
     ) -> Poll<wasmtime::Result<StreamResult>> {
-        let pending = source.remaining(store.as_context_mut());
+        let pending = source.remaining(store.as_context_mut()).unwrap();
         let mut buf: Vec<u8> = Vec::with_capacity(pending);
         source.read(store.as_context_mut(), &mut buf)?;
         let mut sink = self.sink.lock().unwrap();
@@ -411,7 +418,7 @@ where
         mut source: Source<'_, T>,
         _finish: bool,
     ) -> Poll<wasmtime::Result<StreamResult>> {
-        let pending = source.remaining(store.as_context_mut());
+        let pending = source.remaining(store.as_context_mut()).unwrap();
         let mut buf: Vec<T> = Vec::with_capacity(pending);
         source.read(store.as_context_mut(), &mut buf)?;
         self.sink.lock().unwrap().extend(buf);

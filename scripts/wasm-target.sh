@@ -11,17 +11,6 @@ wasm_target() {
     esac
 }
 
-# Print the cargo command that builds for the target triple `$1`. The pinned stable toolchain
-# ships no wasm32-wasip3 std, so that target builds with the beta toolchain `STARLING_BETA` names,
-# `beta` by default.
-wasm_cargo() {
-    if [ "$1" = wasm32-wasip3 ]; then
-        echo "cargo +${STARLING_BETA:-beta}"
-    else
-        echo cargo
-    fi
-}
-
 # Print the path of the runtime component `scripts/build-runtime.sh` builds for the target triple
 # `$1` in the cargo profile directory `$2`, `debug` or `release`.
 runtime_path() {

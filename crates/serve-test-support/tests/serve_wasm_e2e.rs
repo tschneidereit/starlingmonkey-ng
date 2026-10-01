@@ -1193,7 +1193,12 @@ fn an_abandoned_response_body_does_not_hang_the_request() {
 fn an_abandoned_body_is_told_apart_from_a_complete_one() {
     const HANDLER: &str = r#"addEventListener('fetch', (event) => {
         const encoder = new TextEncoder();
-        const closing = new URL(event.request.url).pathname === '/complete';
+        const path = new URL(event.request.url).pathname;
+        if (path === '/ready') {
+            event.respondWith(new Response('ready'));
+            return;
+        }
+        const closing = path === '/complete';
         event.respondWith(new Response(new ReadableStream({
             start(c) {
                 c.enqueue(encoder.encode('hello '));
@@ -1204,12 +1209,7 @@ fn an_abandoned_body_is_told_apart_from_a_complete_one() {
             },
         })));
     });"#;
-    let Some(server) = Serve::new()
-        .reusing_one_instance()
-        .ready(Ready::AnyResponse)
-        .script(HANDLER)
-        .start()
-    else {
+    let Some(server) = Serve::new().reusing_one_instance().script(HANDLER).start() else {
         return;
     };
 

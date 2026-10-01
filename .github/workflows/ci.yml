@@ -30,7 +30,7 @@ env:
 
 jobs:
   # ---------------------------------------------------------------------------
-  # Formatting, clippy lints, and the debugger adapter's checks.
+  # Formatting, clippy lints, the `wit-bindgen` version check, and the debugger adapter's checks.
   # ---------------------------------------------------------------------------
   lint:
     name: Lint
@@ -50,6 +50,9 @@ jobs:
 
       - name: Run the componentizer's unit tests
         run: just test-componentize-unit
+
+      - name: Check that the wasm components contain one wit-bindgen version
+        run: ./scripts/check-wit-bindgen-version.sh
 
       - name: Check and test the debugger adapter
         run: just check-debugger-adapter
@@ -118,10 +121,14 @@ jobs:
         if: matrix.target != 'native'
         run: just ${{ matrix.recipe }} --examples
 
+      # A DAP client debugs the p3 component under `wasmtime run` and `wasmtime serve`.
+      - name: Run the wasm debugger tests
+        if: matrix.target == 'wasm32-wasip3' && matrix.profile == 'debug'
+        run: just test-debugger-wasm
+
   # ---------------------------------------------------------------------------
   # Componentization suites against the debug runtime (`just test-componentize`),
-  # built for each wasm target (`RUNTIME_TARGET`). A wasm32-wasip3 build needs
-  # beta and a wasi-sdk with a sysroot for it, which the setup action installs.
+  # built for each wasm target (`RUNTIME_TARGET`).
   # ---------------------------------------------------------------------------
   componentize:
     name: Componentize (${{ matrix.target }})

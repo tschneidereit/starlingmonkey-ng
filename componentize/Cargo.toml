@@ -35,20 +35,20 @@ preserve-component-type = { path = "preserve-component-type" }
 # `wac-graph` composes the stub component of the finalize pass in for disabled
 # WASI features.
 wac-graph = "0.12"
-wasm-encoder = "0.262"
-wasmparser = "0.262"
+wasm-encoder = "0.264"
+wasmparser = "0.264"
 # `version` prints the SHA-256 digest of the runtime.
 hex = "0.4"
 sha2 = "0.11"
 # `--init-location` is checked to be a URL.
 url = "2"
-wasmtime = { version = "50", features = ["cache"] }
+wasmtime = { version = "52", features = ["cache"] }
 # `p3` enables the WASIp3 host (`wasmtime_wasi::p3`), which `add_wasi` adds.
-wasmtime-wasi = { version = "50", features = ["p3"] }
-wasmtime-wizer = { version = "50", features = ["component-model", "wasmtime"] }
-wit-component = "0.262"
-wit-dylib = "0.262"
-wit-parser = "0.262"
+wasmtime-wasi = { version = "52", features = ["p3"] }
+wasmtime-wizer = { version = "52", features = ["component-model", "wasmtime"] }
+wit-component = "0.264"
+wit-dylib = "0.264"
+wit-parser = "0.264"
 
 # musl builds use mimalloc as the global allocator. With musl's allocator, componentizing takes
 # about three times as long.
@@ -56,11 +56,16 @@ wit-parser = "0.262"
 mimalloc = "0.1.52"
 
 [dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt"] }
+# The debug suite bounds its requests with `tokio::time::timeout`.
+tokio = { version = "1", features = ["macros", "rt", "time"] }
 proptest = "1.11"
 # `default-features = false` drops `default-send-request`, so no request reaches a real network.
-wasmtime-wasi-http = { version = "50", features = ["p2", "p3"], default-features = false }
+wasmtime-wasi-http = { version = "52", features = ["p2", "p3"], default-features = false }
 http = "1"
 http-body = "1"
 http-body-util = "0.1"
 futures = "0.3"
+# The debug suite's DAP client reads and writes the protocol's JSON messages, framed by
+# `dap-framing`.
+dap-framing = { path = "../crates/dap-framing" }
+serde_json = "1.0.151"

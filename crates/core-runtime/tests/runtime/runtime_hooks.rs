@@ -42,6 +42,8 @@ fn before_content_hook_runs_before_the_content_script() {
     core_runtime::run(config, |_, _, _| Ok(())).expect("the content script saw the marker");
 }
 
+/// Creates a temporary directory, which isn't supported on WASI.
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn before_content_hook_runs_before_the_initializer_script() {
     let _clear = ClearHooks;

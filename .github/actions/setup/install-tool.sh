@@ -33,13 +33,13 @@ case "$TOOL-$VERSION" in
         URL="$GH/WebAssembly/wasi-sdk/releases/download/wasi-sdk-$VERSION/wasi-sdk-$VERSION.0-x86_64-linux.tar.gz"
         SHA256=b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4
         ;;
-    wasmtime-50.0.0)
+    wasmtime-52.0.0)
         URL="$GH/bytecodealliance/wasmtime/releases/download/v$VERSION/wasmtime-v$VERSION-x86_64-linux.tar.xz"
-        SHA256=77c19ee0437991f9ac7837b9c269d9c7076744f85dad263fea5214cc2723c7ff
+        SHA256=40b9eea23f28010d0de957433dd90bb55e00f985a130b96eb4c4255c8328dab7
         ;;
-    wasm-tools-1.262.0)
+    wasm-tools-1.264.0)
         URL="$GH/bytecodealliance/wasm-tools/releases/download/v$VERSION/wasm-tools-$VERSION-x86_64-linux.tar.gz"
-        SHA256=655b8df67d54c3ef9b52fc237c4e94bbfbb5f5f43825245cb0940a7002a9ed65
+        SHA256=cd8f0476b2cf39b5ea938b1617cfd26b288323049ba623db111b49da718fd4a1
         ;;
     *)
         echo "No SHA-256 digest for $TOOL $VERSION. Add it to $0." >&2

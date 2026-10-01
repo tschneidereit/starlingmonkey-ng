@@ -262,7 +262,7 @@ declare module 'starling:guest' {
   // Or implement `handle` below, which receives the WIT request and returns a
   // `Response` or the WIT `response`, or a promise of either. `fetch(request)`
   // sends the request on. It fails with an `error-code` by throwing an
-  // `ErrorCode` from `wasi:http/types@0.3.0`.
+  // `ErrorCode` from `wasi:http/types@0.3.2`.
   //
   // An application that does both, or neither, fails to componentize.
 
