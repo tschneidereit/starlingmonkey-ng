@@ -27,7 +27,7 @@ use {
     wit_component::metadata,
     wit_dylib::{AsyncFilterSet, DylibOpts, StackPointer},
     wit_name_mapping::{same_interface, unversioned},
-    wit_parser::{Resolve, WorldId, WorldKey},
+    wit_parser::{Resolve, WorldId, WorldItem, WorldKey},
 };
 
 /// Host bindings of the `init` interface of a runtime built for WASIp3,
@@ -1091,9 +1091,10 @@ fn component_type_worlds(module: &[u8]) -> anyhow::Result<Vec<(Resolve, WorldId)
     Ok(worlds)
 }
 
-/// From each interface imported by `world`, remove the functions that `module`
-/// doesn't import, either synchronously or as an `[async-lower]` import, from
-/// any version of the interface compatible with the world's (see
+/// From each interface imported by `world`, and each other named interface of
+/// `resolve` that no world of `resolve` exports, remove the functions that
+/// `module` doesn't import, either synchronously or as an `[async-lower]`
+/// import, from any version of the interface compatible with the world's (see
 /// [`same_interface`]).
 fn retain_imported_functions(
     resolve: &mut Resolve,
@@ -1106,14 +1107,29 @@ fn retain_imported_functions(
         let name = name.strip_prefix("[async-lower]").unwrap_or(name);
         imported.entry(name).or_default().push(module);
     }
-    let interfaces: Vec<_> = resolve.worlds[world]
+    let interface_id = |item: &WorldItem| match item {
+        WorldItem::Interface { id, .. } => Some(*id),
+        _ => None,
+    };
+    let world = &resolve.worlds[world];
+    let mut interfaces: Vec<_> = world
         .imports
         .iter()
-        .filter_map(|(key, item)| match item {
-            wit_parser::WorldItem::Interface { id, .. } => Some((resolve.name_world_key(key), *id)),
-            _ => None,
-        })
+        .filter_map(|(key, item)| Some((resolve.name_world_key(key), interface_id(item)?)))
         .collect();
+    let exported: Vec<_> = resolve
+        .worlds
+        .iter()
+        .flat_map(|(_, world)| world.exports.values())
+        .filter_map(interface_id)
+        .collect();
+    let others: Vec<_> = resolve
+        .interfaces
+        .iter()
+        .filter(|(id, _)| !exported.contains(id) && !interfaces.iter().any(|(_, i)| i == id))
+        .filter_map(|(id, _)| Some((resolve.id_of(id)?, id)))
+        .collect();
+    interfaces.extend(others);
     for (name, id) in interfaces {
         resolve.interfaces[id].functions.retain(|function, _| {
             imported

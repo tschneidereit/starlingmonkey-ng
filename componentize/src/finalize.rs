@@ -690,7 +690,8 @@ fn stub_function(
                 f.instruction(&Instruction::I64Store(wasm_encoder::MemArg {
                     offset,
                     align: 3,
-                    memory_index: 0,
+                    target: wasm_encoder::MemArgTarget::Memory(0),
+                    ordering: None,
                 }));
             }
             f.instruction(&Instruction::I32Const(SEED_AREA));

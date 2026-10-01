@@ -24,6 +24,7 @@ bitflags = "2"
 bytes = "1"
 clap = { version = "4.5.60", features = ["derive"] }
 core-runtime = { path = "crates/core-runtime" }
+dap-framing = { path = "crates/dap-framing" }
 data-url = "0.3"
 encoding_rs = "0.8"
 event-listener = "5"
@@ -50,12 +51,13 @@ starling-macro = { path = "crates/starling-macro" }
 tokio = { version = "1", features = ["rt", "time", "net", "io-util"] }
 url = "2.5.8"
 wasip2 = "2.0.1"
-wasip3 = { version = "0.9.0", features = ["http-compat"] }
-wasmparser = { version = "0.262", default-features = false, features = ["validate", "component-model"] }
-# Must equal the `wit-bindgen` version `wasip2` and `wasip3` depend on. See `starling/Cargo.toml`.
+wasip3 = { version = "0.10.0", features = ["http-compat"] }
+wasmparser = { version = "0.263", default-features = false, features = ["validate", "component-model"] }
+# Must equal the `wit-bindgen` version `wasip3` depends on. `wasip2` 2.0.1 depends on 0.62, so a
+# wasm32-wasip2 component contains that version as well. See `starling/Cargo.toml`.
 # The async features are enabled only by the wasm32-wasip3 dependency tables, so a wasm32-wasip2
 # build uses none of the component model's async ABI.
-wit-bindgen = { version = "=0.62.0", default-features = false, features = ["macros", "realloc", "std", "bitflags", "macro-string"] }
+wit-bindgen = { version = "=0.63.0", default-features = false, features = ["macros", "realloc", "std", "bitflags", "macro-string"] }
 wit-bridge = { path = "crates/wit-bridge" }
 wit-name-mapping = { path = "crates/wit-name-mapping" }
 wpt-support = { path = "crates/wpt-support" }
@@ -68,6 +70,13 @@ web-streams = { path = "crates/builtins/web-streams" }
 web-url = { path = "crates/builtins/web-url" }
 cpp-builtins = { path = "crates/builtins/cpp-builtins" }
 web-encoding = { path = "crates/builtins/web-encoding" }
+
+# This uses wit-bindgen's main branch, which has bytecodealliance/wit-bindgen#1795 but no release
+# containing it yet. With it, a `block_on` call polls only the tasks spawned onto its own task, so
+# the debugger's pause on wasm can block in `block_on` without running the instance's other tasks.
+# Its version is still 0.63.0.
+[patch.crates-io]
+wit-bindgen = { git = "https://github.com/bytecodealliance/wit-bindgen.git", rev = "e3b53be159268c3925a6e0a23eef6419dfa5bbea" }
 
 [profile.release]
 lto = "thin"

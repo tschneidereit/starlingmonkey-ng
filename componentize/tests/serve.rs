@@ -673,7 +673,11 @@ async fn imports_app() -> &'static Component {
 /// `peek` returns on the second time it is polled, so the call does not return
 /// before the guest's next turn.
 async fn serve_imports_app(path: &str) -> anyhow::Result<(u16, String)> {
-    let component = imports_app().await;
+    serve_imports(imports_app().await, path).await
+}
+
+/// Like [`serve_imports_app`], but for `component`, which implements [`IMPORTS_WIT`].
+async fn serve_imports(component: &Component, path: &str) -> anyhow::Result<(u16, String)> {
     let linker = shared::http_linker_with(&ENGINE, component, &["test:serve-imports/"], |linker| {
         linker
                 .instance("test:serve-imports/peeker")?
@@ -710,6 +714,87 @@ async fn world_imports_extend_the_runtime_wasi_http_types() -> anyhow::Result<()
         (200, "content-length=0 absent=false".to_string())
     );
     Ok(())
+}
+
+/// The command line merges the interfaces the runtime imports into the world.
+/// The world's own `wasi:http/types` functions are kept in the component and in
+/// the TypeScript declarations, and so is its name for the `wasi:http/handler`
+/// export. The component imports the same functions as [`imports_app`].
+#[tokio::test]
+async fn command_line_world_imports_extend_the_runtime_wasi_http_types() -> anyhow::Result<()> {
+    if shared::needs_wasip3() {
+        return Ok(());
+    }
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("serve-imports");
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join("serve.wit"), IMPORTS_WIT)?;
+    std::fs::write(dir.join("serve.js"), IMPORTS_JS)?;
+    let args = [
+        "-q",
+        "-w",
+        "serve.wit",
+        "componentize",
+        "serve.js",
+        "-o",
+        "serve.wasm",
+    ];
+    let cli = shared::run_cli(&args, Some(&dir));
+    assert!(
+        cli.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cli.stderr)
+    );
+    let bytes = std::fs::read(dir.join("serve.wasm"))?;
+    let (_, exports) = shared::surface(&bytes);
+    assert!(
+        exports.iter().any(|export| export == handler_export_name()),
+        "{exports:?}"
+    );
+    let types = shared::run_cli(
+        &["-q", "-w", "serve.wit", "types", "-o", "serve.d.ts"],
+        Some(&dir),
+    );
+    assert!(
+        types.status.success(),
+        "{}",
+        String::from_utf8_lossy(&types.stderr)
+    );
+    let types = std::fs::read_to_string(dir.join("serve.d.ts"))?;
+    for method in [
+        "get(name: FieldName): FieldValue[];",
+        "has(name: FieldName): boolean;",
+    ] {
+        assert!(types.contains(method), "{types}");
+    }
+
+    let component = Component::new(&ENGINE, bytes)?;
+    assert_eq!(
+        imported_items(&component),
+        imported_items(imports_app().await)
+    );
+    assert_eq!(
+        serve_imports(&component, "/").await?,
+        (200, "content-length=0 absent=false".to_string())
+    );
+    Ok(())
+}
+
+/// The names of the items of each instance `component` imports, as
+/// `instance#item`, and of its other imports, sorted.
+fn imported_items(component: &Component) -> Vec<String> {
+    let mut names = Vec::new();
+    for (name, item) in component.component_type().imports(&ENGINE) {
+        match item.ty {
+            wasmtime::component::types::ComponentItem::ComponentInstance(instance) => names.extend(
+                instance
+                    .exports(&ENGINE)
+                    .map(|(item, _)| format!("{name}#{item}")),
+            ),
+            _ => names.push(name.to_string()),
+        }
+    }
+    names.sort();
+    names
 }
 
 /// Disabling `http` for a component that exports `wasi:http/handler` is refused,

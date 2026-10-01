@@ -35,8 +35,8 @@ preserve-component-type = { path = "preserve-component-type" }
 # `wac-graph` composes the stub component of the finalize pass in for disabled
 # WASI features.
 wac-graph = "0.12"
-wasm-encoder = "0.262"
-wasmparser = "0.262"
+wasm-encoder = "0.263"
+wasmparser = "0.263"
 # `version` prints the SHA-256 digest of the runtime.
 hex = "0.4"
 sha2 = "0.11"
@@ -46,9 +46,9 @@ wasmtime = { version = "50", features = ["cache"] }
 # `p3` enables the WASIp3 host (`wasmtime_wasi::p3`), which `add_wasi` adds.
 wasmtime-wasi = { version = "50", features = ["p3"] }
 wasmtime-wizer = { version = "50", features = ["component-model", "wasmtime"] }
-wit-component = "0.262"
-wit-dylib = "0.262"
-wit-parser = "0.262"
+wit-component = "0.263"
+wit-dylib = "0.263"
+wit-parser = "0.263"
 
 # musl builds use mimalloc as the global allocator. With musl's allocator, componentizing takes
 # about three times as long.

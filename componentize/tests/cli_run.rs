@@ -209,7 +209,7 @@ async fn cli_run_version_mismatch_is_rejected() {
     // runtime gives its builtin.
     let (version, builtin) = match shared::wasi_version() {
         componentize::WasiVersion::P2 => ("0.1.3", "wasi:cli/run@0.2."),
-        componentize::WasiVersion::P3 => ("0.2.3", "wasi:cli/run@0.3.0"),
+        componentize::WasiVersion::P3 => ("0.2.3", "wasi:cli/run@0.3."),
     };
     let old_wit = format!(
         "package test:cli-run-old;\n\n\
