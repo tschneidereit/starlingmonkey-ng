@@ -11,7 +11,7 @@ use crate::gc::scope::Scope;
 use mozjs::jsapi::{ContextOptions, JSInterruptCallback, JSRuntime, NativeStackSize};
 use mozjs::rust::wrappers2;
 
-use super::error::ExnThrown;
+use super::error::{ExnThrown, ThrowException};
 
 /// Get a reference to the context's [`ContextOptions`].
 ///
@@ -116,6 +116,36 @@ pub fn check_for_interrupt(scope: &Scope<'_>) -> Result<(), ExnThrown> {
 /// Request an interrupt callback (thread-safe).
 pub fn request_interrupt_callback(scope: &Scope<'_>) {
     unsafe { wrappers2::JS_RequestInterruptCallback(scope.cx()) }
+}
+
+/// Requests interrupt callbacks on a runtime's context from any thread. A request made after the
+/// runtime was destroyed does nothing.
+#[derive(Clone)]
+pub struct InterruptHandle(mozjs::rust::ThreadSafeJSContext);
+
+impl InterruptHandle {
+    pub fn new(runtime: &mozjs::rust::Runtime) -> Self {
+        Self(runtime.thread_safe_js_context())
+    }
+
+    /// Request an interrupt callback, like [`request_interrupt_callback`].
+    pub fn request(&self) {
+        self.0.request_interrupt_callback();
+    }
+}
+
+/// An error that ends the running code uncatchably, as an interrupt callback that returns `false`
+/// does. A native function that fails with it returns `false` without a pending exception.
+#[derive(Clone, Copy, Debug)]
+pub struct Terminate;
+
+impl ThrowException for Terminate {
+    /// Clear any pending exception and mark the failure as uncatchable.
+    fn throw(self, scope: &Scope<'_>) -> ExnThrown {
+        // SAFETY: the context is valid while `scope` is.
+        unsafe { wrappers2::ReportUncatchableException(scope.cx()) };
+        ExnThrown
+    }
 }
 
 /// Allocate memory tracked by the GC.

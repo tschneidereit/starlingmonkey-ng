@@ -12,7 +12,7 @@ use mozjs::rust::wrappers2;
 use mozjs::rust::HandleValue;
 
 use crate::error::ExnThrown;
-use crate::Object;
+use crate::{Array, Object};
 
 /// Marker type for JavaScript `WeakMap` objects.
 ///
@@ -79,6 +79,27 @@ impl<'s> Stack<'s, WeakMap> {
         // It does not allocate, trigger GC, or use cx.
         let result = unsafe { mozjs::jsapi::JS::IsWeakMapObject(obj.as_raw()) };
         Ok(result)
+    }
+
+    /// Returns the keys of `obj`, which is a `WeakMap` or a wrapper of one, as an array in the
+    /// current compartment. The order of the keys is unspecified. Returns `None` if `obj` isn't a
+    /// `WeakMap` or a wrapper of one.
+    pub fn nondeterministic_keys<'r>(
+        scope: &'r Scope<'_>,
+        obj: Object,
+    ) -> Result<Option<Array<'r>>, ExnThrown> {
+        let mut keys = scope.root_object_mut(std::ptr::null_mut());
+        let ok = unsafe {
+            wrappers2::JS_NondeterministicGetWeakMapKeys(
+                scope.cx_mut(),
+                obj.handle(),
+                keys.reborrow(),
+            )
+        };
+        ExnThrown::check(ok)?;
+        let keys = keys.handle();
+        // SAFETY: a non-null result is a new array.
+        Ok(NonNull::new(keys.get()).map(|_| unsafe { Array::from_handle_unchecked(keys) }))
     }
 }
 

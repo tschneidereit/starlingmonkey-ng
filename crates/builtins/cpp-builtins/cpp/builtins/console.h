@@ -15,6 +15,9 @@ public:
     Debug,
     Warn,
     Error,
+    Group,
+    GroupCollapsed,
+    GroupEnd,
   };
   enum Slots : uint8_t { Count };
   static const JSFunctionSpec methods[];

@@ -52,8 +52,34 @@ pub(crate) fn current<'a>() -> Option<&'a Runtime> {
     (!rt.is_null()).then(|| unsafe { &*rt })
 }
 
+/// Registered functions, in registration order. Each function is registered at most once.
+struct HookList<F>(RefCell<Vec<F>>);
+
+impl<F: Copy + PartialEq> HookList<F> {
+    const fn new() -> Self {
+        Self(RefCell::new(Vec::new()))
+    }
+
+    /// Append `hook`, unless it is registered already.
+    fn register(&self, hook: F) {
+        let mut hooks = self.0.borrow_mut();
+        if !hooks.contains(&hook) {
+            hooks.push(hook);
+        }
+    }
+
+    /// Returns a copy of the list. A hook can register functions while the copy is iterated.
+    fn snapshot(&self) -> Vec<F> {
+        self.0.borrow().clone()
+    }
+
+    fn clear(&self) {
+        self.0.borrow_mut().clear();
+    }
+}
+
 js::instance_local! {
-    static GLOBAL_INITIALIZERS: RefCell<Vec<GlobalInitFn>> = const { RefCell::new(Vec::new()) };
+    static GLOBAL_INITIALIZERS: HookList<GlobalInitFn> = const { HookList::new() };
 }
 
 /// Register a function to be called whenever a new global object is created.
@@ -65,19 +91,14 @@ js::instance_local! {
 /// Must be called before `Runtime::init()` to take effect on the default
 /// global. Registration is idempotent and applies to all future runtimes and global objects.
 pub fn register_global_initializer(init: GlobalInitFn) {
-    GLOBAL_INITIALIZERS.with(|inits| {
-        let mut inits = inits.borrow_mut();
-        if !inits.contains(&init) {
-            inits.push(init);
-        }
-    });
+    GLOBAL_INITIALIZERS.with(|inits| inits.register(init));
 }
 
 /// Callback type for re-establishing state that cannot survive a snapshot.
 type ResumeFixupFn = fn();
 
 js::instance_local! {
-    static RESUME_FIXUPS: RefCell<Vec<ResumeFixupFn>> = const { RefCell::new(Vec::new()) };
+    static RESUME_FIXUPS: HookList<ResumeFixupFn> = const { HookList::new() };
 }
 
 /// Register a function to run when an instance resumes from a [Wizer](https://github.com/bytecodealliance/wizer)
@@ -91,18 +112,13 @@ js::instance_local! {
 ///
 /// Registration is idempotent. [`run_resume_fixups`] runs them.
 pub fn register_resume_fixup(fixup: ResumeFixupFn) {
-    RESUME_FIXUPS.with(|fixups| {
-        let mut fixups = fixups.borrow_mut();
-        if !fixups.contains(&fixup) {
-            fixups.push(fixup);
-        }
-    });
+    RESUME_FIXUPS.with(|fixups| fixups.register(fixup));
 }
 
 /// Run every fixup registered with [`register_resume_fixup`]. Called once by a resumed instance,
 /// before it does any work that would observe the state being repaired.
 pub fn run_resume_fixups() {
-    let fixups = RESUME_FIXUPS.with(|fixups| fixups.borrow().clone());
+    let fixups = RESUME_FIXUPS.with(HookList::snapshot);
     for fixup in fixups {
         fixup();
     }
@@ -111,7 +127,57 @@ pub fn run_resume_fixups() {
 /// Clear all registered global initializers (used between tests that need
 /// disjoint initializer sets).
 pub fn clear_global_initializers() {
-    GLOBAL_INITIALIZERS.with(|inits| inits.borrow_mut().clear());
+    GLOBAL_INITIALIZERS.with(HookList::clear);
+}
+
+// ---------------------------------------------------------------------------
+// Before-content and shutdown hooks
+// ---------------------------------------------------------------------------
+
+/// Callback type for work that runs after the runtime is initialized and before the content
+/// script is evaluated.
+type BeforeContentFn = fn(&Runtime, &RuntimeConfig) -> Result<(), String>;
+
+js::instance_local! {
+    static BEFORE_CONTENT_HOOKS: HookList<BeforeContentFn> = const { HookList::new() };
+}
+
+/// Register a function for [`Runtime::init`] to run once the default global exists, before the
+/// initializer script. If a hook returns an `Err`, [`Runtime::init`] fails with that message, and
+/// neither the initializer script nor the content script runs.
+///
+/// Registration is idempotent.
+pub fn register_before_content_hook(hook: BeforeContentFn) {
+    BEFORE_CONTENT_HOOKS.with(|hooks| hooks.register(hook));
+}
+
+/// Run every hook registered with [`register_before_content_hook`], in registration order,
+/// stopping at the first `Err`.
+fn run_before_content_hooks(runtime: &Runtime, config: &RuntimeConfig) -> Result<(), String> {
+    let hooks = BEFORE_CONTENT_HOOKS.with(HookList::snapshot);
+    hooks.into_iter().try_for_each(|hook| hook(runtime, config))
+}
+
+/// Callback type for work that runs when a runtime is dropped, while its context is alive.
+type ShutdownFn = fn(&Runtime);
+
+js::instance_local! {
+    static SHUTDOWN_HOOKS: HookList<ShutdownFn> = const { HookList::new() };
+}
+
+/// Register a function to run first in `Runtime`'s `Drop`, while the context and the default
+/// global are alive. Use it to release GC things held outside the runtime.
+///
+/// Registration is idempotent.
+pub fn register_shutdown_hook(hook: ShutdownFn) {
+    SHUTDOWN_HOOKS.with(|hooks| hooks.register(hook));
+}
+
+/// Clear all registered before-content and shutdown hooks (used between tests that need
+/// disjoint hook sets).
+pub fn clear_runtime_hooks() {
+    BEFORE_CONTENT_HOOKS.with(HookList::clear);
+    SHUTDOWN_HOOKS.with(HookList::clear);
 }
 
 // ---------------------------------------------------------------------------
@@ -241,8 +307,9 @@ impl Runtime {
     /// in that context. The caller is responsible for keeping the `Rc<Runtime>`
     /// alive for as long as the runtime is needed.
     ///
-    /// Returns `Err` with a description if the configured initializer script can't
-    /// be read, throws, or leaves asynchronous work behind.
+    /// Returns `Err` with a description if a hook registered with
+    /// [`register_before_content_hook`] fails, or if the configured initializer script can't be
+    /// read, throws, or leaves asynchronous work behind.
     pub fn init(config: &RuntimeConfig) -> Result<Rc<Self>, String> {
         crate::config::set_web_security_restrictions(config.web_security_restrictions());
         // SAFETY: no parent runtime is given, which is the only condition.
@@ -296,13 +363,15 @@ impl Runtime {
             // SAFETY: the context lives as long as `rt`, whose `Drop` stops the recording.
             unsafe { js::stack::record_origins(Some(scope.raw_cx_no_gc())) };
         }
+        run_before_content_hooks(&rt, config)?;
         rt.run_initializer_script(config)?;
 
         Ok(rt)
     }
 
     /// Create a new global object (and realm), install all registered global initializers on it,
-    /// and return a scope entered into it.
+    /// fire the `onNewGlobalObject` hook of every `Debugger` for it, and return a scope entered
+    /// into it.
     ///
     /// The first global created becomes the runtime's default global (see
     /// [`default_global`](Self::default_global)), later ones are additional realms and leave the
@@ -331,10 +400,11 @@ impl Runtime {
         // register further initializers, and calling out under the borrow
         // would panic. Initializers registered mid-call apply to subsequent
         // globals only.
-        let inits = GLOBAL_INITIALIZERS.with(|inits| inits.borrow().clone());
+        let inits = GLOBAL_INITIALIZERS.with(HookList::snapshot);
         for init in inits {
             init(&scope, scope.global());
         }
+        js::class::fire_on_new_global_object(&scope, scope.global().handle());
 
         scope
     }
@@ -464,10 +534,15 @@ impl Runtime {
 
 impl Drop for Runtime {
     fn drop(&mut self) {
+        let hooks = SHUTDOWN_HOOKS.with(HookList::snapshot);
+        for hook in hooks {
+            hook(self);
+        }
         // SAFETY: stopping the recording has no precondition.
         unsafe { js::stack::record_origins(None) };
-        // The tracked promises are rooted, so they go while the context is alive.
+        // The tracked promises and held jobs are rooted, so they go while the context is alive.
         js::jobs::clear_unhandled_rejections();
+        js::jobs::clear_held_jobs();
         // Futures left by loops that were never canceled, and those spawned with no loop active,
         // have to go while the context is alive.
         js::promise::cancel_all_pending_futures();
