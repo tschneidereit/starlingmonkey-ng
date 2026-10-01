@@ -267,19 +267,56 @@ export runs, and one built without `--debug` ignores the variable (see
 [Componentizing JavaScript](#componentizing-javascript)). Top-level code in a snapshot ran when
 the snapshot was taken, so it cannot be debugged there.
 
+### The relay for `connect`
+
+DAP clients do not accept connections from an adapter, so a debuggee started with `connect` needs
+a listener on the client side. The `starling-dap-relay` component is that listener.
+`just build-dap-relay` builds it as `target/wasm32-wasip3/release/dap_relay.wasm`, and a client
+runs it as its adapter command:
+
+```sh
+wasmtime run -Sinherit-network=y dap_relay.wasm [--instance <addr>:<port>] [--client <port>]
+```
+
+The relay listens for debuggees on `--instance` (default `127.0.0.1:9230`, so
+`--debug=connect:127.0.0.1:9230` reaches it) and talks to the client on stdio. `--instance` takes
+a socket address, with an IPv6 address in brackets (`[::1]:9230`). With `--client <port>`, the
+relay accepts the client on `127.0.0.1:<port>` instead. Once listening, it prints
+`relay listening for instances on <addr>:<port>` and, with `--client`,
+`relay listening for the client on 127.0.0.1:<port>` to stderr. It bridges the first debuggee that
+connects and closes later connections, whose instances run without debugging. When the debuggee
+disconnects, the relay sends the client a `terminated` event and exits. When the client's input
+ends, the relay closes the debuggee's input, forwards the debuggee's remaining messages for at
+most 2 s, and exits. A message the debuggee sent only in part when it disconnected is dropped, and
+a message from the debuggee with a `Content-Length` over 16 MiB ends the session as a disconnect
+does.
+
+The relay doesn't authenticate either side. The first process that connects to its instance
+address is bridged to the client. With `--client`, the first local process that connects to the
+client port becomes the client, which can evaluate arbitrary code in the debuggee. Keep
+`--instance` on a loopback address unless the network between the debuggee and the relay is
+trusted.
+
 ### Clients
 
-With nvim-dap, the `starling` adapter runs a script over stdio, and `starling_listen` attaches to
-a debuggee started with `--debug=listen:9229`:
+With nvim-dap, the `starling` adapter runs a script over stdio, `starling_relay` waits for a
+debuggee started with `--debug=connect:127.0.0.1:9230`, and `starling_listen` attaches to one
+started with `--debug=listen:9229`:
 
 ```lua
 local dap = require("dap")
 dap.adapters.starling = function(callback, config)
   callback({ type = "executable", command = "starlingmonkey", args = { "--debug=stdio", config.program } })
 end
+dap.adapters.starling_relay = {
+  type = "executable",
+  command = "wasmtime",
+  args = { "run", "-Sinherit-network=y", "/path/to/dap_relay.wasm" },
+}
 dap.adapters.starling_listen = { type = "server", host = "127.0.0.1", port = 9229 }
 dap.configurations.javascript = {
   { type = "starling", request = "launch", name = "Debug with Starling", program = "${file}" },
+  { type = "starling_relay", request = "attach", name = "Attach through the relay" },
   { type = "starling_listen", request = "attach", name = "Attach to port 9229" },
 }
 ```

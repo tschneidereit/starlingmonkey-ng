@@ -123,6 +123,19 @@ jobs:
         if: matrix.target == 'wasm32-wasip3' && matrix.profile == 'debug'
         run: just test-debugger-wasm
 
+      # The relay builds for wasm32-wasip3 with the beta toolchain and runs under wasmtime. Its
+      # debuggee is the native binary that `just test` built.
+      - name: Install the beta toolchain with the wasm32-wasip3 target, and wasmtime
+        if: matrix.target == 'native' && matrix.profile == 'debug'
+        run: |
+          rustup toolchain install "$STARLING_BETA" --profile minimal --target wasm32-wasip3
+          ./.github/actions/setup/install-tool.sh wasmtime
+
+      # A DAP client debugs a native debuggee through the relay component.
+      - name: Run the DAP relay tests
+        if: matrix.target == 'native' && matrix.profile == 'debug'
+        run: just test-dap-relay
+
   # ---------------------------------------------------------------------------
   # Componentization suites against the debug runtime (`just test-componentize`),
   # built for each wasm target (`RUNTIME_TARGET`). A wasm32-wasip3 build needs

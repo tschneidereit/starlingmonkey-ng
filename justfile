@@ -209,6 +209,20 @@ test-debugger-wasm *ARGS:
     STARLING_WASM_COMPONENT="{{_target}}/wasm32-wasip3/debug/starling.wasm" \
         cargo test -p serve-test-support --test debugger_wasm {{ARGS}}
 
+# Build the `starling-dap-relay` component for wasm32-wasip3 in release mode.
+build-dap-relay:
+    $(. ./scripts/wasm-target.sh && wasm_cargo wasm32-wasip3) build -p dap-relay \
+        --target wasm32-wasip3 --release
+
+# The recipe builds the relay first. The tests run it under `wasmtime run`, and need wasmtime on
+# PATH.
+#
+# Run the relay tests: a DAP client debugs a native debuggee through the relay component.
+test-dap-relay *ARGS:
+    @just build-dap-relay
+    STARLING_DAP_RELAY="{{_target}}/wasm32-wasip3/release/dap_relay.wasm" \
+        cargo test --features debugmozjs -p starlingmonkey --test debugger_relay {{ARGS}}
+
 # Run WPT tests against the wasm binary.
 [group('wpt')]
 wpt-test-wasm *PATTERN:

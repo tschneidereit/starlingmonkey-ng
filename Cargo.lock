@@ -450,6 +450,14 @@ name = "dap-framing"
 version = "0.3.0"
 
 [[package]]
+name = "dap-relay"
+version = "0.3.0"
+dependencies = [
+ "dap-framing",
+ "wasip3",
+]
+
+[[package]]
 name = "dashmap"
 version = "6.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
