@@ -8,6 +8,10 @@ WASM_TARGET := `. ./scripts/wasm-target.sh && wasm_target "${WASM_TARGET:-p3}"`
 _target := "${CARGO_TARGET_DIR:-" + justfile_directory() + "/target}"
 _wasm_out := _target + "/" + WASM_TARGET
 
+# The options that leave the crates wasm32-wasip2 doesn't support out of `--workspace`. They use
+# `platform` capabilities that only native and wasm32-wasip3 builds have.
+_wasm_exclude := if WASM_TARGET == "wasm32-wasip2" { "--exclude debugger --exclude node-builtins --exclude web-websocket" } else { "" }
+
 # The wasm target of the runtime `scripts/build-runtime.sh` builds, which the componentizer embeds
 # and its suites link against. `RUNTIME_TARGET` retargets it, and it defaults to wasm32-wasip3.
 RUNTIME_TARGET := `. ./scripts/wasm-target.sh && wasm_target "${RUNTIME_TARGET:-p3}"`
@@ -84,6 +88,52 @@ wpt-update-permissive *PATTERN:
     @just build
     node tests/wpt-harness/run-wpt.mjs --permissive --update-expectations {{PATTERN}}
 
+# Clone Node.js's own tests into `deps/node` for the Node.js test harness.
+[group('node')]
+clone-node-tests *ARGS:
+    ./scripts/clone-node-tests.sh {{ARGS}}
+
+# Download the Node.js release the tests come from into `deps/node-bin`, the fuzzer's oracle.
+[group('node')]
+fetch-node-oracle:
+    ./scripts/fetch-node-oracle.sh
+
+# Run Node.js's tests against the debug build, optionally filtered by substrings of test names.
+[group('node')]
+node-test *PATTERN:
+    @just build
+    node tests/node-harness/run-node-tests.mjs {{PATTERN}}
+
+# Run Node.js's tests against the release wasm32-wasip3 `starling.wasm`, built first.
+[group('node')]
+node-test-wasm *PATTERN:
+    RUNTIME_TARGET=p3 ./scripts/build-runtime.sh
+    node tests/node-harness/run-node-tests.mjs --target=wasm {{PATTERN}}
+
+# Run Node.js's tests against the release `starling.wasm`, served through `wasi:http`.
+[group('node')]
+node-test-wasi-http *PATTERN:
+    RUNTIME_TARGET=p3 ./scripts/build-runtime.sh
+    node tests/node-harness/run-node-tests.mjs --target=wasi-http {{PATTERN}}
+
+# Run the differential fuzzer against the release build, with Node.js as the oracle.
+[group('node')]
+node-fuzz *ARGS:
+    @just build-release
+    node tests/node-diff/fuzz.mjs --runtime="{{_target}}/release/starlingmonkey" {{ARGS}}
+
+# Compare the Express and Koa apps under the release build with Node.js (`--mode=` for others).
+[group('node')]
+express-test *ARGS:
+    @just build-release
+    node tests/express-apps/run.mjs --runtime="{{_target}}/release/starlingmonkey" {{ARGS}}
+
+# Compare the Express and Koa apps served through `wasi:http` by `wasmtime serve` with Node.js.
+[group('node')]
+express-test-wasm *ARGS:
+    RUNTIME_TARGET=p3 ./scripts/build-runtime.sh
+    node tests/express-apps/run.mjs --mode=wasmtime-serve {{ARGS}}
+
 # Crown is formatted with the runtime workspace's toolchain.
 #
 # Format all code.
@@ -106,11 +156,12 @@ clippy *ARGS:
 # Run clippy lints for the wasm target (`WASM_TARGET`), failing on any warning. ARGS go to
 # `cargo clippy`.
 clippy-wasm *ARGS:
-    cargo clippy --target {{WASM_TARGET}} --features debugmozjs --workspace \
+    cargo clippy --target {{WASM_TARGET}} --features debugmozjs --workspace {{_wasm_exclude}} \
         --lib --bins --tests --examples {{ARGS}} -- -D warnings
 
 # Without arguments, it runs the quick zeal modes over `js`, `core-runtime`, `wit-bridge`,
-# `debugger` and the builtin crates. `scripts/test-gc-zeal.sh` documents the arguments.
+# `debugger` and the builtin crates except `node-builtins` and `web-websocket`.
+# `scripts/test-gc-zeal.sh` documents the arguments.
 #
 # Run GC zeal stress tests.
 gc-zeal *ARGS:
@@ -202,14 +253,14 @@ build-wasm-release *TARGET:
 #
 # Run all Rust tests on the wasm target.
 test-wasm *TARGET:
-    cargo test --target {{WASM_TARGET}} --features debugmozjs --workspace {{TARGET}}
+    cargo test --target {{WASM_TARGET}} --features debugmozjs --workspace {{_wasm_exclude}} {{TARGET}}
     @{{ if TARGET == "" { "just test-serve-wasm" } else { "echo 'Skipped the wasm serve end-to-end suite; run it with: just test-serve-wasm'" } }}
 
 # A run with no arguments also runs the wasm serve end-to-end suite against the release build.
 #
 # Run all Rust tests on the wasm target in the `test-release` profile.
 test-wasm-release *TARGET:
-    cargo test --target {{WASM_TARGET}} --profile test-release --workspace {{TARGET}}
+    cargo test --target {{WASM_TARGET}} --profile test-release --workspace {{_wasm_exclude}} {{TARGET}}
     @{{ if TARGET == "" { "just test-serve-wasm-release" } else { "echo 'Skipped the wasm serve end-to-end suite; run it with: just test-serve-wasm-release'" } }}
 
 # Snapshot the component with `wasmtime wizer` and serve the result. Needs wasmtime on PATH.

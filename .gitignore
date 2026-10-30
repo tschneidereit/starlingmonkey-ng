@@ -6,3 +6,7 @@
 /crates/debugger/adapter/node_modules
 /crates/debugger/vscode-extension/node_modules
 /crates/debugger/vscode-extension/dist
+/deps/deno-bin
+/deps/bun-bin
+/tests/express-apps/*/node_modules
+/deps/spin-bin

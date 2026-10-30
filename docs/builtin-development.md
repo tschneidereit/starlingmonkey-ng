@@ -37,12 +37,14 @@ What to use for capabilities that builtins often need:
 | Timers | The `EventLoop` timer methods, such as `queue_timer`, not the global `setTimeout` |
 | Promise reactions whose derived promise is unused | `Promise::react` with a payload, or `Promise::add_reactions` for existing functions, not `then` |
 | A promise that a Rust future settles | `Promise::spawn_new` with a closure that gets a scope and the future's output, or `PromiseFuture::with_settle` for an existing promise |
+| JavaScript that a Rust future calls before it completes | `core_runtime::event_loop::call_in_task` |
 | Abort algorithms | `web_globals::signals::algorithms::add_native_abort_algorithm` with a payload |
 | Error values | `NodeError::to_value` or `js::error::new_error`, not throwing and taking the pending exception |
 | Brand checks | Engine predicates (`cast`, `Array::is_array`), not `Symbol.toStringTag` or probe calls |
 | Property descriptors | `Object::get_own_property_descriptor`, not a JS call to `Object.getOwnPropertyDescriptor` |
 | Array contents | `js::Array::{with_contents, length, set_length}` |
 | Iterators | `js::iteration` |
+| Instances that `structuredClone` copies | `js::structured_clone::register_cloneable_class` |
 | Fallible byte buffers | `js::typedarray::{try_copy, try_append, try_zeroed}` |
 | UTF-8 and UTF-16 conversion | The `JSString` helpers (`from_str`, `from_latin1`, `from_utf16`, `to_utf8`, `to_utf8_bytes`) |
 
@@ -184,6 +186,19 @@ Run targeted tests while iterating, and the slow suites once per coarse batch of
   the previous binary.
 - The componentization suites (`just test-componentize`) when the runtime's component exports,
   the WIT bridge (`wit-bridge`) or the componentizer change.
+- The Node.js test suite (`just node-test`, `just node-test-wasm`, see
+  [Testing](node-compat.md#testing)). Record new results only with
+  `--update-expectations`, never by editing `expectations.json` by hand or with another tool,
+  because the harness sorts it in a specific order. Mark tests whose results vary between runs as
+  `FLAKY` with `--mark-flaky`, once for each target they vary on. Before calling a failure a
+  regression, run it again and against the previous binary.
+- The differential fuzzer (`just node-fuzz`) for every module you change, with 0 new
+  signatures. Add generator variants for new behavior.
+- The Express and Koa applications (`just express-test`, see
+  [`tests/express-apps/README.md`](../tests/express-apps/README.md)) in native, serve, wasm and
+  Spin modes. WASI can't follow symbolic links out of a preopened directory, so the wasm runs preopen a
+  linked `deps/node` or `node_modules` at the guest path where it's expected. Other tools that run
+  `starling.wasm` need the same mapping.
 - Crown (`just check-gc`, see [rooting.md](rooting.md#enforcing-proper-rooting-at-the-type-system-level-the-crown-static-analysis-lint))
   and the GC zeal tests (`just gc-zeal`).
 - `just clippy`, which fails on any warning.

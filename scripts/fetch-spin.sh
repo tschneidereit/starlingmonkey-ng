@@ -1,3 +1,13 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0-WITH-LLVM-exception
+#
+# Download Spin into deps/spin-bin/, for running the Spin application that
+# scripts/build-spin-app.sh builds from tests/express-apps. The archive's SHA-256 digest is checked
+# against the digest listed below, from the release's checksums file.
+#
+# Usage:
+#   ./scripts/fetch-spin.sh
+
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
