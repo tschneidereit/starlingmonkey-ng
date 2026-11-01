@@ -284,6 +284,13 @@ impl<'cx> Scope<'cx> {
         // the global which is rooted by the realm.
         unsafe { Object::from_raw(self, *CurrentGlobal(self.cx())).unwrap() }
     }
+
+    /// The global object of the current realm, unrooted, for lookups that don't outlive the
+    /// current realm and don't GC.
+    pub(crate) fn global_ptr(&self) -> *mut JSObject {
+        // SAFETY: We have an entered realm, so `CurrentGlobal` points to its global.
+        unsafe { *mozjs::rust::wrappers2::CurrentGlobal(self.cx()) }
+    }
 }
 
 // ---------------------------------------------------------------------------

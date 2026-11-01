@@ -2158,7 +2158,7 @@ unsafe fn resolve_webidl_this(
         return Ok(this_val.to_object());
     }
     if this_val.is_null_or_undefined() {
-        let global = scope.global().as_raw();
+        let global = scope.global_ptr();
         if is_derived_from_type(crate::object::get_object_class(global) as usize, target_tag) {
             return Ok(global);
         }
@@ -2539,9 +2539,8 @@ pub fn get_or_init_shared_object<'s>(
     init: impl FnOnce(&'s Scope<'_>) -> Result<Object<'s>, ExnThrown>,
 ) -> Result<Object<'s>, ExnThrown> {
     // Scope the registry borrow to the lookup so nothing under `init` can cause a second borrow.
-    let cached = unsafe {
-        get_class_registry(scope.global().as_raw()).and_then(|r| r.get_shared_object(key))
-    };
+    let cached =
+        unsafe { get_class_registry(scope.global_ptr()).and_then(|r| r.get_shared_object(key)) };
     if let Some(o) = cached {
         // SAFETY: `o` is a live object cached for this global and kept alive by
         // the registry's tracer.
@@ -2550,7 +2549,7 @@ pub fn get_or_init_shared_object<'s>(
         }
     }
     let obj = init(scope)?;
-    let registry = unsafe { get_or_init_class_registry(scope.global().as_raw()) };
+    let registry = unsafe { get_or_init_class_registry(scope.global_ptr()) };
     registry.set_shared_object(key, obj.as_raw());
     Ok(obj)
 }
@@ -2642,7 +2641,7 @@ pub fn get_or_init_shared_function<'s>(
 pub fn global_state<T: Default + 'static>(scope: &Scope<'_>) -> std::rc::Rc<T> {
     // SAFETY: the scope's global is a live StarlingMonkey global. Nothing in between can run JS
     // or GC, so the `&mut ClassRegistry` isn't aliased.
-    let registry = unsafe { get_or_init_class_registry(scope.global().as_raw()) };
+    let registry = unsafe { get_or_init_class_registry(scope.global_ptr()) };
     let state = registry
         .state
         .entry(TypeId::of::<T>())
