@@ -102,6 +102,12 @@ Use `field.set(x)` to update an existing field. It writes in place through the G
 and doesn't allocate. Use `Heap::from(x)` only when constructing the struct. For an
 `Option<Heap<T>>` field, `OptionHeapExt` provides `get`, `set` and `take_rooted`.
 
+A new `Heap` isn't traced until it is stored in a traced struct, so create it after every call
+that can allocate. Rust evaluates an assignment's value before its place: in
+`state_of(scope, x)?.data_mut().field = Some(Heap::from(y))`, the `Heap` exists before `state_of`
+runs, and a moving GC in `state_of` leaves it pointing at `y`'s old address. Bind the state to a
+local first, then assign.
+
 ## How it works under the hood
 
 **Scopes.** A `Scope` owns a bump-allocated page of root slots drawn from a process-wide pool. The
