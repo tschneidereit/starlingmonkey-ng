@@ -111,8 +111,8 @@ clippy-wasm *ARGS:
     {{_wasm_cargo}} clippy --target {{WASM_TARGET}} --features debugmozjs --workspace \
         --lib --bins --tests --examples {{ARGS}} -- -D warnings
 
-# Without arguments, it runs the quick zeal modes over `js`, `core-runtime`, `wit-bridge` and
-# the builtin crates. `scripts/test-gc-zeal.sh` documents the arguments.
+# Without arguments, it runs the quick zeal modes over `js`, `core-runtime`, `wit-bridge`,
+# `debugger` and the builtin crates. `scripts/test-gc-zeal.sh` documents the arguments.
 #
 # Run GC zeal stress tests.
 gc-zeal *ARGS:
@@ -135,6 +135,38 @@ check-gc:
 check-debugger-adapter:
     cd crates/debugger/adapter && npm ci --silent && npm run --silent check && npm test
 
+# Needs Node and npm.
+#
+# Type-check, lint and bundle the VS Code extension into `crates/debugger/vscode-extension/dist`.
+build-vscode-extension:
+    cd crates/debugger/vscode-extension && npm ci --silent && npm run --silent check && npm run --silent bundle
+
+# The tests that debug a runtime use `target/debug/starlingmonkey` and
+# `target/wasm32-wasip3/release/starling.wasm`, or `STARLINGMONKEY` and `STARLING_RUNTIME`, and are
+# skipped if those don't exist. `test-vscode-extension` builds both and fails on a skipped test.
+#
+# Build and test the VS Code extension.
+check-vscode-extension:
+    just build-vscode-extension
+    cd crates/debugger/vscode-extension && npm test
+
+# The recipe builds the native debug binary and the release p3 component, which needs
+# `WASI_SDK_PATH` naming a wasi-sdk that builds p3. The tests need wasmtime on PATH, and a skipped
+# test fails the run.
+#
+# Build and test the VS Code extension, including the tests that debug a runtime.
+test-vscode-extension:
+    just build-vscode-extension
+    just build -p starlingmonkey
+    RUNTIME_TARGET=p3 ./scripts/build-runtime.sh
+    ./scripts/test-vscode-extension.sh "{{_target}}/debug/starlingmonkey" \
+        "{{_target}}/wasm32-wasip3/release/starling.wasm"
+
+# Build the VS Code extension into `crates/debugger/vscode-extension/dist/starling-debug.vsix`.
+package-vscode-extension:
+    just build-vscode-extension
+    cd crates/debugger/vscode-extension && npm run --silent package
+
 # Run basic checks: formatting, clippy, tests, and the componentizer's unit tests.
 check:
     just fmt-check --all
@@ -142,12 +174,14 @@ check:
     just test --examples
     just test-componentize-unit
 
-# `check-debugger-adapter` needs Node and npm.
+# `check-debugger-adapter` and `check-vscode-extension` need Node and npm.
 #
-# Run most checks: `check-debugger-adapter` + `check` + `check-gc` + `gc-zeal`.
+# Run most checks: `check` + `check-debugger-adapter` + `check-vscode-extension` + `check-gc` +
+# `gc-zeal`.
 check-all:
-    just check-debugger-adapter
     just check
+    just check-debugger-adapter
+    just check-vscode-extension
     just check-gc
     just gc-zeal
 
@@ -184,12 +218,12 @@ test-wasm-release *TARGET:
 test-wizer *ARGS:
     ./scripts/test-wizer.sh {{ARGS}}
 
-# The recipe builds the component first. The suite runs it with the wasmtime on PATH, and is
-# skipped if there is none.
+# The recipe builds the component first, with `scripts/build-runtime.sh`, so the componentize
+# suites can use the same build. The suite runs it with the wasmtime on PATH.
 #
 # Run the serve end-to-end suite against the component under `wasmtime serve`.
 test-serve-wasm *ARGS:
-    @just build-wasm -p starlingmonkey
+    RUNTIME_TARGET={{WASM_TARGET}} ./scripts/build-runtime.sh --debug
     STARLING_WASM_COMPONENT="{{_wasm_out}}/debug/starling.wasm" \
         cargo test -p serve-test-support --test serve_wasm_e2e {{ARGS}}
 
@@ -199,13 +233,13 @@ test-serve-wasm-release *ARGS:
     STARLING_WASM_COMPONENT="{{_wasm_out}}/release/starling.wasm" \
         cargo test -p serve-test-support --test serve_wasm_e2e {{ARGS}}
 
-# The recipe builds the p3 component first, which needs `WASI_SDK_PATH` naming a wasi-sdk that
-# builds p3. The suite runs the component under `wasmtime run` and `wasmtime serve`, and needs
-# wasmtime on PATH.
+# The recipe builds the p3 component first, with `just build-runtime-debug`, so the componentize
+# suites can use the same build. That needs `WASI_SDK_PATH` naming a wasi-sdk that builds p3. The
+# suite runs the component under `wasmtime run` and `wasmtime serve`, and needs wasmtime on PATH.
 #
 # Run the wasm debugger tests: a DAP client debugs the p3 component.
 test-debugger-wasm *ARGS:
-    @WASM_TARGET=p3 just build-wasm -p starlingmonkey
+    RUNTIME_TARGET=p3 ./scripts/build-runtime.sh --debug
     STARLING_WASM_COMPONENT="{{_target}}/wasm32-wasip3/debug/starling.wasm" \
         cargo test -p serve-test-support --test debugger_wasm {{ARGS}}
 

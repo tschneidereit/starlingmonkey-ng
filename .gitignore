@@ -2,3 +2,5 @@
 /deps/wpt
 /node_modules
 /crates/debugger/adapter/node_modules
+/crates/debugger/vscode-extension/node_modules
+/crates/debugger/vscode-extension/dist

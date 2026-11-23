@@ -16,6 +16,17 @@ JavaScript application and a WIT world.
 
 - [Running JavaScript](#running-javascript)
 - [Debugging](#debugging)
+  - [Quick start: VS Code](#quick-start-vs-code)
+  - [Quick start: other editors](#quick-start-other-editors)
+  - [Debugging a server](#debugging-a-server)
+  - [Source Maps](#source-maps)
+  - [Breakpoints, logpoints and exceptions](#breakpoints-logpoints-and-exceptions)
+  - [Inspecting state](#inspecting-state)
+  - [Native StarlingMonkey builds](#native-starlingmonkey-builds)
+  - [The `--debug` option](#the---debug-option)
+  - [The relay for `connect`](#the-relay-for-connect)
+  - [Security](#security)
+  - [Troubleshooting](#troubleshooting)
 - [Built-in APIs](#built-in-apis)
 - [CLI Reference](#cli-reference)
 - [Componentizing JavaScript](#componentizing-javascript)
@@ -27,7 +38,7 @@ JavaScript application and a WIT world.
   - [Components that serve and run](#components-that-serve-and-run)
   - [Initialization](#initialization)
   - [Refused worlds](#refused-worlds)
-  - [WASIp2 runtimes](#wasip2-runtimes)
+  - [WASIp2 support](#wasip2-support)
   - [Disabling WASI features](#disabling-wasi-features)
   - [Debuggable components](#debuggable-components)
   - [The interfaces the runtime imports](#the-interfaces-the-runtime-imports)
@@ -104,229 +115,276 @@ starlingmonkey --legacy-script old-code.js
 
 ## Debugging
 
-`starlingmonkey --debug=stdio main.js` runs as a [Debug Adapter Protocol](https://microsoft.github.io/debug-adapter-protocol/)
-adapter on stdin and stdout. The script starts once the client sends `configurationDone`, so
-breakpoints set during configuration apply to its first line. Console output and the runtime's
-own diagnostics appear in the client's debug console. Each console message is located at the line
-of its console call, and `console.group`, `console.groupCollapsed` and `console.groupEnd` group
-the messages between them.
+StarlingMonkey debugs JavaScript over the [Debug Adapter Protocol](https://microsoft.github.io/debug-adapter-protocol/)
+(DAP), which VS Code, nvim-dap and other editors support. The runtime has a debug adapter bundled
+and can be run with `--debug=stdio`, attached to over TCP, or instructed to connect to a 
+[relay server](#the-relay-for-connect).
 
-The debugger supports line and column breakpoints (bound when their module loads), `debugger;`
-statements, pausing, stepping (including over `await` and `yield`), call stacks, scopes, variables
-and `setVariable`, evaluation while paused or running, and source text for code without a file
-path. A `fetch` or timer an
-`evaluate` starts while paused makes progress once the debuggee resumes. A promise reaction it
-queues while paused, as in `Promise.resolve().then(f)`, runs at the next microtask checkpoint
-after the debuggee resumes. An `evaluate` before `configurationDone` can start timers and `fetch`,
-but only serve modes run them (see [Serving](#serving)).
+This section describes debugging WASIp3 components: scripts and servers that run in the
+[runtime component](#the-runtime-component), `starling.wasm`, and components built with
+[`starling-componentize --debug`](#debuggable-components).
+See [Native StarlingMonkey builds](#native-starlingmonkey-builds) for differences when debugging
+a native build.
 
-Breakpoints can have a condition, a hit condition and a log message. A breakpoint counts a hit
-when its condition evaluates to a truthy value, or on every execution without a condition. A
-condition that throws doesn't count a hit, and its error appears in the debug console. A hit
-condition is a count with an optional operator: `>`, `>=`, `<`, `<=`, `==` (or `=`, `===`), or `%`
-for every multiple of the count. A count without an operator works as `>=`. A breakpoint with a log
-message is a logpoint: instead of stopping, it writes the message to the debug console, with each
-`{expression}` replaced by its value and `{{`, `}}` by single braces. Breakpoints reached while a
-condition or a logpoint's expression runs are ignored.
+Note that WASIp2 doesn't support debugging at the moment.
 
-Scripts with a source map are debugged in their original sources, such as TypeScript files. The
-map is named by the script's `//# sourceMappingURL=` comment: a `data:` URL, or a path or `file:`
-URL relative to the script, which the runtime must be able to read. On wasm, that means a file in
-a directory the host mounts into the guest. A component built with `starling-componentize --debug
---disable filesystem` reads only `data:` URLs, so its scripts need inline maps. Maps of other URLs, and maps longer than 64 MiB, are ignored. A map's `sources` are
-resolved against the map's path, or against the script's path for a `data:` URL. Breakpoints set in an original source bind to the code that maps to their line, and
-stack frames, stops, steps and console output are reported at original positions. A step doesn't
-stop in code that the map doesn't map. An original source that isn't a path, such as
-`webpack:///app.ts`, is served from the map's `sourcesContent` by the `source` request.
-With `"sourceMaps": false` in the launch or attach configuration, maps aren't loaded, and
-breakpoints, stack frames and steps use the generated scripts.
+### Quick start: VS Code
 
-The exception filters stop at thrown exceptions. "All Exceptions" stops where any exception is
-thrown. "Uncaught Exceptions" stops where an exception is thrown that no `try` block with a `catch`
-clause is expected to catch. In an async function, a rejection counts as caught if an `await`
-inside a `try` block, a rejection handler, or a promise chain leading to one of these is attached
-to its promise when the exception is thrown. An async function whose promise has none of these
-yet counts as awaited by its caller. Exceptions thrown by `evaluate`, by conditions and by
-logpoints don't stop.
+1. Download the runtime, or build it with `just build-runtime`, which writes
+   `target/wasm32-wasip3/release/starling.wasm` ([Building and Testing](#building-and-testing)
+   lists the prerequisites). Set the environment variable `STARLING_RUNTIME` of VS Code to that
+   file, and put `wasmtime` on VS Code's `PATH`.
+2. Download and install the extension, or build it with `just package-vscode-extension`, and
+   install `crates/debugger/vscode-extension/dist/starling-debug.vsix` with **Extensions: Install
+   from VSIX…**.
+3. Open the folder that contains your script in VS Code, and trust it when asked. Set a breakpoint
+   in a JavaScript file and press F5. When VS Code asks which debugger to use, pick
+   StarlingMonkey. Then pick "StarlingMonkey: Wasm CLI" to run the file under `wasmtime run`, or
+   "StarlingMonkey: Wasm server" to serve it under `wasmtime serve`.
 
-Natively, a `pause` request interrupts running JavaScript, including a loop that calls no
-function, such as `while (true) n++`. `terminate`, or `disconnect` with `terminateDebuggee`, ends
-the paused or running code uncatchably and exits with code 0. After it, no further task or promise
-reaction runs, including timers that are already due.
+The [extension's README](crates/debugger/vscode-extension/README.md) describes its requirements
+and every launch configuration, including TypeScript, components, other WebAssembly hosts and the
+native runtime.
 
-Hover evaluations stop at a possible side effect or after 100 ms. Expanding an accessor property
-calls its getter, which is stopped after 100 ms. A `variables` response lists at most 1000 array
-elements, and strings are shortened to 10000 characters except when copied (`evaluate` with
-context `clipboard`). Promises show their state and result. Maps, Sets, WeakMaps and WeakSets list
-their entries under `[[Entries]]`, paged like array elements, without running any of the script's
-code.
+### Quick start: other editors
 
-With `--debug=stdio`, stderr is forwarded to the client as `output` events. Output written right
-before a crash, such as a failed assertion, can be lost with the process.
-
-### Transports
-
-`--debug` takes one of these forms:
-
-- `stdio`: the process is the adapter, on stdin and stdout.
-- `listen:<port>` or `listen:<addr>:<port>`: a TCP listener on `<addr>`, or on `127.0.0.1` without
-  one. Once bound, it prints `debugger listening on <addr>:<port>` to stderr, and port `0` picks a
-  free port. It serves one client at a time, and accepts the next client after one disconnects.
-  With `,wait` (`listen:9229,wait`), the script starts once a client has attached and sent
-  `configurationDone`. Without it, the script starts at once and a client can attach at any time.
-- `connect:<host>:<port>`: a TCP connection to a client listening on `<host>`. The connection
-  attempt times out after 1000 ms, or after `<ms>` with `,timeout=<ms>`
-  (`connect:127.0.0.1:9230,timeout=250`). `timeout=0` sets no limit. If no client accepts the
-  connection, the failure is printed to stderr and the script runs without debugging.
-
-`stdio` and `connect` start the script once the client sends `configurationDone`. An IPv6 address
-can be written with or without brackets (`listen:[::1]:9229`, `connect:::1:9230`), and `listen`
-needs a port after it. The `debugger listening on` line prints an IPv6 address in brackets
-(`[::1]:9229`).
-
-A debug session can evaluate arbitrary code in the debuggee, and the connection is unauthenticated
-plain TCP. The debugger closes a connection whose header isn't DAP framing, such as an HTTP
-request, and answers every request before `initialize` with an error. Any local process can still
-speak DAP to the port, so bind `listen` to a loopback address unless everyone who can reach the
-port is trusted, and reach a remote instance through an SSH tunnel or a similar private channel.
-`connect` doesn't authenticate the peer at the configured host. A component that
-`starling-componentize` builds without `--debug` cannot be debugged.
-
-### Serving
-
-`--debug` also works with `--serve`:
-
-- `stdio` starts the session before the content script, and the server starts once the client
-  sends `configurationDone`.
-- `listen:<port>,wait` waits for a client to attach and configure the session before the server
-  starts. Without `,wait`, the server starts at once and a client can attach at any time.
-- `connect:<host>:<port>` connects at startup. After a client disconnects, the next request
-  connects again and waits until the new client is configured. If nothing listens, requests are
-  served without debugging, and the failure is reported once until a connection succeeds again.
-  After a failed attempt, requests don't try again until the connect timeout (1000 ms if it is
-  `0`) has elapsed. Then the next request makes one attempt. Resolving a host name takes extra
-  time the timeout doesn't cover.
-- With `--serve-isolated`, each request's global is a debuggee, so breakpoints bind when the
-  request evaluates the script. An `evaluate` while nothing is paused runs in the default global,
-  so it cannot see the state the script sets up in a request's global.
-
-A pause stops the whole server. No request handler starts while the debuggee is paused, and
-requests in flight wait until it resumes. The time spent paused doesn't count towards the
-dispatch, response-body, `waitUntil`, end-to-end and request-read timeouts. Natively, the
-idle timeout of a connection that hasn't sent a complete request head still runs during a pause.
-Promise
-reactions an `evaluate` queues while paused run at the next microtask checkpoint after the resume,
-which can belong to another request. Timers and `fetch` an `evaluate` starts before
-`configurationDone` run once the session is configured.
-
-### WebAssembly
-
-The wasm32-wasip3 component supports `--debug` when it runs a script under `wasmtime run`.
-Script paths are the ones the component sees. `listen` and `connect` need the host network
-(`-Sinherit-network=y`), and `connect` to a host name needs name lookup
-(`-Sallow-ip-name-lookup=y`):
+Run the script in the runtime component with a debug listener, and attach the editor to its port:
 
 ```sh
-wasmtime run -Shttp=y,inherit-network=y,allow-ip-name-lookup=y \
-    --dir .::/ starling.wasm --debug=stdio /main.js
+wasmtime run -Shttp=y,inherit-network=y --dir .::/ starling.wasm --debug=listen:9229,wait /main.js
 ```
 
-Under `wasmtime serve`, `--debug` goes in `STARLINGMONKEY_CONFIG`. The session starts with the
-first request, since no guest code runs before it, and with `listen:<port>,wait` that request
-waits until a client has configured the session. The debug socket needs `-Scli=y` and the host
-network:
+`--dir .::/` mounts the current directory as `/` in the guest, so the script is `/main.js` there.
+The runtime prints `debugger listening on 127.0.0.1:9229`, and runs the script once a client has
+attached and configured the session. This configures nvim-dap:
+
+```lua
+local dap = require("dap")
+dap.adapters.starling = { type = "server", host = "127.0.0.1", port = 9229 }
+dap.configurations.javascript = {
+  { type = "starling", request = "attach", name = "Attach to port 9229" },
+}
+```
+
+Breakpoints set in `main.js` bind without a path mapping, because the file's path in the editor
+ends with its path in the guest. [The relay](#the-relay-for-connect) adds a configuration for
+debuggees that connect to the editor.
+
+### Debugging a server
+
+```js
+// server.js
+addEventListener("fetch", (event) => {
+  const greeting = `hello from ${new URL(event.request.url).pathname}`;
+  event.respondWith(new Response(greeting));
+});
+```
 
 ```sh
-STARLINGMONKEY_CONFIG="--debug=listen:9229,wait /main.js" \
+STARLINGMONKEY_CONFIG="--debug=listen:9229,wait /server.js" \
     wasmtime serve -Scli=y,inherit-env=y,inherit-network=y,http=y \
     --max-instance-reuse-count 100000 --dir .::/ starling.wasm
 ```
 
-While a paused debuggee waits for its client, the whole instance is blocked: other requests in
-flight on the same instance, and their timers, don't progress until it resumes. The same holds
-while a `listen:<port>,wait` or `connect` session waits for its client to configure the session.
-On wasm, a `pause` request and every other request are handled only when the debuggee yields to
-the event loop or is already paused. A `listen` client that connects while the debuggee runs
-synchronous code is accepted once that code yields. If a write to the client accepts no bytes for
-10 s, for example because the client stopped reading, the session ends. When a session ends, the
-debugger waits at most 10 s for the client to read the last messages, then closes the connection.
-Under `wasmtime serve`, `terminate` exits the instance with code 0, which wasmtime logs as a failed
-worker, and the paused request fails.
+Under `wasmtime serve`, the component reads its command line from the `STARLINGMONKEY_CONFIG`
+environment variable. The debug session starts with the first request. Send a request to
+`http://127.0.0.1:8080/`, and attach to port 9229 once the instance has printed
+`debugger listening on 127.0.0.1:9229`. Because of `,wait`, the request is handled once the client
+has configured the session, so a breakpoint set in the handler by then is hit.
 
-A session ends with the instance that runs it. `wasmtime serve` retires an instance after
-`--max-instance-reuse-count` requests (128 by default), and `-W timeout` ends an instance that
-long after its last response, so debug with a high `--max-instance-reuse-count` and without
-`-W timeout`. Each instance binds its own listener: when the host runs a second instance, its
-bind fails, the failure is logged, and that instance serves without debugging.
+A pause blocks the whole instance: no request handler starts, and other requests in flight on the
+instance, and their timers, wait until the debuggee resumes. The instance is also blocked while a
+`listen:<port>,wait` or `connect` session waits for its client. Time spent paused doesn't count
+towards the dispatch, response-body, `waitUntil` and end-to-end timeouts.
 
-A snapshot taken by `wasmtime wizer` with `--debug` in its `STARLINGMONKEY_CONFIG` reads the
-transport from `STARLING_DEBUG` when its first export runs, for example with
-`--env STARLING_DEBUG=listen:9229,wait`. A snapshot taken without `--debug` ignores the variable.
-A component built with `starling-componentize --debug` reads `STARLING_DEBUG` when its first
-export runs, and one built without `--debug` ignores the variable (see
-[Componentizing JavaScript](#componentizing-javascript)). Top-level code in a snapshot ran when
-the snapshot was taken, so it cannot be debugged there.
+Each instance binds its own listener:
+
+- If the host runs a second instance, its bind fails, the failure is logged, and that instance
+  runs without debugging.
+- `wasmtime serve` retires an instance after `--max-instance-reuse-count` requests (128 by
+  default). The retired instance keeps its session, and its replacement can't bind the same port
+  while the session lasts. Debug with a high `--max-instance-reuse-count`.
+
+`terminate` exits the instance with code 0. wasmtime logs that as a failed worker, and the paused
+request fails.
+
+A component built with [`starling-componentize --debug`](#debuggable-components) is debugged in
+the same way, with its transport in the `STARLING_DEBUG` environment variable.
+
+### Source Maps
+
+StarlingMonkey's debugger fully supports 
+[source maps](https://developer.mozilla.org/en-US/docs/Glossary/Source_map): if a source map is
+provided, breakpoints, stack frames, steps, and console output use original positions.
+
+Source map paths are resolved against the map's path, or against the script's path for a
+`data:` URL.
+
+To debug generated code instead of applying source maps, set `"sourceMaps": false` in the launch
+or attach configuration.
+
+### Breakpoints, logpoints and exceptions
+
+Line and column breakpoints, function breakpoints and `debugger;` statements are supported. A
+breakpoint binds when its module loads. If its line has no code, it moves to the next line with
+code, at most 20 lines further. A file's breakpoints don't apply to code that `eval` or
+`new Function` compiles from it. A function breakpoint is hit when a function of that name is
+called, including methods, `name: function` properties and arrow functions assigned to that name.
+
+A breakpoint can have a condition, a hit condition and a log message:
+
+- A breakpoint with a condition is hit only when the condition evaluates to a truthy value. If the
+  condition throws, the breakpoint isn't hit, and the error appears in the debug console.
+- A hit condition compares the number of hits with a count. It is written as the count with an
+  optional operator in front: `>`, `>=`, `<`, `<=`, `==` (or `=`, `===`), or `%` for every
+  multiple of the count. A count without an operator is treated as `>=`.
+- A breakpoint with a log message is a logpoint. Instead of stopping, it writes the message to the
+  debug console, with each `{expression}` replaced by its value, and `{{` and `}}` by single
+  braces.
+
+Breakpoints are ignored in code that runs for a condition, a logpoint's expression, or an
+`evaluate`, `setVariable`, `setExpression` or `completions` request.
+
+There are two exception filters. "All Exceptions" (`all`) stops the debuggee at every throw.
+"Uncaught Exceptions" (`uncaught`) only stops for exceptions that won't be caught by a `catch`
+block or, for async code, a `catch` handler.
+
+### Inspecting state
+
+While the debuggee is paused, the debugger shows call stacks, scopes and variables, including
+symbol-keyed properties and private fields. Promises show their state and result, and Maps, Sets,
+WeakMaps and WeakSets list their entries under `[[Entries]]`. Values can be changed, except
+synthetic rows such as `[[Prototype]]`, private fields, proxies, frozen properties and properties
+without a setter. `evaluate` runs code in the selected frame. While the debuggee isn't paused, it
+runs code in the default global, where a module's top-level bindings aren't visible. The debug
+console completes names.
+
+While a client is attached, console output and error reports go to the client instead of stdout and
+stderr.
+
+### Native StarlingMonkey builds
+
+The native `starlingmonkey` binary takes the same `--debug` option. Script paths are paths on the
+host:
+
+```sh
+starlingmonkey --debug=listen:9229,wait main.js
+starlingmonkey --serve 8080 --debug=listen:9229,wait server.js
+```
+
+In VS Code, pick "StarlingMonkey: native runtime" after pressing F5. The extension runs the binary
+named by the environment variable `STARLINGMONKEY`, or else `starlingmonkey` from `PATH`. This
+nvim-dap adapter runs the current file over stdio:
+
+```lua
+dap.adapters.starling_native = function(callback, config)
+  callback({ type = "executable", command = "starlingmonkey", args = { "--debug=stdio", config.program } })
+end
+-- with { type = "starling_native", request = "launch", name = "Debug with Starling", program = "${file}" }
+```
+
+A native build differs from a wasm build in these ways:
+
+- `pause` interrupts running JavaScript, including a loop without function calls such as
+  `while (true) n++`. A `listen` client can attach while the script runs such code.
+- For `stdio`, the process's stdout and stderr are forwarded to the client as `output` events.
+  Output written right before a crash, such as a failed assertion, can be lost.
+- A server's debug session starts with the server, not with the first request. The server binds
+  its port at once. If `,wait` is given, it prints `serving on http://127.0.0.1:8080` and responds
+  to requests only once the client has configured the session.
+- A pause stops the whole server, and time spent paused doesn't count towards the request-read
+  timeout either. It does count towards the timeout for a connection that hasn't sent a complete
+  request head.
+- Under `--serve-isolated`, each request's global is a debuggee, and breakpoints bind when the
+  request evaluates the script. While the debuggee isn't paused, `evaluate` runs in the default
+  global and can't see the state of a request's global.
+
+### The `--debug` option
+
+`--debug` (or `-d`) takes a transport. The runtime component reads the option from its command
+line under `wasmtime run`, and from `STARLINGMONKEY_CONFIG` under `wasmtime serve`. A component
+built with [`starling-componentize --debug`](#debuggable-components), or a snapshot taken by
+`wasmtime wizer` with `--debug` in its `STARLINGMONKEY_CONFIG`, reads its transport from the
+`STARLING_DEBUG` environment variable when its first export runs, as in
+`--env STARLING_DEBUG=listen:9229,wait`. A snapshot's top-level code ran when the snapshot was 
+taken, so it can't be debugged.
+
+`listen` and `connect` need the host network (`-Sinherit-network=y`), and `connect` to a host name
+also needs name lookup (`-Sallow-ip-name-lookup=y`). These are the transports:
+
+- `stdio`: DAP messages are exchanged on stdin and stdout, and the script starts once the client
+  sends `configurationDone`. The debuggee is terminated when stdin ends, or when a write to stdout
+  makes no progress for 10 s, unless the client detached with `disconnect` before. A server also
+  ends when the client detaches.
+- `listen:<port>` or `listen:<addr>:<port>`: the runtime listens on `<addr>`, by default
+  `127.0.0.1`, and prints `debugger listening on <addr>:<port>` to stderr. Port `0` picks a free
+  port. The script starts at once, and a client can attach at any time. If `,wait` is appended
+  (`listen:9229,wait`), the script starts once a client has attached and sent
+  `configurationDone`.
+- `connect:<host>:<port>`: the runtime connects to a client that listens on `<host>`, and starts
+  the script once the client sends `configurationDone`. The attempt times out after 1000 ms, or
+  after the time set by `,timeout=<ms>` (`connect:127.0.0.1:9230,timeout=250`). `timeout=0` sets
+  no limit.
+
+An IPv6 address can be written with or without brackets (`listen:[::1]:9229`,
+`connect:::1:9230`). The `debugger listening on` line prints it in brackets (`[::1]:9229`).
 
 ### The relay for `connect`
 
-DAP clients do not accept connections from an adapter, so a debuggee started with `connect` needs
-a listener on the client side. The `starling-dap-relay` component is that listener.
-`just build-dap-relay` builds it as `target/wasm32-wasip3/release/dap_relay.wasm`, and a client
-runs it as its adapter command:
+DAP clients don't accept connections from an adapter, so a debuggee started with `connect` needs
+a relay server to connect to. The VS Code extension includes this functionality, but for other
+development environments, the `starling-dap-relay` component provides one.
+`just build-dap-relay` builds the relay as `target/wasm32-wasip3/release/dap_relay.wasm`, and a
+client runs it as its adapter command:
 
 ```sh
 wasmtime run -Sinherit-network=y dap_relay.wasm [--instance <addr>:<port>] [--client <port>]
 ```
 
-The relay listens for debuggees on `--instance` (default `127.0.0.1:9230`, so
-`--debug=connect:127.0.0.1:9230` reaches it) and talks to the client on stdio. `--instance` takes
-a socket address, with an IPv6 address in brackets (`[::1]:9230`). With `--client <port>`, the
-relay accepts the client on `127.0.0.1:<port>` instead. Once listening, it prints
-`relay listening for instances on <addr>:<port>` and, with `--client`,
-`relay listening for the client on 127.0.0.1:<port>` to stderr. It bridges the first debuggee that
-connects and closes later connections, whose instances run without debugging. When the debuggee
-disconnects, the relay sends the client a `terminated` event and exits. When the client's input
-ends, the relay closes the debuggee's input, forwards the debuggee's remaining messages for at
-most 2 s, and exits. A message the debuggee sent only in part when it disconnected is dropped, and
-a message from the debuggee with a `Content-Length` over 16 MiB ends the session as a disconnect
-does.
-
-The relay doesn't authenticate either side. The first process that connects to its instance
-address is bridged to the client. With `--client`, the first local process that connects to the
-client port becomes the client, which can evaluate arbitrary code in the debuggee. Keep
-`--instance` on a loopback address unless the network between the debuggee and the relay is
-trusted.
-
-### Clients
-
-With nvim-dap, the `starling` adapter runs a script over stdio, `starling_relay` waits for a
-debuggee started with `--debug=connect:127.0.0.1:9230`, and `starling_listen` attaches to one
-started with `--debug=listen:9229`:
+This defines the relay as an nvim-dap adapter:
 
 ```lua
-local dap = require("dap")
-dap.adapters.starling = function(callback, config)
-  callback({ type = "executable", command = "starlingmonkey", args = { "--debug=stdio", config.program } })
-end
 dap.adapters.starling_relay = {
   type = "executable",
   command = "wasmtime",
   args = { "run", "-Sinherit-network=y", "/path/to/dap_relay.wasm" },
 }
-dap.adapters.starling_listen = { type = "server", host = "127.0.0.1", port = 9229 }
-dap.configurations.javascript = {
-  { type = "starling", request = "launch", name = "Debug with Starling", program = "${file}" },
-  { type = "starling_relay", request = "attach", name = "Attach through the relay" },
-  { type = "starling_listen", request = "attach", name = "Attach to port 9229" },
-}
+-- with { type = "starling_relay", request = "attach", name = "Attach through the relay" }
 ```
 
-`launch` and `attach` accept `stopOnEntry`, `sourceMaps`, and `localRoot`/`remoteRoot` to map
-paths inside the runtime to paths on the client. `"sourceMaps": false` turns source maps off.
-Under `--debug`, the entry script's path is canonicalized, and imported modules are named by their
-canonical paths too, so `remoteRoot` has to be a canonical path: on macOS, `/private/tmp/app`
-rather than `/tmp/app`. Without them, a client path and a script path match when one ends with the
-other at a path segment boundary.
+The relay listens for debuggees on the `--instance` address, by default `127.0.0.1:9230`. It
+exchanges messages with the client on stdio, or accepts the client on `127.0.0.1:<port>` if
+`--client <port>` is given. Once listening, it prints
+`relay listening for instances on <addr>:<port>` to stderr. If `--client` is given, it also prints
+`relay listening for the client on 127.0.0.1:<port>`.
+
+The relay serves the first debuggee that connects. It closes later connections, and their
+instances run without debugging. The relay exits when the debuggee disconnects, after sending the
+client a `terminated` event, and when the client's input ends.
+
+### Security
+
+A debug session can evaluate arbitrary code in the debuggee, and `listen`, `connect` and the relay
+use unauthenticated plain TCP. Any local process can speak DAP to a debug port. Bind `listen` to a
+loopback address unless everyone who can reach the port is trusted, and reach a remote instance
+through an SSH tunnel or a similar private channel. `connect` doesn't authenticate its peer, and
+the relay doesn't authenticate either side: the first local process that connects to its
+`--client` port becomes the client.
+
+### Troubleshooting
+
+- **A breakpoint stays unverified.** Its module hasn't loaded yet, or its path doesn't match the
+  script's path (see `localRoot` and `remoteRoot` above). For a source-mapped file, check the
+  debug console for a report about the map.
+- **`wasmtime serve` doesn't print `debugger listening on`.** The session starts with the first
+  request. Send one.
+- **The script ran without stopping.** A script started with `listen` and no `,wait` can end
+  before the client attaches. For `connect`, stderr shows whether the connection failed. A
+  component must be built with `--debug`.
+- **Nothing appears in the terminal.** While a client is attached, console output goes to the
+  client's debug console.
+- **Breakpoints stop hitting after a while under `wasmtime serve`.** The instance was retired, and
+  requests go to a new instance. Raise `--max-instance-reuse-count`.
 
 ---
 
@@ -696,24 +754,29 @@ application's performance, so use it only with trusted input.
 
 ### Debuggable components
 
-`componentize --debug` builds a debuggable component. An instance starts a debug session from the
-`STARLING_DEBUG` environment variable when its first `wasi:cli/run`, `wasi:http/handler` or async
-export call runs, with the transports `--debug` takes (see [Debugging](#debugging)), and the
-component imports the `wasi:sockets` interfaces the `listen` and `connect` transports use. A
-synchronous export never starts a session, and a breakpoint hit in one is skipped with a message
-in the client's debug console. The entry module is named by its path in the guest, `/` followed by
-its path relative to the base directory, so breakpoints set on the file bind. An input outside the
-base directory keeps the name it was given on the command line, and breakpoints bind to it only if
-that name is an absolute path, so pass a `--base-directory` that contains it. A source map file
-named by a module is read from the guest's filesystem, so the host must mount the base directory
-at `/` for the map to be found. A component built without `--debug` ignores `STARLING_DEBUG` and imports only the `wasi:sockets` interfaces its
-world imports. `--debug` cannot be combined with `--disable sockets`, and it needs a runtime built
-for wasm32-wasip3: with a wasm32-wasip2 runtime, `componentize --debug` fails.
+`componentize --debug` builds a component that can be debugged:
 
 ```sh
 starling-componentize --export-http componentize --debug app.js -o app.wasm
 wasmtime serve -Scli=y,inherit-network=y --env STARLING_DEBUG=listen:9229,wait app.wasm
 ```
+
+The component imports the `wasi:sockets` interfaces used by the `listen` and `connect` transports.
+An instance reads its transport from the `STARLING_DEBUG` environment variable, in the syntax of
+[the `--debug` option](#the---debug-option), and starts a debug session on its first
+`wasi:cli/run`, `wasi:http/handler` or async export call. A call of a synchronous export never
+starts a session, and a breakpoint hit during such a call is skipped, with a message in the
+client's debug console.
+
+The entry module's name is `/` followed by its path relative to the base directory, so breakpoints
+set in the file bind. An input outside the base directory keeps the name given on the command
+line, and breakpoints bind to it only if that name is an absolute path. To avoid that, pass a
+`--base-directory` that contains the input. Source map files are read from the guest's filesystem,
+so the host must mount the base directory at `/`. If `--disable filesystem` is given, only inline
+`data:` maps are read.
+
+`--debug` needs a runtime built for wasm32-wasip3, and can't be combined with disabling `sockets`
+or a feature that `wasi:sockets` uses, such as `clocks`.
 
 ### The interfaces the runtime imports
 
@@ -1445,11 +1508,10 @@ settling that needs the scope.
 - [wasmtime](https://github.com/bytecodealliance/wasmtime), to run the wasm tests and the wasm WPT
   harness
 - [wasm-tools](https://github.com/bytecodealliance/wasm-tools), to build the runtime component
-- [Node.js](https://nodejs.org/) and npm, to build the runtime, and to run the WPT harness, the
-  componentizer's TypeScript test, `just npm-componentize` and the debugger adapter's checks in
-  `just check-all`. A build of the runtime bundles the debugger's DAP adapter with esbuild, and
-  the first build installs esbuild with `npm ci` in `crates/debugger/adapter`, which needs network
-  access
+- [Node.js](https://nodejs.org/) and npm, to build the runtime and the VS Code extension, and to
+  run the WPT harness, the componentizer's TypeScript test, `just npm-componentize` and the
+  debugger adapter's checks in `just check-all`. The first build of the runtime runs `npm ci`,
+  which needs network access
 
 [`.github/tool-versions.env`](.github/tool-versions.env) lists the versions CI uses.
 
@@ -1466,10 +1528,25 @@ just check             # fmt-check + clippy + the examples' tests + the componen
 just check-all         # more extensive tests, including GC checks
 ```
 
-The debugger's end-to-end tests are one binary, `cargo test --features debugmozjs -p starlingmonkey
---test debugger`. `just test-debugger-wasm` runs them against the wasm32-wasip3 component, and
-`just test-dap-relay` runs the relay's. Both need wasmtime: with `STARLING_WASM_COMPONENT` or
-`STARLING_DAP_RELAY` set and no wasmtime on `PATH`, the suite fails.
+The debugger has recipes of its own:
+
+```bash
+just test-debugger-wasm      # the end-to-end tests against the wasm32-wasip3 component
+just test-dap-relay          # the relay's tests
+just check-debugger-adapter  # type-check, lint and unit-test the adapter
+just test-vscode-extension   # build both runtimes and run the VS Code extension's tests
+```
+
+The debugger's end-to-end tests run natively with `cargo test --features debugmozjs -p
+starlingmonkey --test debugger`. `just test-debugger-wasm` builds the component with
+`scripts/build-runtime.sh`, and needs wasmtime and wasm-tools. `just test-dap-relay` needs
+wasmtime. `cargo test` reports these two suites as ignored unless `STARLING_WASM_COMPONENT` or
+`STARLING_DAP_RELAY`, respectively, is set. `just test-vscode-extension` fails if a test is
+skipped.
+
+The build script of the `debugger` crate bundles the adapter's TypeScript source with esbuild. It
+first runs `npm ci` in `crates/debugger/adapter` if `node_modules` there is missing or older than
+`package-lock.json`.
 
 `just test` invokes `cargo test` with the right feature set and passes
 `--workspace` by default. It accepts all additional arguments to `cargo test`,
@@ -1485,7 +1562,7 @@ just check-wasm        # fmt-check + clippy + wasm tests
 
 A wasm32-wasip2 build imports and exports only WASI 0.2 interfaces and uses none of the Component
 Model's async features. It runs on WASIp2 hosts, with the restrictions [WASIp2
-runtimes](#wasip2-runtimes) lists. A wasm32-wasip3 build imports and exports WASI 0.3 interfaces.
+support](#wasip2-support) lists. A wasm32-wasip3 build imports and exports WASI 0.3 interfaces.
 
 `WASM_TARGET` selects the wasm target of the recipes above, the wasm WPT recipes and
 `just test-wizer`, as `p2`, `p3` or a full triple. It defaults to `p2`:
