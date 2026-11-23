@@ -1,0 +1,246 @@
+{
+  "name": "starling-debug",
+  "displayName": "StarlingMonkey Debug",
+  "description": "Debug JavaScript running in StarlingMonkey, in a WebAssembly host or natively.",
+  "publisher": "bytecodealliance",
+  "version": "0.1.0",
+  "license": "Apache-2.0 WITH LLVM-exception",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/bytecodealliance/StarlingMonkey.git"
+  },
+  "categories": ["Debuggers"],
+  "engines": { "vscode": "^1.66.0" },
+  "main": "./dist/extension.js",
+  "activationEvents": ["onDebugResolve:starling", "onDebugDynamicConfigurations:starling"],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false,
+      "description": "Debugging runs programs and WebAssembly hosts from the workspace."
+    }
+  },
+  "scripts": {
+    "check": "tsc --noEmit && eslint src test",
+    "bundle": "esbuild src/extension.ts --bundle --platform=node --format=cjs --target=node16 --external:vscode --charset=utf8 --legal-comments=none \"--banner:js=// SPDX-License-Identifier: Apache-2.0-WITH-LLVM-exception\" --outfile=dist/extension.js",
+    "test": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test test/",
+    "package": "vsce package --skip-license --out dist/starling-debug.vsix",
+    "vscode:prepublish": "npm run --silent bundle"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.6",
+    "@types/vscode": "1.66.0",
+    "@vscode/debugprotocol": "1.68.0",
+    "@vscode/vsce": "4.1.1",
+    "esbuild": "0.28.2",
+    "eslint": "10.15.0",
+    "typescript": "6.0.3",
+    "typescript-eslint": "8.73.0"
+  },
+  "contributes": {
+    "breakpoints": [{ "language": "javascript" }, { "language": "typescript" }],
+    "debuggers": [
+      {
+        "type": "starling",
+        "label": "StarlingMonkey",
+        "languages": ["javascript", "typescript"],
+        "configurationAttributes": {
+          "launch": {
+            "properties": {
+              "program": {
+                "type": "string",
+                "description": "The script to run. Under `wasmHost`, its path inside the guest, such as `/main.js`. Under the built-in `wasmtime` and `wasmtime-serve` arguments, a path inside `cwd` is translated to its guest path. Leave it out for a component built with `starling-componentize --debug` or a snapshot.",
+                "default": "${file}"
+              },
+              "runtimeExecutable": {
+                "type": "string",
+                "description": "The `starlingmonkey` binary for native runs. A relative path is resolved against `cwd`, and a bare name is looked up on `PATH`. Defaults to the environment variable `STARLINGMONKEY` of VS Code if it isn't empty, and to `starlingmonkey` otherwise."
+              },
+              "runtimeArgs": {
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "StarlingMonkey options passed before `program`, one per element, such as `[\"--serve\", \"8080\"]`. Under `wasmHost`, they are passed to `starling.wasm` with `program`.",
+                "default": []
+              },
+              "cwd": {
+                "type": "string",
+                "description": "The working directory of the runtime or the host. A relative path is resolved against the workspace folder. The built-in `wasmtime` and `wasmtime-serve` arguments mount it as `/` in the guest.",
+                "default": "${workspaceFolder}"
+              },
+              "env": {
+                "type": "object",
+                "additionalProperties": { "type": "string" },
+                "description": "Environment variables added to the environment of the runtime or the host process. Under `wasmHost`, the guest doesn't see them."
+              },
+              "wasmHost": {
+                "type": "string",
+                "enum": ["wasmtime", "wasmtime-serve"],
+                "enumDescriptions": [
+                  "`wasmtime run`: runs a command component, or `starling.wasm` with `program`.",
+                  "`wasmtime serve`: serves an HTTP component on `httpAddress`, 127.0.0.1:8080 by default."
+                ],
+                "description": "Run `component` in this WebAssembly host. `hostCommand` and `hostArgs` replace the host's built-in command and arguments."
+              },
+              "component": {
+                "type": "string",
+                "description": "The WebAssembly component to debug: one built with `starling-componentize --debug`, a snapshot taken with `--debug`, or `starling.wasm` with `program`. If `program` is set, it defaults to the environment variable `STARLING_RUNTIME` of VS Code, which names `starling.wasm`. A relative path is resolved against `cwd`."
+              },
+              "hostCommand": {
+                "type": "string",
+                "description": "The host executable, which replaces the one of `wasmHost`. Without `wasmHost`, it runs a host that has no built-in arguments, and needs `hostArgs`."
+              },
+              "hostArgs": {
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "The host's arguments, which replace the built-in ones of `wasmHost`. `${component}`, `${program}`, `${workingDirectory}`, `${httpAddress}`, `${debugTransport}` and `${debugPort}` are replaced. `${debugEnvArgs}` becomes `hostEnvFlag` followed by `NAME=VALUE` for each debug variable (`STARLING_DEBUG`, and `STARLINGMONKEY_CONFIG` with `program`). `${programArgs}` becomes the `--debug` option, `runtimeArgs` and `program`."
+              },
+              "hostEnvFlag": {
+                "type": "string",
+                "description": "The host option that sets a guest environment variable, such as `--env`. If it isn't set, or `hostArgs` has no `${debugEnvArgs}` argument, the debug variables are set in the host's own environment."
+              },
+              "httpAddress": {
+                "type": "string",
+                "description": "The address on which the host accepts HTTP requests, which replaces `${httpAddress}` in its arguments. Defaults to 127.0.0.1:8080 for `wasmtime-serve`."
+              },
+              "debugPort": {
+                "type": "number",
+                "description": "The loopback port on which debuggees connect. 0 picks a free port.",
+                "default": 0
+              },
+              "stopOnEntry": {
+                "type": "boolean",
+                "description": "Pause at the first line of the entry script, in each debuggee.",
+                "default": false
+              },
+              "sourceMaps": {
+                "type": "boolean",
+                "description": "Debug scripts with source maps in their original sources. If `false`, breakpoints, stack frames and steps use the generated scripts, and source maps aren't loaded.",
+                "default": true
+              },
+              "localRoot": {
+                "type": "string",
+                "description": "Client paths under this directory map to `remoteRoot`. If neither is set, the debuggees of a `program` under the built-in `wasmtime` and `wasmtime-serve` arguments map `cwd` to `/`."
+              },
+              "remoteRoot": {
+                "type": "string",
+                "description": "Script paths under this directory map to `localRoot`. Script paths are canonical, so on macOS this is `/private/tmp/app` rather than `/tmp/app`."
+              },
+              "trace": {
+                "type": "boolean",
+                "description": "Log the Debug Adapter Protocol messages to the \"StarlingMonkey Debug\" output channel.",
+                "default": false
+              }
+            }
+          },
+          "attach": {
+            "properties": {
+              "port": {
+                "type": "number",
+                "description": "Connect to a debuggee started with `--debug=listen:<port>`. With `--debug=listen:<port>,wait`, the debuggee waits for this session before it runs the script.",
+                "default": 9229
+              },
+              "address": {
+                "type": "string",
+                "description": "The address of the debuggee with `port`, or the address to listen on with `listen`. The connection is unauthenticated plain TCP. Any process that reaches a `listen` address can start a session, so listen on a loopback address unless the network is trusted.",
+                "default": "127.0.0.1"
+              },
+              "listen": {
+                "type": "number",
+                "description": "Wait for debuggees started with `--debug=connect:127.0.0.1:<listen>`, or components started with `STARLING_DEBUG=connect:127.0.0.1:<listen>`. A debuggee that connects waits for its session to be configured, so it needs no `,wait`. Each one gets a session of its own.",
+                "default": 9230
+              },
+              "stopOnEntry": {
+                "type": "boolean",
+                "description": "Pause at the first line of the entry script, in each debuggee.",
+                "default": false
+              },
+              "sourceMaps": {
+                "type": "boolean",
+                "description": "Debug scripts with source maps in their original sources. If `false`, breakpoints, stack frames and steps use the generated scripts, and source maps aren't loaded.",
+                "default": true
+              },
+              "localRoot": {
+                "type": "string",
+                "description": "Client paths under this directory map to `remoteRoot`."
+              },
+              "remoteRoot": {
+                "type": "string",
+                "description": "Script paths under this directory map to `localRoot`. Script paths are canonical, so on macOS this is `/private/tmp/app` rather than `/tmp/app`."
+              },
+              "trace": {
+                "type": "boolean",
+                "description": "Log the Debug Adapter Protocol messages to the \"StarlingMonkey Debug\" output channel.",
+                "default": false
+              }
+            }
+          }
+        },
+        "initialConfigurations": [
+          {
+            "type": "starling",
+            "request": "launch",
+            "name": "StarlingMonkey: Wasm CLI",
+            "wasmHost": "wasmtime",
+            "program": "${file}"
+          },
+          {
+            "type": "starling",
+            "request": "launch",
+            "name": "StarlingMonkey: Wasm server",
+            "wasmHost": "wasmtime-serve",
+            "program": "${file}"
+          }
+        ],
+        "configurationSnippets": [
+          {
+            "label": "StarlingMonkey: Wasm CLI",
+            "description": "Run the current file in starling.wasm under wasmtime run.",
+            "body": {
+              "type": "starling",
+              "request": "launch",
+              "name": "StarlingMonkey: Wasm CLI",
+              "wasmHost": "wasmtime",
+              "program": "^\"\\${file}\""
+            }
+          },
+          {
+            "label": "StarlingMonkey: Wasm server",
+            "description": "Serve the current file in starling.wasm under wasmtime serve.",
+            "body": {
+              "type": "starling",
+              "request": "launch",
+              "name": "StarlingMonkey: Wasm server",
+              "wasmHost": "wasmtime-serve",
+              "program": "^\"\\${file}\""
+            }
+          },
+          {
+            "label": "StarlingMonkey: Wasm component",
+            "description": "Serve a component built with starling-componentize --debug under wasmtime serve.",
+            "body": {
+              "type": "starling",
+              "request": "launch",
+              "name": "StarlingMonkey: Wasm component",
+              "wasmHost": "wasmtime-serve",
+              "component": "^\"\\${workspaceFolder}/app.wasm\""
+            }
+          },
+          {
+            "label": "StarlingMonkey: Attach",
+            "description": "Attach to a debuggee started with --debug=listen:9229,wait.",
+            "body": { "type": "starling", "request": "attach", "name": "StarlingMonkey: attach to 9229", "port": 9229 }
+          },
+          {
+            "label": "StarlingMonkey: Wait for debuggees",
+            "description": "Wait for debuggees started with --debug=connect:127.0.0.1:9230 or STARLING_DEBUG=connect:127.0.0.1:9230.",
+            "body": { "type": "starling", "request": "attach", "name": "StarlingMonkey: wait for debuggees on 9230", "listen": 9230 }
+          },
+          {
+            "label": "StarlingMonkey: Native runtime",
+            "description": "Run the current file in the native runtime.",
+            "body": { "type": "starling", "request": "launch", "name": "StarlingMonkey: native runtime", "program": "^\"\\${file}\"" }
+          }
+        ]
+      }
+    ]
+  }
+}

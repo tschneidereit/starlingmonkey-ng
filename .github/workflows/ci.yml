@@ -57,6 +57,33 @@ jobs:
       - name: Check and test the debugger adapter
         run: just check-debugger-adapter
 
+      - name: Check and package the VS Code extension
+        run: just package-vscode-extension
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: starling-debug-vsix
+          path: crates/debugger/vscode-extension/dist/starling-debug.vsix
+
+  # ---------------------------------------------------------------------------
+  # The VS Code extension's tests, including those that debug the native runtime and the
+  # wasm32-wasip3 runtime component. A skipped test fails the job.
+  # ---------------------------------------------------------------------------
+  vscode_extension:
+    name: VS Code extension
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # The wasm32-wasip3 setup also installs wasmtime, which the tests run the component under.
+      - uses: ./.github/actions/setup
+        with:
+          target: wasm32-wasip3
+
+      - name: Build both runtimes and run the VS Code extension's tests
+        run: just test-vscode-extension
+
   # ---------------------------------------------------------------------------
   # The `init` interface between the runtime and the componentizer
   # (`starling/wit/init.wit`) changes only with a version not compatible with the latest
