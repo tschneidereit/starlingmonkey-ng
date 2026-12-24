@@ -1545,24 +1545,27 @@ fn serve_runs_a_fetch_evaluated_before_configuration() {
     dap.wait_for_output("fetched\n");
 }
 
-/// Serve a handler with `--debug=<debug>` that runs for 2 s without yielding for a request to
-/// `/busy`, send `GET /`, then `GET /busy`, and while that runs, `GET /` again. Returns the server
-/// once each request was answered, after asserting that the last request went to a second
-/// instance.
+/// Serve a handler with `--debug=<debug>` that answers a request to `/busy` after 2 s, with at most
+/// one request at a time per instance. Send `GET /`, then `GET /busy`, and while that is pending,
+/// `GET /` again. Returns the server once each request was answered, after asserting that the last
+/// request went to a second instance.
 fn serve_on_two_instances(debug: &str) -> WasmServer {
     let server = Serve::new()
         .script(&source(&[
             "addEventListener('fetch', (e) => {",
             "  if (e.request.url.endsWith('/busy')) {",
             "    console.error('handling a busy request');",
-            "    const end = Date.now() + 2000;",
-            "    while (Date.now() < end);",
+            "    e.respondWith(new Promise((resolve) => {",
+            "      setTimeout(() => resolve(new Response('42')), 2000);",
+            "    }));",
+            "    return;",
             "  }",
             "  e.respondWith(new Response('42'));",
             "});",
         ]))
         .flags([format!("--debug={debug}").as_str()])
         .reusing_one_instance()
+        .wasmtime_flags(["--max-instance-concurrent-reuse-count", "1"])
         .ready(Ready::Listening)
         .start()
         .expect(SKIPPED);

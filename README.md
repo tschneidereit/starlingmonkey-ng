@@ -1502,7 +1502,7 @@ settling that needs the scope.
 
 **Prerequisites:**
 
-- [Rust toolchain](./rust-toolchain.toml), and a beta toolchain for wasm32-wasip3 builds
+- [Rust toolchain](./rust-toolchain.toml)
 - [just](https://github.com/casey/just)
 - [WASI-SDK 34](https://github.com/WebAssembly/wasi-sdk/releases/tag/wasi-sdk-34)
 - [wasmtime](https://github.com/bytecodealliance/wasmtime), to run the wasm tests and the wasm WPT
@@ -1555,8 +1555,8 @@ so to test specific packages, pass `-p [package name]`.
 **For WebAssembly:**
 
 ```bash
-just build-wasm        # debug build for wasm32-wasip2
-just test-wasm         # all Rust tests, on wasm32-wasip2
+just build-wasm        # debug build for wasm32-wasip3
+just test-wasm         # all Rust tests, on wasm32-wasip3
 just check-wasm        # fmt-check + clippy + wasm tests
 ```
 
@@ -1565,19 +1565,15 @@ Model's async features. It runs on WASIp2 hosts, with the restrictions [WASIp2
 support](#wasip2-support) lists. A wasm32-wasip3 build imports and exports WASI 0.3 interfaces.
 
 `WASM_TARGET` selects the wasm target of the recipes above, the wasm WPT recipes and
-`just test-wizer`, as `p2`, `p3` or a full triple. It defaults to `p2`:
+`just test-wizer`, as `p2`, `p3` or a full triple. It defaults to `p3`:
 
 ```bash
-WASM_TARGET=p3 just test-wasm
-WASM_TARGET=p3 just wpt-test-wasm
+WASM_TARGET=p2 just test-wasm
+WASM_TARGET=p2 just wpt-test-wasm
 ```
 
-`rust-toolchain.toml` pins a toolchain that ships no wasm32-wasip3 std, so `p3` builds through
-`cargo +beta`, or the toolchain `STARLING_BETA` names, and `p3` needs wasi-sdk 34, the first
-with a wasm32-wasip3 sysroot.
-
 `cargo build` produces the native binary `target/debug/starlingmonkey`. A wasm build produces the
-component `target/wasm32-wasip2/debug/starling.wasm` from the crate's `cdylib` target.
+component `target/wasm32-wasip3/debug/starling.wasm` from the crate's `cdylib` target.
 
 ### The runtime component
 
@@ -1585,8 +1581,7 @@ component `target/wasm32-wasip2/debug/starling.wasm` from the crate's `cdylib` t
 `target/wasm32-wasip3/release/starling.wasm`, with SpiderMonkey, libc and libc++ statically linked
 and dead-code eliminated. `just build-runtime-debug` builds it with `debugmozjs`, at
 `target/wasm32-wasip3/debug/starling.wasm`. `RUNTIME_TARGET` selects their target as `WASM_TARGET`
-does, and defaults to `p3`. `RUNTIME_TARGET=p2` builds the runtime for WASIp2 hosts, from the
-stable toolchain.
+does, and defaults to `p3`. `RUNTIME_TARGET=p2` builds the runtime for WASIp2 hosts.
 
 The component runs scripts under `wasmtime run`, serves under `wasmtime serve`, and is the runtime
 `starling-componentize` links against. `just test-runtime` builds the debug component and runs two

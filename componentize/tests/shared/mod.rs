@@ -304,7 +304,7 @@ impl<D> StreamConsumer<D> for BytesConsumer {
         mut source: Source<'_, u8>,
         _finish: bool,
     ) -> Poll<wasmtime::Result<StreamResult>> {
-        let pending = source.remaining(store.as_context_mut());
+        let pending = source.remaining(store.as_context_mut()).unwrap();
         let mut buf: Vec<u8> = Vec::with_capacity(pending);
         source.read(store.as_context_mut(), &mut buf)?;
         let mut sink = self.sink.lock().unwrap();
@@ -418,7 +418,7 @@ where
         mut source: Source<'_, T>,
         _finish: bool,
     ) -> Poll<wasmtime::Result<StreamResult>> {
-        let pending = source.remaining(store.as_context_mut());
+        let pending = source.remaining(store.as_context_mut()).unwrap();
         let mut buf: Vec<T> = Vec::with_capacity(pending);
         source.read(store.as_context_mut(), &mut buf)?;
         self.sink.lock().unwrap().extend(buf);

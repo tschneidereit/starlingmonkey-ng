@@ -600,7 +600,7 @@ fn stub_module(
         };
         let interface = resolve.name_world_key(key);
         for func in resolve.interfaces[*id].functions.values() {
-            let sig = resolve.wasm_signature(AbiVariant::GuestExport, func);
+            let sig = resolve.wasm_signature(world, AbiVariant::GuestExport, func);
             let (params, results) = (val_types(&sig.params), val_types(&sig.results));
             let body = stub_body(&interface, func, insecure_seed);
             return_area |= sig.retptr && body != StubBody::Trap;

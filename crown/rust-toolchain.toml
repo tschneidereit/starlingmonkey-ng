@@ -1,8 +1,6 @@
 [toolchain]
-# The 1.100 beta that `STARLING_BETA` in `.github/tool-versions.env` names. 1.100 is the first
-# toolchain whose wasm32-wasip3 std crown can check the wasm32-wasip3 build with. Keep the two in
-# sync.
-channel = "beta-2026-10-18"
+# Keep this in sync with ../rust-toolchain.toml
+channel = "1.101"
 
 components = [
     "clippy",

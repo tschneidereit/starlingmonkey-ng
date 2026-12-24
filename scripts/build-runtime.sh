@@ -25,7 +25,6 @@ case "${1:-}" in
 esac
 
 TARGET="$(wasm_target "${RUNTIME_TARGET:-p3}")"
-read -r -a CARGO <<<"$(wasm_cargo "$TARGET")"
 
 # SpiderMonkey compiles against the WASI SDK sysroot for the target, and `starling/build.rs`
 # inspects its libc. A sysroot for wasm32-wasip3 first ships in wasi-sdk 34, and a build against
@@ -48,7 +47,7 @@ OUT="$(runtime_path "$TARGET" "$PROFILE")"
 # `preserve-component-type` copies before `wasm-tools component new` turns it into the
 # component. `starling-componentize` links against the complete worlds in those copies.
 link() {
-    "${CARGO[@]}" rustc \
+    cargo rustc \
         -p starlingmonkey \
         --lib \
         --target "$TARGET" \

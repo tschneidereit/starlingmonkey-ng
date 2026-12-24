@@ -16,7 +16,7 @@ doctest = false
 [target.'cfg(all(target_arch = "wasm32", target_env = "p3"))'.dependencies]
 dap-framing.workspace = true
 # Declared without the workspace entry's `http-compat` feature, which the relay does not use.
-wasip3 = "0.10.0"
+wasip3 = "0.12.0"
 
 [lints]
 workspace = true

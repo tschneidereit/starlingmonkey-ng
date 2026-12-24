@@ -303,7 +303,11 @@ const SUITE_FIXTURES: &[SuiteFixture] = &[
     SuiteFixture {
         name: "debug_entry",
         world: &["--export-http"],
-        guests: &["debug_entry.js", "debug_entry_mapped.js"],
+        guests: &[
+            "debug_entry.js",
+            "debug_entry_inline_mapped.js",
+            "debug_entry_mapped.js",
+        ],
         on_wasip2: OnWasip2::Same,
     },
     SuiteFixture {

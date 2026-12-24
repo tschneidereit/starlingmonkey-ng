@@ -30,8 +30,7 @@ env:
 
 jobs:
   # ---------------------------------------------------------------------------
-  # Formatting, clippy lints, the `wit-bindgen` patch the debugger needs, and the debugger adapter's
-  # checks.
+  # Formatting, clippy lints, the `wit-bindgen` version check, and the debugger adapter's checks.
   # ---------------------------------------------------------------------------
   lint:
     name: Lint
@@ -52,8 +51,8 @@ jobs:
       - name: Run the componentizer's unit tests
         run: just test-componentize-unit
 
-      - name: Check that the debugger builds with the patched wit-bindgen
-        run: ./scripts/check-wit-bindgen-patch.sh
+      - name: Check that the wasm components contain one wit-bindgen version
+        run: ./scripts/check-wit-bindgen-version.sh
 
       - name: Check and test the debugger adapter
         run: just check-debugger-adapter
@@ -154,13 +153,10 @@ jobs:
         if: matrix.target == 'wasm32-wasip3' && matrix.profile == 'debug'
         run: just test-debugger-wasm
 
-      # The relay builds for wasm32-wasip3 with the beta toolchain and runs under wasmtime. Its
-      # debuggee is the native binary that `just test` built.
-      - name: Install the beta toolchain with the wasm32-wasip3 target, and wasmtime
+      # The relay runs under wasmtime. Its debuggee is the native binary that `just test` built.
+      - name: Install wasmtime
         if: matrix.target == 'native' && matrix.profile == 'debug'
-        run: |
-          rustup toolchain install "$STARLING_BETA" --profile minimal --target wasm32-wasip3
-          ./.github/actions/setup/install-tool.sh wasmtime
+        run: ./.github/actions/setup/install-tool.sh wasmtime
 
       # A DAP client debugs a native debuggee through the relay component.
       - name: Run the DAP relay tests
@@ -169,8 +165,7 @@ jobs:
 
   # ---------------------------------------------------------------------------
   # Componentization suites against the debug runtime (`just test-componentize`),
-  # built for each wasm target (`RUNTIME_TARGET`). A wasm32-wasip3 build needs
-  # beta and a wasi-sdk with a sysroot for it, which the setup action installs.
+  # built for each wasm target (`RUNTIME_TARGET`).
   # ---------------------------------------------------------------------------
   componentize:
     name: Componentize (${{ matrix.target }})

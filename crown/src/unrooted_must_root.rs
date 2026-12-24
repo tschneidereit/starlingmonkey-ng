@@ -2,6 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use rustc_ast::MetaItemKind;
+use rustc_attr_ir::AttrArgs;
 use rustc_hir::{self as hir, intravisit as visit, AmbigArg, ExprKind};
 use rustc_lint::{LateContext, LateLintPass, Lint, LintPass, LintStore};
 use rustc_lint_defs::declare_tool_lint;
@@ -107,12 +109,15 @@ fn associated_type_has_attr<'tcx>(
 /// flagged as usual).
 fn must_root_allows_self_return(sym: &Symbols, cx: &LateContext, did: DefId) -> bool {
     cx.tcx
-        .get_attrs_by_path(
+        .tool_attrs(
             did,
             &[sym.crown, sym.unrooted_must_root_lint, sym.must_root],
         )
         .any(|attr| {
-            attr.meta_item_list().is_some_and(|list| {
+            let AttrArgs::Delimited(args) = &attr.args else {
+                return false;
+            };
+            MetaItemKind::list_from_tokens(args.tokens.clone()).is_some_and(|list| {
                 list.iter()
                     .any(|item| item.ident().map(|i| i.name) == Some(sym.allow_self_return))
             })
@@ -195,7 +200,7 @@ fn is_unrooted_ty<'tcx>(
                     false
                 } else if has_attr(did.did(), sym.allow_unrooted_interior) {
                     false
-                } else if match_def_path(cx, did.did(), &[sym.alloc, sym.rc, sym.Rc]) {
+                } else if cx.tcx.is_diagnostic_item(sym::Rc, did.did()) {
                     // Rc<Promise> is okay
                     let inner = substs.type_at(0);
                     match inner.kind() {
@@ -604,9 +609,6 @@ symbols! {
     allow_unrooted_interior
     allow_unrooted_in_rc
     must_root
-    alloc
-    rc
-    Rc
     cell
     accountable_refcell
     Ref

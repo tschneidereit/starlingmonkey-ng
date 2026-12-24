@@ -373,6 +373,7 @@ declare module 'wasi:cli/environment@0.2' {
 
 declare module 'wasi:cli/exit@0.2' {
   export function exit(status: { tag: 'ok' } | { tag: 'err' }): void;
+  export function exitWithCode(statusCode: number): void;
 }
 
 declare module 'wasi:io/error@0.2' {

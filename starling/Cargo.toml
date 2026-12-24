@@ -46,9 +46,6 @@ platform.workspace = true
 web-fetch.workspace = true
 wit-bridge.workspace = true
 
-# A wasm32-wasip2 component contains several copies of wit-bindgen: the workspace's, the 0.62 that
-# `wasip2` depends on, and the one std bundles. Each copy has its own `run_ctors_once` guard, and
-# `__wrap___wasm_call_ctors` in `lib.rs` makes the constructors run once.
 [target.'cfg(target_env = "p2")'.dependencies]
 wasip2.workspace = true
 wit-bindgen.workspace = true

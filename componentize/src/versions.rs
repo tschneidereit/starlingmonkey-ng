@@ -245,7 +245,9 @@ mod tests {
         resolve.assert_valid();
         // Computes the sizes of the types in their arena order, which fails on a type that uses
         // one defined after it.
-        wit_parser::SizeAlign::default().fill(&resolve).unwrap();
+        wit_parser::SizeAlign::default()
+            .fill(&resolve, world)
+            .unwrap();
         (resolve, world)
     }
 

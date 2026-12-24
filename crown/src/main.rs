@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+#![feature(default_field_values)]
 #![feature(rustc_private)]
 #![warn(rustc::internal)]
 #![allow(rustc::potential_query_instability)]
@@ -88,5 +89,5 @@ fn main() {
         "-Zcrate-attr=register_tool(crown)".to_owned(),
     ]);
 
-    rustc_driver::run_compiler(&args, &mut MyCallbacks)
+    rustc_driver::compiler_entrypoint(&args, &mut MyCallbacks)
 }

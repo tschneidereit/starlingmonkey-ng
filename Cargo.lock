@@ -492,7 +492,7 @@ dependencies = [
  "platform",
  "serde_json",
  "wasip3",
- "wit-bindgen 0.63.0",
+ "wit-bindgen",
 ]
 
 [[package]]
@@ -2006,7 +2006,7 @@ dependencies = [
  "url",
  "wasip2",
  "wasip3",
- "wit-bindgen 0.63.0",
+ "wit-bindgen",
 ]
 
 [[package]]
@@ -2599,7 +2599,7 @@ dependencies = [
  "wasip2",
  "wasip3",
  "web-fetch",
- "wit-bindgen 0.63.0",
+ "wit-bindgen",
  "wit-bridge",
 ]
 
@@ -2987,24 +2987,24 @@ checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
 
 [[package]]
 name = "wasip2"
-version = "2.0.1+wasi-0.2.12"
+version = "2.0.2+wasi-0.2.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "89aafd4b69fb41a64cfd5d7f214cde92ab422ec4d9bcd55fcc816d3f5f49bbf3"
+checksum = "ad7eb71e168b7ad03817c21e86a33b3a30f776f9d4ec9a5ca8eceb6546026d63"
 dependencies = [
- "wit-bindgen 0.62.0",
+ "wit-bindgen",
 ]
 
 [[package]]
 name = "wasip3"
-version = "0.10.0+wasi-0.3.2"
+version = "0.12.0+wasi-0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d1657e9f48c63d6c3f143f70d5c6e2be7d463371a7af1ed939a5b83d3ca080d0"
+checksum = "eeddccb172ad3ad04b91e6ee908d1e28d9bfaaf0d8d102e6c29433ddaffe13ea"
 dependencies = [
  "bytes",
  "http",
  "http-body",
  "thiserror",
- "wit-bindgen 0.63.0",
+ "wit-bindgen",
 ]
 
 [[package]]
@@ -3064,9 +3064,9 @@ dependencies = [
 
 [[package]]
 name = "wasm-encoder"
-version = "0.263.0"
+version = "0.264.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0b883a26aea02eaabe2d2c3fba7eb039ef5cdcb5d5201ae5551e73d5e251a81f"
+checksum = "574848c680febb315739f766586b322da8ef271572c495ff5504c780d5de40ad"
 dependencies = [
  "leb128fmt",
  "wasmparser",
@@ -3074,9 +3074,9 @@ dependencies = [
 
 [[package]]
 name = "wasm-metadata"
-version = "0.263.0"
+version = "0.264.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8997a297f42413bee775d73a750def062ee1ec4a6d904703cb08046c0296774d"
+checksum = "7835b37c16a0fb026135e368a75fd555c75329e38650fc2fb8f39bd34e2941f3"
 dependencies = [
  "anyhow",
  "indexmap",
@@ -3099,9 +3099,9 @@ dependencies = [
 
 [[package]]
 name = "wasmparser"
-version = "0.263.0"
+version = "0.264.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4f5fa0a054ae153606df820eb0a84213e28cda41bbe04ba2628e71b6ba100fcb"
+checksum = "fef67d509e777f18cd3854c71b8ed194dec928860e306f620077d9b7c9b32224"
 dependencies = [
  "bitflags",
  "hashbrown 0.17.1",
@@ -3420,17 +3420,9 @@ checksum = "23b97319f7b8343df12cc98938e5c3eb436064524c8d2b4e30a1d3a36eecdf81"
 
 [[package]]
 name = "wit-bindgen"
-version = "0.62.0"
+version = "0.64.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "53cb4b5556c3a791e86838ea287782bdafa704d55b0e68b5b81a3a16b9ea5f4b"
-dependencies = [
- "bitflags",
-]
-
-[[package]]
-name = "wit-bindgen"
-version = "0.63.0"
-source = "git+https://github.com/bytecodealliance/wit-bindgen.git?rev=e3b53be159268c3925a6e0a23eef6419dfa5bbea#e3b53be159268c3925a6e0a23eef6419dfa5bbea"
+checksum = "d21697886cf446ab875ae73f86177a988995a70b3b64f630564bcfb5a332f8e1"
 dependencies = [
  "bitflags",
  "futures",
@@ -3439,8 +3431,9 @@ dependencies = [
 
 [[package]]
 name = "wit-bindgen-core"
-version = "0.63.0"
-source = "git+https://github.com/bytecodealliance/wit-bindgen.git?rev=e3b53be159268c3925a6e0a23eef6419dfa5bbea#e3b53be159268c3925a6e0a23eef6419dfa5bbea"
+version = "0.64.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3c6867b6847414aa0a615dde361dacb9b575ea1feff3934e90a9c55b363a36d1"
 dependencies = [
  "anyhow",
  "heck",
@@ -3449,8 +3442,9 @@ dependencies = [
 
 [[package]]
 name = "wit-bindgen-rust"
-version = "0.63.0"
-source = "git+https://github.com/bytecodealliance/wit-bindgen.git?rev=e3b53be159268c3925a6e0a23eef6419dfa5bbea#e3b53be159268c3925a6e0a23eef6419dfa5bbea"
+version = "0.64.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "94333f13cee499930e21d577ba3c7b8b223358481c33f287ff28733c30ce8037"
 dependencies = [
  "anyhow",
  "heck",
@@ -3464,8 +3458,9 @@ dependencies = [
 
 [[package]]
 name = "wit-bindgen-rust-macro"
-version = "0.63.0"
-source = "git+https://github.com/bytecodealliance/wit-bindgen.git?rev=e3b53be159268c3925a6e0a23eef6419dfa5bbea#e3b53be159268c3925a6e0a23eef6419dfa5bbea"
+version = "0.64.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0abcc527a511256e40d3f998e3cebd0bf545f155851eb8a8e0ba63d8659573eb"
 dependencies = [
  "anyhow",
  "macro-string",
@@ -3488,16 +3483,16 @@ dependencies = [
  "slab",
  "smallvec",
  "web-streams",
- "wit-bindgen 0.63.0",
+ "wit-bindgen",
  "wit-dylib-ffi",
  "wit-name-mapping",
 ]
 
 [[package]]
 name = "wit-component"
-version = "0.263.0"
+version = "0.264.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4189bd180353b942b788715519dff886517b540e648c6f6e5129f57429945bf7"
+checksum = "098639bb161401c9ad8b97ba20203cbb016a4b11af5fdaa10c30c6801baf16e7"
 dependencies = [
  "anyhow",
  "bitflags",
@@ -3515,9 +3510,9 @@ dependencies = [
 [[package]]
 name = "wit-dylib-ffi"
 version = "0.1.0"
-source = "git+https://github.com/bytecodealliance/wasm-tools/?rev=7a2fa422cdf9aeeaf488a2acac8bc94a078bfa32#7a2fa422cdf9aeeaf488a2acac8bc94a078bfa32"
+source = "git+https://github.com/bytecodealliance/wasm-tools/?rev=a0f7b659cbbe28a84cdcad1ff8aed7455ee8de74#a0f7b659cbbe28a84cdcad1ff8aed7455ee8de74"
 dependencies = [
- "wit-bindgen 0.63.0",
+ "wit-bindgen",
 ]
 
 [[package]]
@@ -3531,9 +3526,9 @@ dependencies = [
 
 [[package]]
 name = "wit-parser"
-version = "0.263.0"
+version = "0.264.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "874d6ce9db4261cb66980ab14f3da066b24292497b6f46f988c0d1b9b27913f3"
+checksum = "c62a5e118a3aa2d08948efed16b3ee18dfe5290bffdd8a6239f004e655c9e334"
 dependencies = [
  "anyhow",
  "hashbrown 0.17.1",
