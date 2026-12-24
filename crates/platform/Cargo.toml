@@ -31,5 +31,8 @@ wasip2.workspace = true
 wasip3.workspace = true
 wit-bindgen = { workspace = true, features = ["async"] }
 
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+tokio.workspace = true
+
 [lints]
 workspace = true

@@ -2003,6 +2003,7 @@ dependencies = [
  "http",
  "libc",
  "reqwest",
+ "tokio",
  "url",
  "wasip2",
  "wasip3",

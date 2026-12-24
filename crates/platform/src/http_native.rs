@@ -47,7 +47,7 @@ pub async fn send(request: Request) -> Result<Response, Error> {
             }
         }
     }
-    let response = builder.send().await.map_err(|e| transport_error(&e))?;
+    let response = builder.send().await.map_err(transport_error)?;
     let status = response.status().as_u16();
     let headers = response
         .headers()
@@ -110,9 +110,7 @@ impl IncomingBody {
     /// Read the entire body to a byte sequence.
     pub async fn read_all(self) -> Result<BodyBytes, Error> {
         match self.0 {
-            NativeBody::Transport(response) => {
-                response.bytes().await.map_err(|e| transport_error(&e))
-            }
+            NativeBody::Transport(response) => response.bytes().await.map_err(transport_error),
             NativeBody::Channel(mut receiver) => {
                 let mut buffer = bytes::BytesMut::new();
                 while let Some(chunk) = receiver.next().await {
@@ -141,18 +139,18 @@ impl IncomingBody {
     /// Read the next chunk, or `Ok(None)` at end of body.
     pub async fn next_chunk(&mut self) -> Result<Option<BodyBytes>, Error> {
         match &mut self.0 {
-            NativeBody::Transport(response) => {
-                response.chunk().await.map_err(|e| transport_error(&e))
-            }
+            NativeBody::Transport(response) => response.chunk().await.map_err(transport_error),
             NativeBody::Channel(receiver) => receiver.next().await.transpose(),
         }
     }
 }
 
-/// The transport error for `error`: its message, followed by the messages of its sources.
-fn transport_error(error: &reqwest::Error) -> Error {
+/// The transport error for `error`: its message, followed by the messages of its sources. The
+/// message leaves out the URL, whose query string can contain secrets.
+fn transport_error(error: reqwest::Error) -> Error {
+    let error = error.without_url();
     let mut message = error.to_string();
-    let mut source = std::error::Error::source(error);
+    let mut source = std::error::Error::source(&error);
     while let Some(cause) = source {
         message.push_str(": ");
         message.push_str(&cause.to_string());
