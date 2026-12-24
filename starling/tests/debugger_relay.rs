@@ -11,7 +11,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -399,6 +399,66 @@ fn help_prints_the_usage() {
         assert_eq!(stderr.until_end(), Vec::<String>::new());
         assert!(spawned.wait().success());
     }
+}
+
+#[test]
+#[cfg_attr(
+    not(dap_relay),
+    ignore = "needs STARLING_DAP_RELAY: run `just test-dap-relay`"
+)]
+fn help_with_a_closed_stdout_fails_without_a_trap() {
+    let Some(relay) = dap_relay() else { return };
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let output = Command::new("wasmtime")
+        .args(["run", "-Sinherit-network=y"])
+        .arg(&relay)
+        .arg("--help")
+        .stdin(Stdio::null())
+        .stdout(writer)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    // A trap prints wasmtime's error and the backtrace to stderr.
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+}
+
+#[test]
+#[cfg_attr(
+    not(dap_relay),
+    ignore = "needs STARLING_DAP_RELAY: run `just test-dap-relay`"
+)]
+fn relays_after_its_stderr_closed() {
+    let Some(relay) = dap_relay() else { return };
+    let mut command = Command::new("wasmtime");
+    command
+        .args(["run", "-Sinherit-network=y"])
+        .arg(&relay)
+        .args(["--instance", "127.0.0.1:0"]);
+    let mut spawned = spawn_fully_piped(command);
+    let child = spawned.child();
+    let mut stderr = BufReader::new(child.stderr.take().expect("piped stderr"));
+    let mut line = String::new();
+    stderr.read_line(&mut line).unwrap();
+    let port = line
+        .trim_end()
+        .strip_prefix(INSTANCES)
+        .and_then(|port| port.parse().ok())
+        .unwrap_or_else(|| panic!("not the listening line: {line:?}"));
+    // The relay reports the instance's connection to the closed stderr.
+    drop(stderr);
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stdin = child.stdin.take().expect("piped stdin");
+    let mut dap = Dap::from_streams(spawned, stdout, stdin);
+    let mut instance = connect_instance(port);
+
+    let event =
+        json!({ "seq": 1, "type": "event", "event": "output", "body": { "output": "hi\n" } });
+    dap_framing::write_message(&mut instance, &event.to_string()).unwrap();
+    assert_eq!(dap.event("output")["output"], "hi\n");
+    drop(instance);
+    assert_eq!(dap.events_until("terminated"), [relay_terminated()]);
+    assert!(dap.wait_for_exit().success());
 }
 
 #[test]

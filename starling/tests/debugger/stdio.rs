@@ -3,6 +3,7 @@
 //! Sessions over stdio.
 
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use serve_test_support::dap::{values, Dap};
@@ -337,6 +338,35 @@ fn stack_trace_names_frames_and_positions() {
         .ends_with("main.mjs"));
     assert_eq!(frames[1]["line"], 6);
     assert_eq!(trace["totalFrames"], frames.len());
+    dap.request("continue", json!({ "threadId": 1 }));
+    dap.run_to_end();
+}
+
+#[test]
+fn stack_trace_of_a_deep_stop_lists_every_frame_quickly() {
+    let dir = tempfile::tempdir().unwrap();
+    let lines = [
+        "function r(n) {",
+        "  if (n === 0) {",
+        "    debugger;",
+        "    return;",
+        "  }",
+        "  r(n - 1);",
+        "}",
+        "r(4000);",
+    ];
+    let script = write_script(dir.path(), "main.mjs", &lines);
+    let mut dap = spawn_dap(&script);
+    dap.start(json!({}));
+    dap.request("configurationDone", json!({}));
+    dap.event("stopped");
+    let started = Instant::now();
+    let trace = dap.request("stackTrace", json!({ "threadId": 1, "levels": 1 }));
+    let elapsed = started.elapsed();
+    // 4001 calls of `r` and the module's frame.
+    assert_eq!(trace["totalFrames"], 4002);
+    assert_eq!(trace["stackFrames"][0]["line"], 3);
+    assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
     dap.request("continue", json!({ "threadId": 1 }));
     dap.run_to_end();
 }

@@ -29,6 +29,7 @@
 #![cfg(all(target_arch = "wasm32", target_env = "p3"))]
 
 use std::future::{pending, poll_fn, Future, IntoFuture};
+use std::io::Write;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::pin::{pin, Pin};
 use std::task::Poll;
@@ -51,24 +52,28 @@ const CHUNK: usize = 16 * 1024;
 /// How long the relay forwards the instance's messages after the client's input ended.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Write a line to stderr. A failed write is ignored.
+macro_rules! report {
+    ($($arg:tt)*) => {{
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
 struct Relay;
 
 impl wasip3::exports::cli::run::Guest for Relay {
     async fn run() -> Result<(), ()> {
         let options = match Options::parse(std::env::args().skip(1)) {
             Ok(Some(options)) => options,
-            Ok(None) => {
-                println!("{USAGE}");
-                return Ok(());
-            }
+            Ok(None) => return writeln!(std::io::stdout(), "{USAGE}").map_err(|_| ()),
             Err(error) => {
-                eprintln!("relay: {error}\n{USAGE}");
+                report!("relay: {error}\n{USAGE}");
                 return Err(());
             }
         };
-        relay(options)
-            .await
-            .map_err(|error| eprintln!("relay: {error}"))
+        relay(options).await.map_err(|error| {
+            report!("relay: {error}");
+        })
     }
 }
 
@@ -124,12 +129,12 @@ impl Options {
 
 async fn relay(options: Options) -> Result<(), String> {
     let mut instances = Listener::bind(options.instance)?;
-    eprintln!("relay listening for instances on {}", instances.address);
+    report!("relay listening for instances on {}", instances.address);
     let client = match options.client {
         None => Client::Stdio,
         Some(port) => {
             let mut clients = Listener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))?;
-            eprintln!("relay listening for the client on {}", clients.address);
+            report!("relay listening for the client on {}", clients.address);
             Client::Tcp(clients.accept().await?)
         }
     };
@@ -138,18 +143,18 @@ async fn relay(options: Options) -> Result<(), String> {
         match wait_for_instance(&mut instances, client_input).await? {
             Some(waited) => waited,
             None => {
-                eprintln!("relay: the client's input ended before an instance connected");
+                report!("relay: the client's input ended before an instance connected");
                 return client_input_result.get().await;
             }
         };
-    eprintln!(
+    report!(
         "relay: an instance connected from {}",
         remote_address(&instance)
     );
 
     let close_later_instances = async {
         while let Some(later) = instances.incoming.next().await {
-            eprintln!(
+            report!(
                 "relay: closed the connection of another instance from {}",
                 remote_address(&later)
             );
@@ -211,12 +216,12 @@ async fn relay(options: Options) -> Result<(), String> {
                     }
                     Ok(None) => break,
                     Err(error) if error.ends_input() => {
-                        eprintln!("relay: ended the instance connection: {error}");
+                        report!("relay: ended the instance connection: {error}");
                         instance_ended = true;
                         break;
                     }
                     Err(error) => {
-                        eprintln!(
+                        report!(
                             "relay: discarded a malformed DAP message from the instance: {error}"
                         )
                     }

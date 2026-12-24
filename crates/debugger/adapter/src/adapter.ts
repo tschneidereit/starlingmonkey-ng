@@ -620,11 +620,20 @@ export class Adapter {
     if (this.pausedFrame === undefined) {
       throw new Error("The debuggee is not paused");
     }
-    const frames: Debugger.Frame[] = [];
-    for (let frame: Debugger.Frame | null = this.pausedFrame; frame !== null; frame = frame.older) {
-      frames.push(frame);
+    // Creating a `Debugger.Frame` for a frame that isn't observable walks the whole stack to make
+    // it observable. An `onEnterFrame` hook makes every frame of the debuggees observable in one
+    // walk, so `older` creates each frame without another walk.
+    const onEnterFrame = this.dbg.onEnterFrame;
+    this.dbg.onEnterFrame ??= () => undefined;
+    try {
+      const frames: Debugger.Frame[] = [];
+      for (let frame: Debugger.Frame | null = this.pausedFrame; frame !== null; frame = frame.older) {
+        frames.push(frame);
+      }
+      return frames;
+    } finally {
+      this.dbg.onEnterFrame = onEnterFrame;
     }
-    return frames;
   }
 
   /** The paused frame with DAP id `frameId`, or the innermost one without an id. */

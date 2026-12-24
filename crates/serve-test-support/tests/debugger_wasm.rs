@@ -508,6 +508,28 @@ fn listen_disconnect_with_terminate_debuggee_reports_exit_and_closes() {
     assert!(dap.wait_for_exit().success());
 }
 
+/// The instance exits soon after a client disconnects, well within the 10 s for which closing a
+/// connection waits for the host at most.
+#[test]
+#[cfg_attr(
+    not(wasm_component),
+    ignore = "needs STARLING_WASM_COMPONENT: run `just test-debugger-wasm`"
+)]
+fn disconnect_closes_without_waiting_for_the_close_timeout() {
+    let component = wasm_component();
+    let dir = script_dir(&["setTimeout(() => {}, 1000);"]);
+    let (spawned, addr) = listening(spawn(&component, dir.path(), "listen:0,wait"));
+    let mut dap = Dap::attach_tcp(spawned, addr);
+    dap.start(json!({}));
+    dap.request("configurationDone", json!({}));
+    let disconnected = Instant::now();
+    dap.request("disconnect", json!({}));
+    dap.wait_for_close();
+    assert!(dap.wait_for_exit().success());
+    let elapsed = disconnected.elapsed();
+    assert!(elapsed < Duration::from_secs(8), "{elapsed:?}");
+}
+
 /// Returns the frame of a request.
 fn request_frame(seq: u32, command: &str, arguments: Value) -> Vec<u8> {
     let request = json!({
