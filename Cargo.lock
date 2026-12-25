@@ -1558,6 +1558,7 @@ dependencies = [
  "url",
  "web-encoding",
  "web-fetch",
+ "web-files",
  "web-globals",
  "web-streams",
  "web-url",
@@ -2001,6 +2002,7 @@ dependencies = [
  "bytes",
  "futures-channel",
  "futures-lite",
+ "getrandom 0.4.3",
  "http",
  "libc",
  "reqwest",
@@ -3135,9 +3137,20 @@ dependencies = [
  "smallvec",
  "tokio",
  "url",
+ "web-files",
  "web-globals",
  "web-streams",
  "web-url",
+]
+
+[[package]]
+name = "web-files"
+version = "0.3.0"
+dependencies = [
+ "bytes",
+ "core-runtime",
+ "js",
+ "web-streams",
 ]
 
 [[package]]

@@ -1104,6 +1104,26 @@ fn promise_reactions_get_the_outcome_and_the_payload() {
     );
 }
 
+/// Strings created from UTF-8 bytes with `from_utf8_lossy` hold valid text as is and one U+FFFD
+/// for each maximal invalid subsequence.
+#[test]
+fn strings_from_lossy_utf8_replace_each_invalid_subsequence() {
+    let rt = Runtime::init(&RuntimeConfig::default()).expect("runtime init");
+    let scope = rt.default_global();
+
+    let cases: [(&[u8], &str); 5] = [
+        (b"", ""),
+        ("héllo 🦀".as_bytes(), "héllo 🦀"),
+        (b"a\xffb", "a\u{FFFD}b"),
+        (b"\xf0\x9f\xa6", "\u{FFFD}"),
+        (b"\xe6\x97x\x80\x80", "\u{FFFD}x\u{FFFD}\u{FFFD}"),
+    ];
+    for (bytes, expected) in cases {
+        let s = js::string::Str::from_utf8_lossy(&scope, bytes).unwrap();
+        assert_eq!(s.to_utf8(&scope).unwrap(), expected, "{bytes:?}");
+    }
+}
+
 /// Calling a value that isn't callable from native code throws a `TypeError` naming the method or
 /// the value's source.
 #[test]

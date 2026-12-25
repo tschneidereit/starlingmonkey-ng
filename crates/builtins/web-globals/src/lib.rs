@@ -5,12 +5,15 @@
 //! ## Globals
 //!
 //! - `btoa` and `atob`: [WHATWG Forgiving Base64] encoding/decoding
+//! - `crypto`: [Web Crypto]'s `getRandomValues` and `randomUUID`
 //! - `DOMException`: [WebIDL DOMException] interface
 //!
 //! [WHATWG Forgiving Base64]: https://infra.spec.whatwg.org/#forgiving-base64
 //! [WebIDL DOMException]: https://webidl.spec.whatwg.org/#idl-DOMException
+//! [Web Crypto]: https://w3c.github.io/webcrypto/#crypto-interface
 
 pub mod base64;
+pub mod crypto;
 pub mod dom_exception;
 pub mod events;
 pub mod navigator;
@@ -28,4 +31,5 @@ pub fn add_to_global(scope: &js::prelude::Scope<'_>, global: js::Object<'_>) {
     structured_clone::structured_clone_globals::add_to_global(scope, global);
     worker_location::add_to_global(scope, global);
     navigator::add_to_global(scope, global);
+    crypto::add_to_global(scope, global);
 }

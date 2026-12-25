@@ -164,6 +164,38 @@ impl<'s> Str<'s> {
         Self::from_mozjs_rval(scope, new_js_string(scope, s))
     }
 
+    /// Create a new JS string from UTF-8 bytes, with each maximal invalid subsequence replaced by
+    /// U+FFFD. The replaced text is allocated fallibly, and a failed allocation reports out of
+    /// memory.
+    pub fn from_utf8_lossy(scope: &'s Scope<'_>, bytes: &[u8]) -> Result<Self, ExnThrown> {
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            return Self::from_str(scope, text);
+        }
+        const REPLACEMENT: &str = "\u{FFFD}";
+        let length = bytes.utf8_chunks().fold(0usize, |length, chunk| {
+            let replacement = if chunk.invalid().is_empty() {
+                0
+            } else {
+                REPLACEMENT.len()
+            };
+            length
+                .saturating_add(chunk.valid().len())
+                .saturating_add(replacement)
+        });
+        let mut text = String::new();
+        if text.try_reserve_exact(length).is_err() {
+            crate::exception::report_out_of_memory(scope);
+            return Err(ExnThrown);
+        }
+        for chunk in bytes.utf8_chunks() {
+            text.push_str(chunk.valid());
+            if !chunk.invalid().is_empty() {
+                text.push_str(REPLACEMENT);
+            }
+        }
+        Self::from_str(scope, &text)
+    }
+
     /// Create a new JS string from Latin-1 characters, one byte each.
     // TODO: explore whether we can use the non-copying `JS_NewStrin*` variants here and below.
     pub fn from_latin1(scope: &'s Scope<'_>, chars: &[u8]) -> Result<Self, ExnThrown> {
