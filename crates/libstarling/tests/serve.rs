@@ -1423,6 +1423,25 @@ fn startup_waits_for_a_top_level_await_on_a_timer() {
     handle.stop();
 }
 
+/// Startup also waits for a listener added by an `async` function that the top level calls without
+/// awaiting it. The interval doesn't keep startup waiting.
+#[test]
+fn startup_waits_for_a_listener_added_by_an_async_function() {
+    let script = r#"
+        async function main() {
+            await new Promise((resolve) => setTimeout(resolve, 100));
+            addEventListener('fetch', (event) => event.respondWith(new Response('late')));
+        }
+        setInterval(() => {}, 5);
+        main();
+    "#;
+    for isolated in [false, true] {
+        let handle = start_serve_with(script, isolated);
+        assert_eq!(request(handle.port(), "GET", "/", ""), "late", "{isolated}");
+        handle.stop();
+    }
+}
+
 /// Only `waitUntil` extends a fetch event's lifetime. A timer the handler leaves behind is not
 /// lifetime work, so the request ends without it and the callback never runs — the reason
 /// `waitUntil` exists, and why a timer is no way to keep work alive past a response.
@@ -1760,13 +1779,12 @@ fn an_end_to_end_timeout_bounds_isolated_startup() {
 }
 
 /// A script that registers no `fetch` listener can never serve anything, so the server reports
-/// that and exits rather than binding a port that responds to every request with a 500.
+/// that and exits rather than binding a port that responds to every request with a 500. An interval
+/// doesn't delay that.
 #[test]
 fn a_script_with_no_fetch_listener_refuses_to_serve() {
     libstarling::register_builtins();
-    let config = RuntimeConfig {
-        ..legacy_script("globalThis.ready = true;")
-    };
+    let config = legacy_script("setInterval(() => {}, 5);");
     let error = libstarling::serve_native::serve_with_shutdown(config, bind_local().0, async {})
         .unwrap_err();
     assert!(

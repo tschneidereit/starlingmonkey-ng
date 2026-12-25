@@ -86,6 +86,10 @@ impl Task for TimerTask {
         }
     }
 
+    fn repeats(&self) -> bool {
+        self.interval.is_some()
+    }
+
     fn run(self: Box<Self>, scope: &Scope<'_>, id: TaskId) -> Result<(), ExnThrown> {
         let Self {
             handler,

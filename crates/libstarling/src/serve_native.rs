@@ -246,6 +246,15 @@ async fn run_server(
         // top-level `await`. Isolated mode has no script here to check. Its per-request
         // evaluation sends a 500 instead.
         evaluation.rejection(&server_realm, "Script evaluation failed")?;
+        // SAFETY: as above.
+        unsafe {
+            crate::serve_common::run_until_listener(
+                raw_cx,
+                invocation.state().event_loop(),
+                tokio::time::sleep,
+            )
+            .await
+        };
         if !fetch_event::fetch_event::FetchEvent::has_listener(&server_realm) {
             return Err(crate::serve_common::NO_FETCH_LISTENER.to_string());
         }
@@ -724,9 +733,23 @@ async fn evaluate_into_request_global(
         return Err(500);
     }
     // SAFETY: the caller holds the request's realm entered.
-    let scope = unsafe { js::gc::scope::RootScope::from_current_realm(raw_cx) };
-    if let Err(message) = evaluation.rejection(&scope, "Script evaluation failed") {
+    let rejection = {
+        let scope = unsafe { js::gc::scope::RootScope::from_current_realm(raw_cx) };
+        evaluation.rejection(&scope, "Script evaluation failed")
+    };
+    if let Err(message) = rejection {
         eprintln!("serve: content script evaluation failed: {message}");
+        return Err(500);
+    }
+    // SAFETY: as above.
+    let startup = unsafe {
+        crate::serve_common::run_until_listener(raw_cx, invocation.event_loop(), tokio::time::sleep)
+    };
+    if with_timeout(&tokio::time::sleep, clock.remaining(), startup)
+        .await
+        .is_none()
+    {
+        eprintln!("serve: the content script's startup ran into the end-to-end timeout");
         return Err(500);
     }
     Ok(())

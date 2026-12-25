@@ -421,6 +421,12 @@ pub trait Task {
     /// report. The task is consumed, so a repeating one re-queues itself here, under `id`.
     fn run(self: Box<Self>, scope: &Scope<'_>, id: TaskId) -> Result<(), ExnThrown>;
 
+    /// Whether the task is a timer that queues itself again when it runs, as those of `setInterval`
+    /// do.
+    fn repeats(&self) -> bool {
+        false
+    }
+
     /// Trace any GC-managed pointers held by this task.
     ///
     /// Called by SpiderMonkey during garbage collection. Implementations
@@ -868,12 +874,25 @@ impl EventLoop {
     /// Whether the loop has nothing to do until a timer is due: it has no interest, no futures and no
     /// tasks other than timers that aren't due yet.
     pub fn only_waits_for_timers(&self) -> bool {
+        !self.has_interest() && self.is_quiet()
+    }
+
+    /// Whether nothing happens in the loop until a timer is due, which is the case if
+    /// [`only_waits_for_timers`](Self::only_waits_for_timers) is `true`, or would be without the
+    /// loop's interest.
+    pub fn is_quiet(&self) -> bool {
         let tasks = self.shared.tasks.borrow();
-        !self.has_interest()
-            && !self.has_pending_sends()
+        !self.has_pending_sends()
             && !js::promise::has_pending_futures(self.loop_id)
             && tasks.ready.is_empty()
             && tasks.entries.values().all(|entry| entry.deadline.is_some())
+    }
+
+    /// Whether the loop has a timer that doesn't repeat.
+    pub fn has_one_shot_timer(&self) -> bool {
+        let tasks = self.shared.tasks.borrow();
+        let is_one_shot = |entry: &TaskEntry| entry.deadline.is_some() && !entry.task.repeats();
+        tasks.entries.values().any(is_one_shot)
     }
 
     /// Whether this loop takes no further steps, because [`request_stop`](Self::request_stop) or

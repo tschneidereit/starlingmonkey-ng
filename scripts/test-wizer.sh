@@ -115,6 +115,19 @@ check "a top-level await finishes before the snapshot rather than being refused"
     "after-await" \
     "$(serve_and_get snap-awaited.wasm "awaited.mjs" 18352)"
 
+# An `async` function that the top level calls without awaiting it can add the handler too.
+cat >late.mjs <<'JS'
+async function main() {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    addEventListener('fetch', (event) => event.respondWith(new Response('added late')));
+}
+main();
+JS
+snapshot snap-late.wasm "late.mjs" >/dev/null
+check "a snapshot waits for a handler added by an async function" \
+    "added late" \
+    "$(serve_and_get snap-late.wasm "late.mjs" 18358)"
+
 # Evaluation has finished by snapshot time, so the gate also refuses a listener-less module that
 # awaits first.
 cat >awaited-no-listener.mjs <<'JS'
@@ -158,10 +171,10 @@ check "a snapshot taken after a top-level write can write again" \
     "logged" \
     "$(serve_and_get snap-stdio.wasm "stdio.mjs" 18354)"
 
-# Host I/O still running when evaluation ends uses a handle of the snapshotting process. A snapshot
-# holds memory but no handles, so the snapshot is refused. The upstream is this same component,
-# answering with a promise that never settles, which keeps the fetch in flight instead of failing
-# fast.
+# Host I/O that is still running 10 seconds after evaluation ended uses a handle of the snapshotting
+# process. A snapshot holds memory but no handles, so the snapshot is refused. The upstream is this
+# same component, answering with a promise that never settles, which keeps the fetch in flight instead
+# of failing fast.
 cat >hang.js <<'JS'
 addEventListener('fetch', (event) => event.respondWith(new Promise(() => {})));
 JS

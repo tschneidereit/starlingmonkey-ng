@@ -465,11 +465,7 @@ mod init_export {
 
         // A top-level `await` settles only once the loop runs the timers and
         // I/O it waits on, and the application's exports are in their
-        // temporal dead zone until it does. We drive the loop only while the
-        // top level is unfinished, so a timer that is due only after the top
-        // level finished doesn't run under Wizer. The snapshot holds it
-        // instead, and other work the top level merely queued is refused
-        // below.
+        // temporal dead zone until it does.
         if !wit_bridge::init::with_scope(|scope| initialized.evaluation.is_finished(scope)) {
             // SAFETY: `initialize_runtime` left the default global's realm
             // entered for the process, and keeps its runtime alive for the
@@ -502,6 +498,19 @@ mod init_export {
             wit_bridge::interpreter::install_exports(scope, ns, cli, raw_http_handler.as_deref())
         })?;
 
+        // An application that serves requests without its own HTTP handler needs
+        // a `fetch` listener, which an `async` function its top level called can
+        // still register.
+        let needs_listener = raw_export.as_ref().is_some_and(|raw| !raw.provided);
+        // SAFETY: as above.
+        unsafe {
+            libstarling::serve_wasm::finish_startup_for_snapshot(
+                raw_cx,
+                invocation.state().event_loop(),
+                needs_listener,
+            )
+            .await;
+        }
         wit_bridge::init::with_scope(|scope| {
             libstarling::serve_wasm::finish_for_snapshot(scope, invocation.state().event_loop())
         })?;

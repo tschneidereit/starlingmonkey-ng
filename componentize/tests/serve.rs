@@ -598,6 +598,27 @@ async fn listener_added_after_top_level_await_serves_the_first_request() -> anyh
     Ok(())
 }
 
+/// A listener added by an `async` function that the top level calls without
+/// awaiting it is in the snapshot, and so are the effects of work that was still
+/// pending then.
+#[tokio::test]
+async fn listener_added_by_an_async_function_serves_the_first_request() -> anyhow::Result<()> {
+    let component = componentize_serve(
+        "let modules = 0;\n\
+         async function main() {\n\
+             await new Promise((resolve) => setTimeout(resolve, 20));\n\
+             addEventListener('fetch', (event) =>\n\
+                 event.respondWith(new Response(`late ${modules}`)));\n\
+             import('data:text/javascript,export default 1').catch(() => {}).then(() => modules++);\n\
+         }\n\
+         main();",
+    )
+    .await;
+    let (status, body) = serve_request(&component, "GET", "/").await?;
+    assert_eq!((status, body.as_str()), (200, "late 1"));
+    Ok(())
+}
+
 /// An application that both implements `wasi:http/handler` and registers a
 /// `fetch` listener fails to componentize, naming the export.
 #[tokio::test]

@@ -25,6 +25,7 @@ use platform::http::{HostErrorCode, HostRequest, HostResponse};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::AtomicU64;
+use std::time::Duration;
 
 js::instance_local! {
     /// The JS runtime and its raw context, created once. The single global's realm is entered for
@@ -462,10 +463,10 @@ pub fn prepare_for_snapshot() {
 /// Initializes the runtime until it's ready for Wizer snapshotting.
 ///
 /// This entails initializing the JS runtime, registering builtins, running the top-level script to
-/// completion, including a top-level `await`, and checking whether the result is a valid snapshot
+/// completion, including a top-level `await`, running the work it left behind until only timers are
+/// left (see [`finish_startup_for_snapshot`]), and checking whether the result is a valid snapshot
 /// input state. The script must register a `fetch` listener or have its main module export a `run`
-/// function, and must leave no asynchronous work other than timers behind once its top level has
-/// finished. The snapshot holds those timers (see [`keep_startup_loop_for_snapshot`]).
+/// function. The snapshot holds the timers (see [`keep_startup_loop_for_snapshot`]).
 pub async fn pre_initialize() -> Result<(), String> {
     let (_runtime, raw_cx, _) = runtime_for(true)?;
     let pending = STARTUP.with(|cell| {
@@ -485,15 +486,17 @@ pub async fn pre_initialize() -> Result<(), String> {
     };
     // SAFETY: `runtime` entered the default global's realm for the process lifetime.
     let scope = unsafe { js::gc::scope::RootScope::from_current_realm(raw_cx) };
-    // The loop is driven only while the top level is unfinished, so a timer that is due only
-    // after the top level finished doesn't run under Wizer. The snapshot holds it instead, and
-    // other work the top level merely queued is refused below.
     if !evaluation.is_finished(&scope) {
         // SAFETY: `runtime` entered the default global's realm for the process lifetime, and keeps
         // the context alive in an instance-local.
         unsafe { drive_startup(raw_cx, invocation.state().event_loop(), &evaluation).await };
     }
     evaluation.settled(&scope, "Script evaluation failed")?;
+    // SAFETY: as above.
+    unsafe {
+        let event_loop = invocation.state().event_loop();
+        finish_startup_for_snapshot(raw_cx, event_loop, !exports_run(&scope)).await;
+    }
     // Throw an error instead of creating a snapshot that can neither serve requests nor run as a
     // CLI tool.
     if evaluated_without_listener(&scope, &evaluation) && !exports_run(&scope) {
@@ -506,6 +509,39 @@ pub async fn pre_initialize() -> Result<(), String> {
     keep_startup_loop_for_snapshot(invocation);
     Ok(())
 }
+
+/// Drive the event loop of a content script whose top level has finished until only timers are left,
+/// which a snapshot holds, or for at most [`SNAPSHOT_STARTUP_LIMIT`]. A timer runs only if it is due
+/// while there is other work, or if `needs_listener` is set and the script has no `fetch` listener yet
+/// (see [`run_until_listener`](crate::serve_common::run_until_listener)).
+///
+/// # Safety
+///
+/// As for [`drive_startup`].
+pub async unsafe fn finish_startup_for_snapshot(
+    raw_cx: *mut js::native::RawJSContext,
+    event_loop: &EventLoop,
+    needs_listener: bool,
+) {
+    let sleep = platform::clock::sleep;
+    let startup = async {
+        // SAFETY: guaranteed by this function's caller.
+        unsafe {
+            if needs_listener {
+                crate::serve_common::run_until_listener(raw_cx, event_loop, sleep).await;
+            }
+            if !event_loop.is_quiet() {
+                let is_quiet = |_: &js::gc::scope::Scope<'_>| event_loop.is_quiet();
+                core_runtime::event_loop::run_until(raw_cx, event_loop, sleep, is_quiet).await;
+            }
+        }
+    };
+    futures_lite::future::or(startup, sleep(SNAPSHOT_STARTUP_LIMIT)).await;
+}
+
+/// How long the work left behind by a script's top level can take before a snapshot, which fails and
+/// lists the work if some is left afterwards.
+const SNAPSHOT_STARTUP_LIMIT: Duration = Duration::from_secs(10);
 
 /// The last checks and setup before a Wizer snapshot of an instance whose content top level has
 /// finished: fail if `event_loop` holds work a snapshot cannot hold, then define every standard
@@ -563,8 +599,10 @@ pub fn fix_up_after_resume() {
 /// The error [`runtime`] and [`ensure_started`] return once startup failed.
 struct StartupFailed;
 
-/// Let the content script finish evaluating before dispatching, so a handler registered after a
-/// top-level `await` is in place for the first request. Returns immediately once startup is done.
+/// Let the content script finish evaluating before dispatching, and then run the work it left behind
+/// until it has a `fetch` listener, so a handler registered after a top-level `await`, or by an
+/// `async` function the top level called, is in place for the first request. Returns immediately once
+/// startup is done.
 /// A request arriving while another is still driving the loop waits for it. The first request of
 /// an instance resumed from a snapshot hands the loop the snapshot holds to
 /// [`keep_startup_loop_running`].
@@ -630,9 +668,19 @@ async fn ensure_started(raw_cx: *mut js::native::RawJSContext) -> Result<(), Sta
                 // SAFETY: `runtime` entered the default global's realm for the process
                 // lifetime, and keeps the context alive in an instance-local.
                 unsafe { drive_startup(raw_cx, invocation.state().event_loop(), evaluation).await };
-                // SAFETY: `runtime` entered the default global's realm for the process lifetime.
-                let scope = unsafe { js::gc::scope::RootScope::from_current_realm(raw_cx) };
-                let failed = evaluation.rejection(&scope, "Script evaluation failed");
+                let failed = {
+                    // SAFETY: `runtime` entered the default global's realm for the process lifetime.
+                    let scope = unsafe { js::gc::scope::RootScope::from_current_realm(raw_cx) };
+                    evaluation.rejection(&scope, "Script evaluation failed")
+                };
+                if failed.is_ok() {
+                    let event_loop = invocation.state().event_loop();
+                    let sleep = platform::clock::sleep;
+                    // SAFETY: as above.
+                    unsafe {
+                        crate::serve_common::run_until_listener(raw_cx, event_loop, sleep).await
+                    };
+                }
                 let (invocation, evaluation) = driving.pending.take().expect("just driven");
                 match &failed {
                     Ok(()) => report_missing_fetch_listener(raw_cx, &evaluation),

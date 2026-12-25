@@ -461,8 +461,11 @@ its top-level `await` rejects or never settles, or an initializer, the event loo
 or the runtime fails, with the error printed to stderr. `2` for invalid
 command-line arguments.
 
-**Serving** — a script served with `--serve` or under `wasmtime serve` that throws,
-or whose top-level `await` rejects, fails startup. The native server exits with
+**Serving** — requests wait until the script finished evaluating and has a `fetch` listener. A
+listener can be added late, such as by an `async` function that the top level doesn't await: the
+work left by the top level runs until there is one, or until only intervals are left. A script
+served with `--serve` or under `wasmtime serve` that throws, or whose top-level `await` rejects,
+fails startup. The native server exits with
 status 1 once that happens, which for a top-level `await` can be after it began
 listening. A wasm instance logs the error once and answers every request with a
 500. With `--serve-isolated`, the script is evaluated for each request, and a
@@ -668,10 +671,11 @@ awaits a promise that never settles fails componentization with the reason. A dy
 the component's own filesystem imports and relative to the working directory the host gives it, so
 it fails with `--disable filesystem`.
 
-A snapshot holds the timers and intervals the top level leaves pending. They run while an instance
-handles an HTTP request or runs `wasi:cli/run`, once the time they had left has passed. The top level
-must leave no other asynchronous work behind when it finishes, such as a `fetch` it did not await.
-Componentization fails otherwise, listing each piece of work with the stack that created it:
+Work the top level leaves behind when it finishes, such as an `async` function it called without
+awaiting it, runs until only timers are left. The snapshot holds the timers. An application that
+handles requests with a `fetch` listener can add it during that time, and timeouts run too until it
+has. Componentization fails if other work is still pending after 10 seconds, or can't finish,
+listing each piece of work with the stack that created it:
 
 ```text
 Error: the application's top level finished evaluating with asynchronous work still pending, [...]

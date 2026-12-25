@@ -12,6 +12,7 @@ use core_runtime::event_loop::{
 use core_runtime::invocation::InvocationState;
 use fetch_event::fetch_event::FetchEvent;
 use js::conversion::ToJSVal;
+use js::gc::scope::Scope;
 use web_globals::events::algorithms::ScriptStackState;
 
 use std::time::{Duration, Instant};
@@ -21,6 +22,37 @@ use web_globals::signals::abort_controller::{AbortController, AbortControllerImp
 
 pub(crate) const NO_FETCH_LISTENER: &str =
     "no `fetch` listener added during evaluation of top-level module";
+
+/// Drive `event_loop`, whose script has finished evaluating, until the script has registered a
+/// `fetch` listener, as an `async` function its top level called can do later, or until no work is
+/// left that could register one. Intervals don't count as such work.
+///
+/// # Safety
+///
+/// `raw_cx` must be a context whose current realm is the script's, and which stays valid for the
+/// duration of the returned future.
+pub(crate) async unsafe fn run_until_listener<S, F>(
+    raw_cx: *mut js::native::RawJSContext,
+    event_loop: &EventLoop,
+    sleep: S,
+) where
+    S: Fn(Duration) -> F,
+    F: std::future::Future<Output = ()>,
+{
+    let is_done = |scope: &Scope<'_>| {
+        FetchEvent::has_listener(scope)
+            || !event_loop.is_alive()
+            || (event_loop.only_waits_for_timers() && !event_loop.has_one_shot_timer())
+    };
+    // SAFETY: guaranteed by this function's caller, here and below.
+    let done = unsafe {
+        let scope = js::gc::scope::RootScope::from_current_realm(raw_cx);
+        is_done(&scope)
+    };
+    if !done {
+        unsafe { run_until(raw_cx, event_loop, sleep, is_done).await }
+    }
+}
 
 /// How long a served request may run, from
 /// [`RuntimeConfig`](core_runtime::config::RuntimeConfig). `None` means no limit.
