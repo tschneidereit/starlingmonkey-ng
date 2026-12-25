@@ -875,3 +875,49 @@ fn rooted_heaps_survive_a_compacting_gc_after_drops_in_any_order() {
         assert_eq!(string, format!("value {index}"));
     }
 }
+
+/// External `ArrayBuffer`s that are garbage are collected although their contents aren't part of
+/// the GC heap, and those that are reachable are kept.
+#[test]
+fn external_buffers_trigger_collections() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static LIVE: AtomicUsize = AtomicUsize::new(0);
+    struct Counted(Vec<u8>);
+    impl Drop for Counted {
+        fn drop(&mut self) {
+            LIVE.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    // SAFETY: the `Vec` exclusively owns its heap allocation.
+    unsafe impl js::typedarray::ExternalBytes for Counted {
+        fn as_mut_slice(&mut self) -> &mut [u8] {
+            &mut self.0
+        }
+    }
+
+    const LENGTH: usize = 1024 * 1024;
+    let rt = Runtime::init(&RuntimeConfig::default()).expect("runtime init");
+    let scope = rt.default_global();
+    let new_buffer = |scope: &js::gc::scope::Scope<'_>, first: u8| {
+        LIVE.fetch_add(1, Ordering::Relaxed);
+        let mut contents = vec![0; LENGTH];
+        contents[0] = first;
+        js::ArrayBuffer::from_external(scope, Counted(contents))
+            .map(js::gc::handle::RootedHeap::new)
+            .unwrap()
+    };
+    let kept: Vec<_> = (0..8).map(|n| new_buffer(&scope, n)).collect();
+    let mut highest = 0;
+    for _ in 0..1000 {
+        let inner = scope.inner_scope();
+        drop(new_buffer(&inner, 0));
+        highest = highest.max(LIVE.load(Ordering::Relaxed));
+    }
+    // The threshold is 64 MiB. Natively, a helper thread frees the contents after a collection.
+    assert!(highest < 300, "{highest} MiB were live");
+    for (index, buffer) in kept.iter().enumerate() {
+        let first = buffer.get(&scope).with_bytes(|bytes| bytes[0]);
+        assert_eq!(first as usize, index);
+    }
+}

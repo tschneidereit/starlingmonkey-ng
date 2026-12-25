@@ -10,6 +10,7 @@
 //! [`Heap`](handle::Heap) — the typed wrappers for scope-rooted and
 //! heap-traced JS object references.
 
+pub mod external_memory;
 pub mod handle;
 pub mod pool;
 pub(crate) mod rooted;
