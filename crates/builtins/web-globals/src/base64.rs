@@ -49,12 +49,37 @@ pub mod base64_globals {
     }
 }
 
+/// `bytes` as base64: in the standard alphabet with `=` padding, or with `url`, in the URL-safe
+/// alphabet without padding. `None` if allocating the text fails.
+pub fn encode(bytes: &[u8], url: bool) -> Option<String> {
+    const STANDARD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let alphabet = if url { URL } else { STANDARD };
+    let mut out = String::new();
+    out.try_reserve_exact(bytes.len().div_ceil(3).checked_mul(4)?)
+        .ok()?;
+    for chunk in bytes.chunks(3) {
+        let n = (u32::from(chunk[0]) << 16)
+            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*chunk.get(2).unwrap_or(&0));
+        for index in 0..=chunk.len() {
+            out.push(alphabet[(n >> (18 - 6 * index)) as usize & 63] as char);
+        }
+        if !url {
+            for _ in chunk.len()..3 {
+                out.push('=');
+            }
+        }
+    }
+    Some(out)
+}
+
 /// Why [`btoa`] failed.
 #[derive(Debug, PartialEq)]
 pub enum BtoaError {
     /// The input contains a code point above U+00FF.
     InvalidCharacter,
-    /// Allocating the encoded text failed.
+    /// Allocating the bytes or the encoded text failed.
     OutOfMemory,
 }
 
@@ -77,10 +102,8 @@ impl ThrowException for BtoaError {
 /// (i.e., it must be a "byte string"). If any code point exceeds U+00FF, an
 /// `InvalidCharacterError` is thrown.
 pub(crate) fn btoa(data: &str) -> Result<String, BtoaError> {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
     // Validate that all characters are ≤ U+00FF (Latin-1 range).
-    let mut length = 0usize;
+    let mut length = 0;
     for ch in data.chars() {
         if ch as u32 > 0x00FF {
             return Err(BtoaError::InvalidCharacter);
@@ -88,34 +111,13 @@ pub(crate) fn btoa(data: &str) -> Result<String, BtoaError> {
         length += 1;
     }
 
-    // Encode the Latin-1 byte values with `=` padding.
-    let mut output = String::new();
-    let encoded_length = length
-        .div_ceil(3)
-        .checked_mul(4)
-        .ok_or(BtoaError::OutOfMemory)?;
-    output
-        .try_reserve_exact(encoded_length)
+    // Collect the Latin-1 byte values.
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(length)
         .map_err(|_| BtoaError::OutOfMemory)?;
-    let mut bytes = data.chars().map(|ch| ch as u8);
-    while let Some(b0) = bytes.next() {
-        let b1 = bytes.next();
-        let b2 = bytes.next();
-        let triple =
-            (u32::from(b0) << 16) | (u32::from(b1.unwrap_or(0)) << 8) | u32::from(b2.unwrap_or(0));
-
-        output.push(ALPHABET[((triple >> 18) & 0x3F) as usize] as char);
-        output.push(ALPHABET[((triple >> 12) & 0x3F) as usize] as char);
-        output.push(match b1 {
-            Some(_) => ALPHABET[((triple >> 6) & 0x3F) as usize] as char,
-            None => '=',
-        });
-        output.push(match b2 {
-            Some(_) => ALPHABET[(triple & 0x3F) as usize] as char,
-            None => '=',
-        });
-    }
-    Ok(output)
+    bytes.extend(data.chars().map(|ch| ch as u8));
+    encode(&bytes, false).ok_or(BtoaError::OutOfMemory)
 }
 
 /// WHATWG `atob`: forgiving-base64 decode.

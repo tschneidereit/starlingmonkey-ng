@@ -393,6 +393,20 @@ impl<'s> Stack<'s, Promise> {
             .ok_or(ExnThrown)
     }
 
+    /// Create a promise that settles once `future` completes, as
+    /// [`PromiseFuture::with_settle`] settles it with `settle`, and queue the future as
+    /// [`spawn`](Self::spawn) does.
+    pub fn spawn_new<T, F, S>(scope: &'s Scope<'_>, future: F, settle: S) -> Result<Self, ExnThrown>
+    where
+        T: 'static,
+        F: Future<Output = T> + 'static,
+        S: for<'r> FnOnce(&'r Scope<'_>, T) -> Result<HandleValue<'r>, ExnThrown> + 'static,
+    {
+        let promise = Self::new_pending(scope)?;
+        promise.spawn(PromiseFuture::with_settle(future, settle));
+        Ok(promise)
+    }
+
     /// Queue a future that will resolve or reject a JS `Promise`.
     ///
     /// Stores the `Promise` in a `RootedHeap<Promise>` for GC safety

@@ -31,7 +31,7 @@ What to use for capabilities that builtins often need:
 | The arguments of a native function as a list | A `RestArgs<T>` parameter |
 | Timers | The `EventLoop` timer methods, such as `queue_timer`, not the global `setTimeout` |
 | Promise reactions whose derived promise is unused | `Promise::react` with a payload, or `Promise::add_reactions` for existing functions, not `then` |
-| A promise that a Rust future settles | `PromiseFuture::with_settle` with a closure that gets a scope and the future's output |
+| A promise that a Rust future settles | `Promise::spawn_new` with a closure that gets a scope and the future's output, or `PromiseFuture::with_settle` for an existing promise |
 | Abort algorithms | `web_globals::signals::algorithms::add_native_abort_algorithm` with a payload |
 | Error values | `js::error::new_error`, not throwing and taking the pending exception |
 | Brand checks | Engine predicates (`cast`, `Array::is_array`), not `Symbol.toStringTag` or probe calls |

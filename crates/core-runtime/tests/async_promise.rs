@@ -12,7 +12,7 @@
 
 use core_runtime::event_loop::{run_to_completion, with_event_loop, EventLoop};
 use core_runtime::runtime::{clear_global_initializers, register_global_initializer, Runtime};
-use js::conversion::FromJSVal;
+use js::conversion::{FromJSVal, ToJSVal};
 use js::gc::scope::Scope;
 use js::promise::PromiseFuture;
 use std::time::Duration;
@@ -43,6 +43,25 @@ impl AsyncTest {
         PromiseFuture::from_value(async move {
             tokio::time::sleep(Duration::from_millis(1)).await;
             Err::<i32, String>(message)
+        })
+    }
+
+    /// After a short delay, resolve with `value`, or reject with a `RangeError` if it is negative.
+    #[method]
+    fn settled<'r>(
+        &self,
+        scope: &'r Scope<'_>,
+        value: i32,
+    ) -> Result<js::Promise<'r>, js::error::ExnThrown> {
+        let future = async move {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            value
+        };
+        js::Promise::spawn_new(scope, future, |scope, value| {
+            if value < 0 {
+                return Err(js::error::throw_range_error(scope, c"negative"));
+            }
+            value.to_jsval_throwing(scope)
         })
     }
 }
@@ -81,6 +100,8 @@ fn async_promise_resolves_and_rejects_via_event_loop() {
                     () => { globalThis.__rejected = "unexpected-fulfill"; },
                     e => { globalThis.__rejected = `${e.constructor.name}:${e.message}`; },
                 );
+                t.settled(7).then(v => { globalThis.__settled = String(v); });
+                t.settled(-1).catch(e => { globalThis.__threw = `${e.name}:${e.message}`; });
                 "#,
                 "<test>",
                 1,
@@ -97,6 +118,8 @@ fn async_promise_resolves_and_rejects_via_event_loop() {
     };
     assert_eq!(read("globalThis.__resolved"), "42");
     assert_eq!(read("globalThis.__rejected"), "TypeError:boom");
+    assert_eq!(read("globalThis.__settled"), "7");
+    assert_eq!(read("globalThis.__threw"), "RangeError:negative");
 }
 
 #[test]

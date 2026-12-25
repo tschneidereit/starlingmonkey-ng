@@ -56,15 +56,17 @@ function relativePath(p) {
 //   "SKIP "        never run, on any target.
 //   "SLOW "        skipped when --skip-slow-tests is passed.
 //   "SKIP-WASM "   run on native, skipped on the wasm target.
+//   "SKIP-P2 "     skipped with a wasm runtime built for wasm32-wasip2.
 //   "SKIP-NATIVE " run on wasm, skipped on the native target.
 //   "NET "         needs the live WPT server, which the harness starts if no
 //                  server is running.
 //
-// SKIP-WASM and SKIP-NATIVE are for tests that cannot run on that target at all.
+// SKIP-WASM, SKIP-P2 and SKIP-NATIVE are for tests that cannot run on that target at all.
 // Subtests that behave differently per target get a `wasm_status` instead.
 const SKIP_PREFIX = "SKIP";
 const SLOW_PREFIX = "SLOW";
 const SKIP_WASM_PREFIX = "SKIP-WASM";
+const SKIP_P2_PREFIX = "SKIP-P2";
 const SKIP_NATIVE_PREFIX = "SKIP-NATIVE";
 const NET_PREFIX = "NET";
 
@@ -475,7 +477,7 @@ function extractPrefixes(path) {
   let remaining = path;
   while (true) {
     // Test paths never contain spaces, so the last `") "` in a line always closes the comment.
-    const match = remaining.match(/^([A-Z-]+)(\((.*)\))?[, ]/);
+    const match = remaining.match(/^([A-Z-]+\d?)(\((.*)\))?[, ]/);
     if (!match) break;
     const prefix = match[1];
     const comment = match[3];
@@ -490,10 +492,13 @@ function getTests(pattern) {
   const totalCount = raw.length;
   let testPaths = [];
   let needsServer = false;
-   for (const rawPath of raw) {
+  // Cargo's output directory is named after the target triple.
+  const isP2 = config.target === "wasm" && config.runtime.includes("wasm32-wasip2");
+  for (const rawPath of raw) {
     const { prefixes, path } = extractPrefixes(rawPath);
     if (!path.includes(pattern) || prefixes.has(SKIP_PREFIX) ||
       (config.target === "wasm" && prefixes.has(SKIP_WASM_PREFIX)) ||
+      (isP2 && prefixes.has(SKIP_P2_PREFIX)) ||
       (config.target === "native" && prefixes.has(SKIP_NATIVE_PREFIX)) ||
       (config.skipSlowTests && prefixes.has(SLOW_PREFIX))) {
       continue;
@@ -603,8 +608,9 @@ function mergeExpectations(previous, results) {
 const WASMTIME_CODEGEN_FLAGS = ["-C", "native-unwind-info=n"];
 
 // The WASI capabilities the runtime needs: environment (its configuration arrives there in serve
-// mode), and the network/HTTP stack the `fetch` tests exercise.
-const WASI_FLAGS = "inherit-env=y,inherit-network=y,http=y,tcp=y,udp=y";
+// mode), the network/HTTP stack the `fetch` tests exercise, and the sockets and host name lookups
+// of the `websockets` tests.
+const WASI_FLAGS = "inherit-env=y,inherit-network=y,allow-ip-name-lookup=y,http=y,tcp=y,udp=y";
 
 // Pre-initialize the wasm runtime with Wizer, with the serve-mode WPT harness and its
 // configuration in the snapshot. Rebuilt whenever the runtime or the configuration changes.
@@ -1055,16 +1061,17 @@ function isWptPortReachable(port) {
 }
 
 /**
- * Whether a server responds on every HTTP port in `WPT_PORTS`, since `.sub.`
- * tests use all of them.
+ * Whether a server responds on every HTTP and WebSocket port in `WPT_PORTS`,
+ * since `.sub.` tests use all of them. The WebSocket server responds to plain
+ * HTTP too.
  */
 function isWptServerReachable() {
-  return WPT_PORTS.http.every(port => isWptPortReachable(port));
+  return [...WPT_PORTS.http, ...WPT_PORTS.ws].every(port => isWptPortReachable(port));
 }
 
-/** The HTTP ports that are not being served, for diagnostics. */
+/** The HTTP and WebSocket ports that are not being served, for diagnostics. */
 function unreachableWptPorts() {
-  return WPT_PORTS.http.filter(port => !isWptPortReachable(port));
+  return [...WPT_PORTS.http, ...WPT_PORTS.ws].filter(port => !isWptPortReachable(port));
 }
 
 /**

@@ -49,9 +49,12 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 js = { path = "crates/js" }
 libstarling = { path = "crates/libstarling" }
 oxc_resolver = "11"
+percent-encoding = "2"
 platform = { path = "crates/platform" }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
 ruzstd = "0.9"
+# Native TLS uses aws-lc-rs, the provider reqwest already builds. See `platform::tls`.
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
 semver = "1.0.28"
 serde_json = "1.0.151"
 serve-test-support = { path = "crates/serve-test-support" }
@@ -59,11 +62,13 @@ slab = "0.4.12"
 smallvec = "1.16"
 starling-macro = { path = "crates/starling-macro" }
 tokio = { version = "1", features = ["rt", "time", "net", "io-util"] }
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 url = "2.5.8"
 urlpattern = "0.6"
 wasip2 = "2.0.2"
 wasip3 = { version = "0.12.0", features = ["http-compat"] }
 wasmparser = { version = "0.264", default-features = false, features = ["validate", "component-model"] }
+webpki-roots = "1"
 # Must equal the `wit-bindgen` version `wasip2`, `wasip3` and `wit-dylib-ffi` depend on, which
 # `scripts/check-wit-bindgen-version.sh` checks.
 wit-bindgen = { version = "0.64.0", default-features = false, features = ["macros", "realloc", "std", "bitflags", "macro-string"] }
@@ -79,6 +84,7 @@ web-files = { path = "crates/builtins/web-files" }
 web-globals = { path = "crates/builtins/web-globals" }
 web-streams = { path = "crates/builtins/web-streams" }
 web-url = { path = "crates/builtins/web-url" }
+web-websocket = { path = "crates/builtins/web-websocket" }
 cpp-builtins = { path = "crates/builtins/cpp-builtins" }
 web-encoding = { path = "crates/builtins/web-encoding" }
 

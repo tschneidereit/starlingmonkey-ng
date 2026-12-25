@@ -5,33 +5,27 @@
 
 use std::cell::RefCell;
 use std::future::poll_fn;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::net::{IpAddr, SocketAddr};
 use std::task::{ready, Context, Poll};
 use std::time::Duration;
 
-use wasip3::sockets::ip_name_lookup::resolve_addresses;
-use wasip3::sockets::types::{
-    IpAddress, IpAddressFamily, IpSocketAddress, Ipv4SocketAddress, Ipv6SocketAddress, TcpSocket,
-};
-use wit_bindgen::block_on;
+use platform::block_on;
+use platform::net::TcpSocket;
+use platform::stream::ReadPump;
 
-use super::pump::{within, PumpConnection, ReadPump};
+use super::pump::PumpConnection;
 use crate::connection::{Connection, Listener, LocalFuture};
 
 /// Bind a listener to `addr:port`, and return it with the address it is bound to.
 pub(crate) fn listen(addr: IpAddr, port: u16) -> Result<(PumpListener, SocketAddr), String> {
-    let socket = TcpSocket::create(family(addr)).map_err(|e| e.to_string())?;
-    socket
-        .bind(to_wasi(SocketAddr::new(addr, port)))
-        .map_err(|e| e.to_string())?;
-    let incoming = socket.listen().map_err(|e| e.to_string())?;
-    let bound = socket.get_local_address().map_err(|e| e.to_string())?;
+    let listener = platform::net::listen(SocketAddr::new(addr, port)).map_err(|e| e.to_string())?;
+    let bound = listener.local_addr;
     let listener = PumpListener {
-        incoming: RefCell::new(ReadPump::new(incoming, 1)),
+        incoming: RefCell::new(ReadPump::new(listener.incoming, 1)),
         accepted: RefCell::new(None),
-        _socket: socket,
+        _socket: listener.socket,
     };
-    Ok((listener, from_wasi(bound)))
+    Ok((listener, bound))
 }
 
 /// Connect to `host:port`. Each address `host` resolves to is tried in turn, each attempt
@@ -50,39 +44,17 @@ async fn connect_async(
     port: u16,
     timeout: Option<Duration>,
 ) -> Result<PumpConnection, String> {
-    let addrs = match host.parse::<IpAddr>() {
-        Ok(addr) => vec![addr],
-        Err(_) => resolve_addresses(host.to_string())
-            .await
-            .map_err(|e| format!("resolving `{host}` failed: {e}"))?
-            .into_iter()
-            .map(from_wasi_ip)
-            .collect(),
-    };
+    let addrs = platform::net::resolve(host)
+        .await
+        .map_err(|e| format!("resolving `{host}` failed: {e}"))?;
     let mut last_error = None;
     for addr in addrs {
-        match connect_to(SocketAddr::new(addr, port), timeout).await {
+        match platform::net::connect(SocketAddr::new(addr, port), timeout).await {
             Ok(socket) => return Ok(open(socket)),
-            Err(error) => last_error = Some(error),
+            Err(error) => last_error = Some(error.to_string()),
         }
     }
     Err(last_error.unwrap_or_else(|| format!("`{host}` resolves to no address")))
-}
-
-/// Returns a socket connected to `addr`, or an error explaining why no connection was made. The
-/// attempt is bounded by `timeout` if it is `Some`.
-async fn connect_to(addr: SocketAddr, timeout: Option<Duration>) -> Result<TcpSocket, String> {
-    let socket = TcpSocket::create(family(addr.ip())).map_err(|e| e.to_string())?;
-    let connecting = socket.connect(to_wasi(addr));
-    let connected = match timeout {
-        Some(timeout) => within(timeout, connecting)
-            .await
-            .ok_or_else(|| format!("connecting timed out after {} ms", timeout.as_millis()))?,
-        None => connecting.await,
-    };
-    connected
-        .map(|()| socket)
-        .map_err(|error| error.to_string())
 }
 
 /// A TCP listener whose accepted sockets are read from a [`ReadPump`].
@@ -163,53 +135,4 @@ fn open(socket: TcpSocket) -> PumpConnection {
         },
         (socket, receive),
     )
-}
-
-fn family(addr: IpAddr) -> IpAddressFamily {
-    match addr {
-        IpAddr::V4(_) => IpAddressFamily::Ipv4,
-        IpAddr::V6(_) => IpAddressFamily::Ipv6,
-    }
-}
-
-fn to_wasi(addr: SocketAddr) -> IpSocketAddress {
-    match addr {
-        SocketAddr::V4(addr) => {
-            let [a, b, c, d] = addr.ip().octets();
-            IpSocketAddress::Ipv4(Ipv4SocketAddress {
-                port: addr.port(),
-                address: (a, b, c, d),
-            })
-        }
-        SocketAddr::V6(addr) => {
-            let [a, b, c, d, e, f, g, h] = addr.ip().segments();
-            IpSocketAddress::Ipv6(Ipv6SocketAddress {
-                port: addr.port(),
-                flow_info: addr.flowinfo(),
-                address: (a, b, c, d, e, f, g, h),
-                scope_id: addr.scope_id(),
-            })
-        }
-    }
-}
-
-fn from_wasi_ip(addr: IpAddress) -> IpAddr {
-    match addr {
-        IpAddress::Ipv4((a, b, c, d)) => Ipv4Addr::new(a, b, c, d).into(),
-        IpAddress::Ipv6((a, b, c, d, e, f, g, h)) => Ipv6Addr::new(a, b, c, d, e, f, g, h).into(),
-    }
-}
-
-fn from_wasi(addr: IpSocketAddress) -> SocketAddr {
-    match addr {
-        IpSocketAddress::Ipv4(addr) => {
-            let (a, b, c, d) = addr.address;
-            SocketAddrV4::new(Ipv4Addr::new(a, b, c, d), addr.port).into()
-        }
-        IpSocketAddress::Ipv6(addr) => {
-            let (a, b, c, d, e, f, g, h) = addr.address;
-            let ip = Ipv6Addr::new(a, b, c, d, e, f, g, h);
-            SocketAddrV6::new(ip, addr.port, addr.flow_info, addr.scope_id).into()
-        }
-    }
 }

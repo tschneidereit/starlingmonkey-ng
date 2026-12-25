@@ -160,3 +160,28 @@ impl std::ops::Add<std::time::Duration> for Instant {
         )
     }
 }
+
+/// Returns the output of `future`, or `None` if it didn't complete within `timeout`. Without a
+/// `timeout`, waits until `future` completes.
+#[cfg(any(target_env = "p2", target_env = "p3"))]
+pub async fn within<T>(
+    timeout: Option<std::time::Duration>,
+    future: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    use std::future::Future;
+    use std::pin::pin;
+    use std::task::Poll;
+
+    let Some(timeout) = timeout else {
+        return Some(future.await);
+    };
+    let mut future = pin!(future);
+    let mut sleep = pin!(sleep(timeout));
+    std::future::poll_fn(|cx| {
+        if let Poll::Ready(output) = future.as_mut().poll(cx) {
+            return Poll::Ready(Some(output));
+        }
+        sleep.as_mut().poll(cx).map(|()| None)
+    })
+    .await
+}

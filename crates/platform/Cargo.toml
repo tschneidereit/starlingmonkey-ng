@@ -6,10 +6,6 @@ license.workspace = true
 authors.workspace = true
 edition.workspace = true
 
-[lib]
-# No unit tests. This skips building the (SpiderMonkey-sized) lib test harness binary.
-test = false
-
 [dependencies]
 bytes.workspace = true
 futures-channel.workspace = true
@@ -19,6 +15,10 @@ futures-lite.workspace = true
 getrandom.workspace = true
 libc = "0.2"
 reqwest.workspace = true
+rustls = { workspace = true, features = ["aws_lc_rs"] }
+socket2 = "0.6"
+tokio.workspace = true
+webpki-roots.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 http.workspace = true
@@ -30,10 +30,7 @@ wasip2.workspace = true
 
 [target.'cfg(target_env = "p3")'.dependencies]
 wasip3.workspace = true
-wit-bindgen = { workspace = true, features = ["async"] }
-
-[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-tokio.workspace = true
+wit-bindgen = { workspace = true, features = ["async-spawn"] }
 
 [lints]
 workspace = true
