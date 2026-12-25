@@ -278,7 +278,7 @@ pub(crate) fn remove_an_event_listener(
 /// <https://html.spec.whatwg.org/multipage/webappapis.html#getting-the-current-value-of-the-event-handler>:
 /// the value of the event handler of `target` for `event_type`, which is the callback of its
 /// listener, or `None` if the handler is null.
-pub(crate) fn event_handler<'s>(
+pub fn event_handler<'s>(
     scope: &'s Scope<'_>,
     target: &EventTarget<'_>,
     event_type: &str,
@@ -299,7 +299,7 @@ pub(crate) fn event_handler<'s>(
 /// Replacing a handler keeps the listener's place in the list, and setting it to null removes the
 /// listener (<https://html.spec.whatwg.org/multipage/webappapis.html#deactivate-an-event-handler>).
 /// A handler that isn't callable does nothing when an event is dispatched.
-pub(crate) fn set_event_handler(
+pub fn set_event_handler(
     scope: &Scope<'_>,
     target: &EventTarget<'_>,
     event_type: &str,

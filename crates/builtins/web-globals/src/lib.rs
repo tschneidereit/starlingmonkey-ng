@@ -16,6 +16,7 @@ pub mod base64;
 pub mod crypto;
 pub mod dom_exception;
 pub mod events;
+pub mod messaging;
 pub mod navigator;
 pub mod performance;
 pub mod signals;
@@ -25,6 +26,7 @@ pub mod worker_location;
 pub fn add_to_global(scope: &js::prelude::Scope<'_>, global: js::Object<'_>) {
     dom_exception::DOMException::add_to_global(scope, global);
     events::add_to_global(scope, global);
+    messaging::add_to_global(scope, global);
     performance::add_to_global(scope, global);
     signals::add_to_global(scope, global);
     base64::base64_globals::add_to_global(scope, global);

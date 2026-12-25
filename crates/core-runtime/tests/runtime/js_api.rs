@@ -742,6 +742,57 @@ fn growable_shared_array_buffers_are_shared_array_buffers() {
     assert!(buffer.with_bytes(|bytes| bytes == [0, 0, 0, 7]));
 }
 
+/// Serializing with a detached `ArrayBuffer` in the transfer list fails before the objects ahead of
+/// it are transferred.
+#[test]
+fn detached_buffers_fail_a_write_before_anything_is_transferred() {
+    use js::structured_clone::{CloneError, HostTransfer, Serialized};
+
+    struct CountingTransfer {
+        transferred: u64,
+    }
+
+    impl HostTransfer for CountingTransfer {
+        fn can_transfer(&mut self, _scope: &js::gc::scope::Scope<'_>, _object: Object<'_>) -> bool {
+            true
+        }
+
+        fn transfer(
+            &mut self,
+            _scope: &js::gc::scope::Scope<'_>,
+            _object: Object<'_>,
+        ) -> Result<u64, ExnThrown> {
+            self.transferred += 1;
+            Ok(self.transferred)
+        }
+
+        fn receive<'s>(
+            &mut self,
+            _scope: &'s js::gc::scope::Scope<'_>,
+            _index: u64,
+        ) -> Result<Object<'s>, ExnThrown> {
+            Err(ExnThrown)
+        }
+    }
+
+    let rt = Runtime::init(&RuntimeConfig::default()).expect("runtime init");
+    let scope = rt.default_global();
+    let object = Object::new_plain(&scope).unwrap();
+    let detached = js::compile::evaluate(
+        &scope,
+        "const detached = new ArrayBuffer(4); detached.transfer(); detached",
+    )
+    .unwrap();
+    let detached = Object::from_value(&scope, detached).unwrap();
+    let mut host = CountingTransfer { transferred: 0 };
+    let value = HandleValue::undefined();
+    let result = Serialized::write(&scope, value, &[object, detached], &mut host);
+    assert!(matches!(result, Err(CloneError::DataClone(_))));
+    assert_eq!(host.transferred, 0);
+    assert!(Serialized::write(&scope, value, &[object], &mut host).is_ok());
+    assert_eq!(host.transferred, 1);
+}
+
 /// Jobs held while `run_jobs` drains the queue, as by a breakpoint in a microtask, run in the same
 /// `run_jobs` call.
 #[test]

@@ -372,6 +372,32 @@ impl<'s> Stack<'s, Object> {
         Ok(found)
     }
 
+    /// Define the accessor property `name` with `getter` and `setter`, either of which can be
+    /// absent, and the property attributes `attrs`, through the global's interned key for `name`.
+    pub fn define_accessor(
+        &self,
+        scope: &Scope<'_>,
+        name: &'static CStr,
+        getter: Option<Stack<'_, Object>>,
+        setter: Option<Stack<'_, Object>>,
+        attrs: c_uint,
+    ) -> Result<(), ExnThrown> {
+        let id = crate::class::get_or_init_property_id(scope, name)?;
+        let getter = getter.map_or(HandleObject::null(), |getter| getter.handle());
+        let setter = setter.map_or(HandleObject::null(), |setter| setter.handle());
+        let ok = unsafe {
+            wrappers2::JS_DefinePropertyById4(
+                scope.cx_mut(),
+                self.handle(),
+                id,
+                getter,
+                setter,
+                attrs,
+            )
+        };
+        ExnThrown::check(ok)
+    }
+
     /// Delete a property by key.
     pub fn delete_property_by_id(&self, scope: &Scope<'_>, id: HandleId) -> Result<(), ExnThrown> {
         let ok = unsafe { wrappers2::JS_DeletePropertyById1(scope.cx_mut(), self.handle(), id) };
