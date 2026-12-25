@@ -204,6 +204,23 @@ pub unsafe fn set_module_load_hook(
     mozjs::jsapi::SetModuleLoadHook(rt, hook);
 }
 
+/// Install the hook that populates a module's `import.meta` object.
+///
+/// The engine calls `hook` once per module, on the first evaluation of `import.meta` in it, with
+/// the module record and the empty meta object, which the hook defines properties on. Without a
+/// hook, evaluating `import.meta` throws.
+///
+/// # Safety
+///
+/// `rt` must be a valid `JSRuntime` pointer. `hook` must be a valid function pointer (or `None` to
+/// clear the hook).
+pub unsafe fn set_module_metadata_hook(
+    rt: *mut mozjs::jsapi::JSRuntime,
+    hook: mozjs::jsapi::ModuleMetadataHook,
+) {
+    mozjs::jsapi::SetModuleMetadataHook(rt, hook);
+}
+
 /// This module's share of the crate's thread-local state. See [`crate::tls`].
 pub(crate) struct ModuleTls {
     /// Outcome of the innermost in-flight [`load_requested_modules`] call:
@@ -243,9 +260,12 @@ unsafe extern "C" fn load_rejected(
     unsafe {
         mozjs::jsapi::JS_SetPendingException(cx, error, ExceptionStackBehavior::Capture);
     }
-    // This return value is `LoadRequestedModules`'s own, so `false` reports the
-    // exception just set.
-    false
+    // The engine returns this value from every load step still on the stack,
+    // including the `FinishLoadingImportedModule` calls of enclosing load
+    // hooks. With `false`, those hooks would return `false`, and the engine
+    // would fail their loads again, which clears the exception just set. So we
+    // return `true` and leave the outcome to `load_requested_modules`.
+    true
 }
 
 /// Load the dependency graph of a compiled module, calling the runtime's
@@ -300,6 +320,11 @@ pub fn load_requested_modules(scope: &Scope<'_>, module_record: Object) -> Resul
 /// loaded `result`'s own imports with [`load_requested_modules`] first, and the
 /// engine then links and evaluates `result` in a promise job.
 ///
+/// For any other `payload`, the engine continues loading the graph inside this
+/// call. If loading one of `result`'s imports fails, this returns `Ok` with the
+/// failure's exception pending, and the enclosing [`load_requested_modules`]
+/// returns it.
+///
 /// # Safety
 ///
 /// Only valid from within a module load hook, with that hook's own arguments.
@@ -320,7 +345,13 @@ pub unsafe fn finish_loading_imported_module(
             is_dynamic_import_payload(scope, payload),
         )
     };
-    ExnThrown::check(ok)
+    // `true` can come with the pending exception of a failed graph, which `ExnThrown::check`
+    // asserts against.
+    if ok {
+        Ok(())
+    } else {
+        Err(ExnThrown)
+    }
 }
 
 /// Whether a load hook's `payload` belongs to a dynamic `import()`, whose

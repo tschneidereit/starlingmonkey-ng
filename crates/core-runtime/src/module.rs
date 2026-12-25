@@ -47,7 +47,7 @@ use js::heap::Trace;
 use js::module::ModuleType;
 use js::module_raw::{transform_str_to_source_text, SetModulePrivate};
 use js::native::{GCHandle, HandleObject, JSNative, JSObject, JSString, JSTracer, Value};
-use js::prelude::{HandleValue, RootScope};
+use js::prelude::{FromJSVal, HandleValue, RootScope};
 use js::{allow_unrooted, Object};
 use oxc_resolver::{ResolveOptions, Resolver};
 use std::cell::RefCell;
@@ -116,6 +116,8 @@ pub trait NativeModule: 'static {
 #[js::must_root]
 struct ModuleEntry {
     module_obj: Heap<js::object::Object>,
+    /// The absolute path of the file the module was compiled from, for a file-backed ES module.
+    path: Option<String>,
 }
 
 /// A runtime's module state, held as a field of [`Runtime`](crate::Runtime).
@@ -148,10 +150,6 @@ fn registry<R>(f: impl FnOnce(&RefCell<HashMap<String, ModuleEntry>>) -> R) -> R
     with_state(|state| f(&state.registry))
 }
 
-fn resolver<R>(f: impl FnOnce(&RefCell<Option<Resolver>>) -> R) -> R {
-    with_state(|state| f(&state.resolver))
-}
-
 fn base_path<R>(f: impl FnOnce(&RefCell<Option<PathBuf>>) -> R) -> R {
     with_state(|state| f(&state.base_path))
 }
@@ -181,13 +179,15 @@ fn compatible_cached_module<'s>(scope: &'s Scope<'_>, specifier: &str) -> Option
     })
 }
 
-/// Hold `module` in the registry under `key`.
-fn cache_module(key: String, module: Object<'_>) {
+/// Hold `module` in the registry under `key`, with the `path` of its file if it is a file-backed
+/// ES module.
+fn cache_module(key: String, module: Object<'_>, path: Option<String>) {
     registry(|reg| {
         reg.borrow_mut().insert(
             key,
             ModuleEntry {
                 module_obj: Heap::from(module),
+                path,
             },
         );
     });
@@ -293,6 +293,14 @@ pub(crate) fn rejection_message(
     ExnThrown::capture(scope).with_context(context)
 }
 
+/// The content of the source file at `path`. Bytes that aren't valid UTF-8 are replaced with
+/// U+FFFD.
+pub(crate) fn read_source_file(path: &Path) -> std::io::Result<String> {
+    let bytes = std::fs::read(path)?;
+    Ok(String::from_utf8(bytes)
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()))
+}
+
 // ============================================================================
 // Module load hook
 // ============================================================================
@@ -345,8 +353,7 @@ unsafe extern "C" fn module_load_hook(
             let message = format!(
                 "Cannot import '{specifier}': only JavaScript and JSON modules are supported"
             );
-            let c_msg = CString::new(message).unwrap_or_else(|_| c"Unsupported module type".into());
-            js::error::report_error_ascii(&scope, &c_msg);
+            throw_load_error(&scope, &message);
             return false;
         }
     };
@@ -366,13 +373,23 @@ unsafe extern "C" fn module_load_hook(
     let module = match cached {
         Some(obj) => obj,
         None => {
-            let base_dir = referrer_base_dir(&scope, referrer);
+            let referrer_path = referrer_path(&scope, referrer);
+            let base_dir = match referrer_path
+                .as_deref()
+                .map(Path::new)
+                .and_then(Path::parent)
+            {
+                Some(parent) if !parent.as_os_str().is_empty() => Some(parent.to_path_buf()),
+                _ => base_path(|bp| bp.borrow().clone()),
+            };
             match resolve_file_module(&scope, &specifier, base_dir, kind) {
                 Ok(obj) => obj,
-                Err(ModuleLoadError::Failed(msg)) => {
-                    let c_msg =
-                        CString::new(msg).unwrap_or_else(|_| c"Module resolution failed".into());
-                    js::error::report_error_ascii(&scope, &c_msg);
+                Err(ModuleLoadError::Resolve(error)) => {
+                    error.throw(&scope, referrer_path.as_deref());
+                    return false;
+                }
+                Err(ModuleLoadError::Failed(message)) => {
+                    throw_load_error(&scope, &message);
                     return false;
                 }
                 // The compile error, with its location, is already pending.
@@ -402,29 +419,253 @@ unsafe extern "C" fn module_load_hook(
     .is_ok()
 }
 
-/// The directory to resolve a relative specifier against: the parent of the
-/// referencing module's path if the referrer carries one in its module
-/// private, the loader's base path otherwise (eval-script entries and native
-/// modules have no path).
-fn referrer_base_dir(
+/// The path of the referencing module, if its module private holds one. The load hook resolves
+/// a relative specifier against its parent directory, or against the loader's base path for a
+/// referrer without a path (eval-script entries and native modules).
+fn referrer_path(
     scope: &Scope<'_>,
     referrer: js::native::RawHandle<*mut js::native::JSScript>,
-) -> Option<PathBuf> {
-    if !referrer.get().is_null() {
-        // SAFETY: `referrer` is the load hook's rooted `referrer` argument.
-        let private =
-            js::module::get_script_private(scope, unsafe { GCHandle::from_raw(referrer) });
-        if private.is_string() {
-            if let Some(path) = jsstring_to_string(scope, private.to_string()) {
-                if let Some(parent) = Path::new(&path).parent() {
-                    if !parent.as_os_str().is_empty() {
-                        return Some(parent.to_path_buf());
-                    }
+) -> Option<String> {
+    if referrer.get().is_null() {
+        return None;
+    }
+    // SAFETY: `referrer` is the load hook's rooted `referrer` argument.
+    let private = js::module::get_script_private(scope, unsafe { GCHandle::from_raw(referrer) });
+    if !private.is_string() {
+        return None;
+    }
+    jsstring_to_string(scope, private.to_string())
+}
+
+/// Resolve `specifier` to the path of a file with `oxc_resolver`, relative to `base_dir`.
+fn resolve_path(specifier: &str, base_dir: Option<PathBuf>) -> Result<PathBuf, ResolveError> {
+    let mut base_dir = base_dir.ok_or_else(|| ResolveError {
+        kind: ResolveErrorKind::NotFound,
+        message: format!("Cannot find module '{specifier}': no base path is configured"),
+    })?;
+    // `oxc_resolver` converts `file:` URLs to paths only when it isn't compiled for wasm32.
+    let mut target = std::borrow::Cow::Borrowed(specifier);
+    if specifier.starts_with("file:") {
+        let file_path = url::Url::parse(specifier)
+            .ok()
+            .and_then(|url| url.to_file_path().ok())
+            .ok_or_else(|| ResolveError {
+                kind: ResolveErrorKind::Other,
+                message: format!("Cannot resolve module '{specifier}': invalid file URL"),
+            })?;
+        if let Some(path) = file_path.to_str() {
+            // The resolver ends a specifier at a `?`, but not the directory it resolves from.
+            match path.rsplit_once('/').filter(|_| path.contains('?')) {
+                Some((_, name)) if name.contains('?') => {
+                    return Err(ResolveError {
+                        kind: ResolveErrorKind::NotFound,
+                        message: format!("Cannot find module '{specifier}'"),
+                    });
                 }
+                Some((dir, name)) => {
+                    base_dir = PathBuf::from(dir);
+                    target = format!("./{name}").into();
+                }
+                None => target = path.to_string().into(),
             }
         }
     }
-    base_path(|bp| bp.borrow().clone())
+    with_state(|state| {
+        let resolver = state.resolver.borrow();
+        resolver
+            .as_ref()
+            .expect("resolver not initialized — call init_module_loader first")
+            .resolve(&base_dir, &target)
+            .map(|resolution| resolution.path().to_path_buf())
+            .map_err(|error| ResolveError::from_resolver(specifier, error))
+    })
+}
+
+/// Why resolving a module specifier failed.
+struct ResolveError {
+    kind: ResolveErrorKind,
+    /// The message of the error, without the referrer an `import`'s error names.
+    message: String,
+}
+
+/// The kinds of [`ResolveError`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResolveErrorKind {
+    /// No file or package matches the specifier.
+    NotFound,
+    /// The `exports` of the package the specifier names defines no entry for its subpath.
+    PackagePathNotExported,
+    /// Any other failure, such as an invalid `package.json`.
+    Other,
+}
+
+impl ResolveError {
+    /// The failure `error` of `oxc_resolver` to resolve `specifier`.
+    fn from_resolver(specifier: &str, error: oxc_resolver::ResolveError) -> Self {
+        use oxc_resolver::ResolveError as Failure;
+        match error {
+            Failure::NotFound(_) | Failure::MatchedAliasNotFound(..) => ResolveError {
+                kind: ResolveErrorKind::NotFound,
+                message: format!("Cannot find module '{specifier}'"),
+            },
+            Failure::PackagePathNotExported {
+                subpath,
+                package_json_path,
+                ..
+            } => ResolveError {
+                kind: ResolveErrorKind::PackagePathNotExported,
+                message: format!(
+                    "Package subpath '{subpath}' is not defined by \"exports\" in {}",
+                    package_json_path.display()
+                ),
+            },
+            error => ResolveError {
+                kind: ResolveErrorKind::Other,
+                message: format!("Cannot resolve module '{specifier}': {error}"),
+            },
+        }
+    }
+
+    /// Throw the error of an `import` that failed this way, from the module at `referrer` if it
+    /// has a path. The message of a `NotFound` or `PackagePathNotExported` failure names the
+    /// referrer.
+    fn throw(self, scope: &Scope<'_>, referrer: Option<&str>) -> ExnThrown {
+        let mut message = self.message;
+        if let (
+            ResolveErrorKind::NotFound | ResolveErrorKind::PackagePathNotExported,
+            Some(referrer),
+        ) = (self.kind, referrer)
+        {
+            message = format!("{message} imported from {referrer}");
+        }
+        throw_load_error(scope, &message)
+    }
+}
+
+/// Throw a new `Error` with `message`, which can have any characters.
+fn throw_load_error(scope: &Scope<'_>, message: &str) -> ExnThrown {
+    match js::error::new_error(scope, js::error::JSExnType::JSEXN_ERR, message) {
+        Ok(error) => js::exception::throw_value(scope, error),
+        Err(thrown) => thrown,
+    }
+}
+
+/// The absolute path of the file a file-backed module was compiled from, from the module registry.
+/// `None` for a module without a file.
+///
+/// The module's script holds the path too, but the engine drops the script once the module has
+/// evaluated.
+fn module_file(scope: &Scope<'_>, module: Object<'_>) -> Option<String> {
+    registry(|reg| {
+        let reg = reg.borrow();
+        let entry = reg.values().find(|entry| {
+            entry.path.is_some() && entry.module_obj.get(scope).as_raw() == module.as_raw()
+        })?;
+        entry.path.clone()
+    })
+}
+
+/// The `file:` URL of the absolute `path`.
+fn file_url(path: &str) -> String {
+    url::Url::from_file_path(path)
+        .map(String::from)
+        .unwrap_or_else(|()| format!("file://{path}"))
+}
+
+/// The module metadata hook, which populates `import.meta`.
+///
+/// A file-backed module gets `url` (its `file:` URL), `filename`, `dirname`, `resolve` and
+/// `main`. Other modules get `resolve`, resolving against the loader's base path, and `main`.
+/// `main` is `true` for the entry module.
+unsafe extern "C" fn module_metadata_hook(
+    cx: *mut js::native::RawJSContext,
+    module_record: js::native::RawHandle<*mut JSObject>,
+    meta_object: js::native::RawHandle<*mut JSObject>,
+) -> bool {
+    // SAFETY: SpiderMonkey calls the hook with a valid context, with the module's realm entered.
+    let scope = unsafe { RootScope::from_current_realm(cx) };
+    // SAFETY: SpiderMonkey passes the hook rooted handles.
+    let (module, meta) = unsafe {
+        (
+            Object::from_handle(GCHandle::from_raw(module_record)),
+            Object::from_handle(GCHandle::from_raw(meta_object)),
+        )
+    };
+    let (Some(module), Some(meta)) = (module, meta) else {
+        return false;
+    };
+    populate_import_meta(&scope, module, meta).is_ok()
+}
+
+/// The body of [`module_metadata_hook`].
+fn populate_import_meta(
+    scope: &Scope<'_>,
+    module: Object<'_>,
+    meta: Object<'_>,
+) -> Result<(), ExnThrown> {
+    let path = module_file(scope, module);
+    if let Some(path) = &path {
+        let dirname = Path::new(path)
+            .parent()
+            .map(|dir| dir.to_string_lossy().into_owned());
+        meta.set_property(scope, c"url", file_url(path).as_str())?;
+        meta.set_property(scope, c"filename", path.as_str())?;
+        if let Some(dirname) = dirname {
+            meta.set_property(scope, c"dirname", dirname.as_str())?;
+        }
+    }
+
+    let resolve =
+        js::Function::new_callback(scope, c"resolve", 1, import_meta_resolve, path.as_deref())?;
+    meta.set_property(scope, c"resolve", resolve)?;
+
+    let is_main = with_state(|state| state.entry.borrow().clone())
+        .and_then(|key| cached_module(scope, &key))
+        .is_some_and(|entry: Object<'_>| entry.as_raw() == module.as_raw());
+    meta.set_property(scope, c"main", is_main)?;
+    Ok(())
+}
+
+/// `import.meta.resolve(specifier)`: the `file:` URL of the file `specifier` resolves to from the
+/// module whose path is `payload` (`undefined` for a module without one).
+///
+/// Resolution is synchronous and does not load the module.
+fn import_meta_resolve(
+    scope: &Scope<'_>,
+    args: js::function::CallbackArgs<'_>,
+    payload: HandleValue,
+) -> Result<Value, ExnThrown> {
+    let specifier = String::from_jsval(scope, args.get(0), ()).map_err(|e| e.throw(scope))?;
+    let referrer = payload
+        .is_string()
+        .then(|| jsstring_to_string(scope, payload.to_string()))
+        .flatten();
+    let base_dir = match &referrer {
+        Some(path) => Path::new(path).parent().map(Path::to_path_buf),
+        None => base_path(|bp| bp.borrow().clone()),
+    };
+    match resolve_path(&specifier, base_dir.clone()) {
+        Ok(path) => file_url(&path.to_string_lossy()).to_jsval_raw_throwing(scope),
+        // A relative or absolute specifier resolves to its path whether a file exists there.
+        Err(error) if error.kind == ResolveErrorKind::NotFound && is_path_specifier(&specifier) => {
+            let base_dir = base_dir.unwrap_or_default();
+            url::Url::from_directory_path(&base_dir)
+                .ok()
+                .and_then(|base| base.join(&specifier).ok())
+                .map(String::from)
+                .unwrap_or_else(|| {
+                    let path = lexically_normalize(base_dir.join(&specifier));
+                    file_url(&path.to_string_lossy())
+                })
+                .to_jsval_raw_throwing(scope)
+        }
+        Err(error) => Err(error.throw(scope, referrer.as_deref())),
+    }
+}
+
+/// Whether `specifier` is a relative or absolute path: it starts with `/`, `./` or `../`.
+fn is_path_specifier(specifier: &str) -> bool {
+    specifier.starts_with('/') || specifier.starts_with("./") || specifier.starts_with("../")
 }
 
 /// The kinds of module the loader compiles from a file.
@@ -445,31 +686,7 @@ fn resolve_file_module<'r>(
     base_dir: Option<PathBuf>,
     kind: ModuleKind,
 ) -> Result<Object<'r>, ModuleLoadError> {
-    let base_dir = base_dir
-        .ok_or_else(|| format!("Module '{}' not found (no base path configured)", specifier))?;
-    // `oxc_resolver` converts `file:` URLs to paths only when it isn't compiled for wasm32.
-    let file_path;
-    let target = if specifier.starts_with("file:") {
-        file_path = url::Url::parse(specifier)
-            .ok()
-            .and_then(|url| url.to_file_path().ok())
-            .ok_or_else(|| format!("Cannot resolve module '{specifier}': invalid file URL"))?;
-        file_path.to_str().unwrap_or(specifier)
-    } else {
-        specifier
-    };
-
-    // Resolve using oxc_resolver
-    let resolved_path = resolver(|r| {
-        let borrow = r.borrow();
-        let resolver = borrow
-            .as_ref()
-            .expect("resolver not initialized — call init_module_loader first");
-        resolver
-            .resolve(&base_dir, target)
-            .map(|res| res.path().to_path_buf())
-            .map_err(|e| format!("Cannot resolve module '{}': {}", specifier, e))
-    })?;
+    let resolved_path = resolve_path(specifier, base_dir)?;
 
     // Key the cache by the canonicalized path, so the same file reached via
     // different specifiers, lexically different paths, or symlinks is one
@@ -507,7 +724,7 @@ fn resolve_file_module<'r>(
     }
 
     // Read source from disk
-    let source = std::fs::read_to_string(&canonical_path)
+    let source = read_source_file(&canonical_path)
         .map_err(|e| format!("Failed to read '{}': {}", canonical_path.display(), e))?;
 
     // Compile (but do NOT link or evaluate — SpiderMonkey handles that)
@@ -538,7 +755,8 @@ fn resolve_file_module<'r>(
         }
     };
 
-    cache_module(cache_key, module);
+    let path = (kind == ModuleKind::JavaScript).then_some(canonical_key);
+    cache_module(cache_key, module, path);
 
     Ok(module)
 }
@@ -563,7 +781,7 @@ pub fn register_entry_module(
     let path_str = js::JSString::from_str(scope, &key).map_err(|_| ExnThrown)?;
     // SAFETY: `module` is a rooted module object, and `path_str` is rooted.
     unsafe { SetModulePrivate(module.as_raw(), &path_str.as_value()) };
-    cache_module(key.clone(), module);
+    cache_module(key.clone(), module, Some(key.clone()));
     with_state(|state| *state.entry.borrow_mut() = Some(key));
     Ok(())
 }
@@ -573,7 +791,7 @@ pub fn register_entry_module(
 /// under canonical absolute paths, so only an import whose specifier is `name`
 /// verbatim gets `module`.
 fn record_entry_module(module: Object<'_>, name: &str) {
-    cache_module(name.to_string(), module);
+    cache_module(name.to_string(), module, None);
     with_state(|state| *state.entry.borrow_mut() = Some(name.to_string()));
 }
 
@@ -590,7 +808,9 @@ pub fn entry_namespace<'s>(scope: &'s Scope<'_>) -> Option<Object<'s>> {
 
 /// Why [`resolve_file_module`] could not produce a module.
 enum ModuleLoadError {
-    /// Resolving or reading the module failed. The message describes why.
+    /// Resolving the specifier failed.
+    Resolve(ResolveError),
+    /// Reading or registering the module failed. The message describes why.
     Failed(String),
     /// Compiling the module threw, and its exception is pending.
     CompileThrew,
@@ -599,6 +819,12 @@ enum ModuleLoadError {
 impl From<String> for ModuleLoadError {
     fn from(message: String) -> Self {
         ModuleLoadError::Failed(message)
+    }
+}
+
+impl From<ResolveError> for ModuleLoadError {
+    fn from(error: ResolveError) -> Self {
+        ModuleLoadError::Resolve(error)
     }
 }
 
@@ -636,9 +862,13 @@ fn jsstring_to_string(scope: &Scope<'_>, s: *mut JSString) -> Option<String> {
 // Public API
 // ============================================================================
 
-/// Install the module load hook and configure the filesystem resolver.
+/// The runtime's key in the [WinterTC runtime keys](https://runtime-keys.proposal.wintertc.org/)
+/// sense: the first `package.json` `exports`/`imports` condition module resolution matches.
+const RUNTIME_KEY: &str = "starlingmonkey";
+
+/// Install the module load and metadata hooks and configure the filesystem resolver.
 ///
-/// The load hook is installed on `rt`, and `base` is the directory import
+/// The hooks are installed on `rt`, and `base` is the directory import
 /// specifiers resolve from (typically the directory holding the entry script).
 ///
 /// This must be called once before any modules are registered or imported.
@@ -646,12 +876,16 @@ pub fn init_module_loader(rt: &crate::Runtime, base: PathBuf) {
     let state = &rt.modules;
     *state.base_path.borrow_mut() = Some(base);
 
-    // SAFETY: `rt` owns the `JSRuntime` the hook is installed on, so it is valid
-    // and outlives the hook.
-    unsafe { js::module::set_module_load_hook(rt.rt(), Some(module_load_hook)) };
+    // SAFETY: `rt` owns the `JSRuntime` the hooks are installed on, so it is valid
+    // and outlives them.
+    unsafe {
+        js::module::set_module_load_hook(rt.rt(), Some(module_load_hook));
+        js::module::set_module_metadata_hook(rt.rt(), Some(module_metadata_hook));
+    }
 
     *state.resolver.borrow_mut() = Some(Resolver::new(ResolveOptions {
         extensions: vec![".js".into(), ".mjs".into(), ".json".into()],
+        condition_names: vec![RUNTIME_KEY.into(), "import".into(), "module-sync".into()],
         ..ResolveOptions::default()
     }));
 }
@@ -720,7 +954,7 @@ pub fn register_module<T: NativeModule>(scope: &Scope<'_>) -> bool {
     // `export var` source has no imports to resolve.
 
     // 3. Store in registry before loading (load hook must find it)
-    cache_module(T::NAME.to_string(), module);
+    cache_module(T::NAME.to_string(), module, None);
 
     // 4.-6. Link, evaluate, and populate the environment. On any failure,
     // remove the registry entry again so a later import of the module fails
@@ -806,9 +1040,10 @@ fn link_evaluate_and_get_env<'s>(scope: &'s Scope<'_>, module: Object<'_>) -> Op
 /// keyed by the interface's WIT specifier (e.g. `"test:iface/x@0.2.0"`), with
 /// the import functions and resource classes as exports.
 ///
-/// Each `(name, value)` pair becomes an `export var <name>` binding initialized
-/// to `value`. The module is registered under the owned `name` string, so the
-/// load hook resolves an exact-match `import ... from "<name>"`.
+/// Each `(name, value)` pair becomes an export named `name`, which can be any
+/// string without lone surrogates, including `default`, initialized to `value`.
+/// The module is registered under the owned `name` string, so the load hook
+/// resolves an exact-match `import ... from "<name>"`.
 ///
 /// On any failure the half-registered entry is removed again, matching
 /// [`register_module`]: a later import then fails to resolve rather than finding
@@ -822,13 +1057,15 @@ pub fn register_synthetic_module(
     name: &str,
     exports: &[(&str, HandleValue)],
 ) -> Result<(), ExnThrown> {
-    // 1. Generate JS module source: `export var name1; export var name2; ...`.
-    // The bindings start out `undefined`; step 6 below assigns each its value.
+    // 1. Generate JS module source: one `var` binding per export, exported under the export's
+    // name, which can be any string. The bindings start out `undefined`, and step 6 below assigns
+    // each its value.
     let mut source = String::new();
-    for (export_name, _) in exports {
-        source.push_str("export var ");
-        source.push_str(export_name);
-        source.push_str(";\n");
+    for (index, (export_name, _)) in exports.iter().enumerate() {
+        let quoted = quote_export_name(export_name);
+        source.push_str(&format!(
+            "var __e{index}; export {{ __e{index} as {quoted} }};\n"
+        ));
     }
 
     // 2. Compile the module.
@@ -842,7 +1079,7 @@ pub fn register_synthetic_module(
 
     // 3. Store in the registry under the owned specifier before linking, so the
     //    load hook finds it.
-    cache_module(name.to_string(), module);
+    cache_module(name.to_string(), module, None);
 
     // 4.-6. Link, evaluate, and populate the environment with the export values.
     // On any failure, remove the registry entry again.
@@ -855,6 +1092,26 @@ pub fn register_synthetic_module(
     result
 }
 
+/// `name` as a string literal for an `export { x as "name" }` clause.
+fn quote_export_name(name: &str) -> String {
+    let mut quoted = String::with_capacity(name.len() + 2);
+    quoted.push('"');
+    for c in name.chars() {
+        match c {
+            '"' => quoted.push_str("\\\""),
+            '\\' => quoted.push_str("\\\\"),
+            '\n' => quoted.push_str("\\n"),
+            '\r' => quoted.push_str("\\r"),
+            '\u{2028}' => quoted.push_str("\\u2028"),
+            '\u{2029}' => quoted.push_str("\\u2029"),
+            c if (c as u32) < 0x20 => quoted.push_str(&format!("\\u{:04x}", c as u32)),
+            c => quoted.push(c),
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
 /// Steps 4.-6. of [`register_synthetic_module`]: link and evaluate the compiled
 /// module, then assign each export binding its provided value.
 fn link_evaluate_and_populate_values(
@@ -864,9 +1121,9 @@ fn link_evaluate_and_populate_values(
 ) -> Result<(), ExnThrown> {
     let env = link_evaluate_and_get_env(scope, module).ok_or(ExnThrown)?;
 
-    for (export_name, value) in exports {
-        let c_name = CString::new(*export_name).map_err(|_| ExnThrown)?;
-        env.set_property_by_name(scope, &c_name, *value)?;
+    for (index, (_, value)) in exports.iter().enumerate() {
+        let binding = CString::new(format!("__e{index}")).map_err(|_| ExnThrown)?;
+        env.set_property_by_name(scope, &binding, *value)?;
     }
     Ok(())
 }
@@ -1353,25 +1610,33 @@ mod tests {
         }
     }
 
+    /// The refusal names the file, whose path can have any characters.
     #[test]
     fn json_file_imported_as_javascript_is_refused() {
         let dir = test_tempdir();
         std::fs::write(dir.path().join("data.json"), r#"{ "n": 7 }"#).unwrap();
+        std::fs::create_dir(dir.path().join("100%é")).unwrap();
+        std::fs::write(dir.path().join("100%é/data.json"), r#"{ "n": 7 }"#).unwrap();
 
         let rt = test_runtime();
         rt.reset_module_loader(dir.path().to_path_buf());
         let scope = rt.default_global();
-        unsafe {
-            let result = evaluate_module(&scope, r#"import data from "./data.json";"#, "entry.mjs");
-            assert!(
-                result.is_err(),
-                "a JSON file imported as JavaScript must be refused"
-            );
-            let message = ExnThrown::capture(&scope).message.unwrap_or_default();
-            assert!(message.contains(r#"with { type: "json" }"#), "{message}");
+        for specifier in ["./data.json", "./100%é/data.json"] {
+            unsafe {
+                let source = format!(r#"import data from "{specifier}";"#);
+                let result = evaluate_module(&scope, &source, "entry.mjs");
+                assert!(
+                    result.is_err(),
+                    "a JSON file imported as JavaScript must be refused"
+                );
+                let message = ExnThrown::capture(&scope).message.unwrap_or_default();
+                assert!(message.contains(r#"with { type: "json" }"#), "{message}");
+                assert!(message.contains(specifier), "{message}");
+            }
         }
     }
 
+    /// The refusal names the specifier, which can have any characters.
     #[test]
     fn unsupported_module_type_is_refused() {
         let dir = test_tempdir();
@@ -1380,18 +1645,18 @@ mod tests {
         let rt = test_runtime();
         rt.reset_module_loader(dir.path().to_path_buf());
         let scope = rt.default_global();
-        unsafe {
-            let result = evaluate_module(
-                &scope,
-                r#"import style from "./style.css" with { type: "css" };"#,
-                "entry.mjs",
-            );
-            assert!(result.is_err(), "a CSS module import must be refused");
-            let message = ExnThrown::capture(&scope).message.unwrap_or_default();
-            assert!(
-                message.contains("only JavaScript and JSON modules are supported"),
-                "{message}"
-            );
+        for specifier in ["./style.css", "100%", "é中"] {
+            unsafe {
+                let source = format!(r#"import style from "{specifier}" with {{ type: "css" }};"#);
+                let result = evaluate_module(&scope, &source, "entry.mjs");
+                assert!(result.is_err(), "a CSS module import must be refused");
+                let message = ExnThrown::capture(&scope).message.unwrap_or_default();
+                assert!(
+                    message.contains("only JavaScript and JSON modules are supported"),
+                    "{message}"
+                );
+                assert!(message.contains(specifier), "{message}");
+            }
         }
     }
 
@@ -1469,6 +1734,8 @@ mod tests {
     fn dynamic_imports_of_missing_modules_and_dependencies_reject() {
         let dir = test_tempdir();
         std::fs::write(dir.path().join("present.js"), "import './absent.js';\n").unwrap();
+        std::fs::write(dir.path().join("middle.js"), "import './absent.js';\n").unwrap();
+        std::fs::write(dir.path().join("outer.js"), "import './middle.js';\n").unwrap();
 
         let rt = test_runtime();
         rt.reset_module_loader(dir.path().to_path_buf());
@@ -1479,15 +1746,154 @@ mod tests {
                 r#"
                     import("./missing.js").catch((e) => { globalThis._missing = e.message; });
                     import("./present.js").catch((e) => { globalThis._dependency = e.message; });
+                    import("./outer.js").catch((e) => { globalThis._nested = e.message; });
                 "#,
                 "entry.mjs",
             );
             assert!(result.is_ok(), "module evaluation failed");
             crate::event_loop::run_microtasks(&scope);
             assert!(read_global_string(&scope, "globalThis._missing")
-                .contains("Cannot resolve module './missing.js'"));
+                .contains("Cannot find module './missing.js'"));
             assert!(read_global_string(&scope, "globalThis._dependency")
-                .contains("Cannot resolve module './absent.js'"));
+                .contains("Cannot find module './absent.js'"));
+            assert!(read_global_string(&scope, "globalThis._nested")
+                .contains("Cannot find module './absent.js'"));
         }
+    }
+
+    /// Package `exports` conditions match in the package's object order: the runtime key wins
+    /// where it comes first, and a condition the runtime doesn't have is skipped.
+    #[test]
+    fn exports_conditions_match_in_object_order() {
+        let dir = test_tempdir();
+        for (name, exports) in [
+            (
+                "conds",
+                r#"{"browser": "./browser.js", "import": "./import.js", "default": "./default.js"}"#,
+            ),
+            (
+                "keyed",
+                r#"{"starlingmonkey": "./sm.js", "import": "./import.js", "default": "./default.js"}"#,
+            ),
+        ] {
+            let pkg = dir.path().join("node_modules").join(name);
+            std::fs::create_dir_all(&pkg).unwrap();
+            std::fs::write(
+                pkg.join("package.json"),
+                format!(r#"{{"exports": {exports}}}"#),
+            )
+            .unwrap();
+            for file in ["browser", "import", "default", "sm"] {
+                std::fs::write(
+                    pkg.join(format!("{file}.js")),
+                    format!("export default '{file}';\n"),
+                )
+                .unwrap();
+            }
+        }
+
+        let rt = test_runtime();
+        rt.reset_module_loader(dir.path().to_path_buf());
+        let scope = rt.default_global();
+        unsafe {
+            evaluate_module(
+                &scope,
+                "import a from 'conds'; import b from 'keyed'; globalThis._picked = `${a} ${b}`;",
+                "entry.mjs",
+            )
+            .expect("module evaluation failed");
+        }
+        assert_eq!(
+            read_global_string(&scope, "globalThis._picked"),
+            "import sm"
+        );
+    }
+
+    /// A file-backed module's `import.meta` has its `file:` URL, path and directory, `main` is
+    /// `true` only for the entry module, and `resolve` resolves relative to the module without
+    /// loading anything.
+    #[test]
+    fn import_meta_describes_the_module() {
+        let dir = test_tempdir();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("target.js"), "throw new Error('loaded');\n").unwrap();
+        std::fs::write(
+            sub.join("meta.js"),
+            "globalThis._meta = { ...import.meta, resolved: import.meta.resolve('./target.js') };\n",
+        )
+        .unwrap();
+        let entry = dir.path().join("entry.mjs");
+
+        let rt = test_runtime();
+        rt.reset_module_loader(dir.path().to_path_buf());
+        let scope = rt.default_global();
+        unsafe {
+            evaluate_module(
+                &scope,
+                "import './sub/meta.js';\n\
+                 globalThis._entryMain = import.meta.main;\n\
+                 globalThis._missing = import.meta.resolve('./missing.js');\n\
+                 try { import.meta.resolve('missing-package'); } catch (e) { globalThis._error = e.message; }",
+                entry.to_str().unwrap(),
+            )
+            .expect("module evaluation failed");
+        }
+
+        let canonical_sub = std::fs::canonicalize(&sub).unwrap();
+        let meta_path = canonical_sub.join("meta.js");
+        let url_of = |path: &Path| url::Url::from_file_path(path).unwrap().to_string();
+        assert_eq!(read_global_string(&scope, "_meta.url"), url_of(&meta_path));
+        assert_eq!(
+            read_global_string(&scope, "_meta.filename"),
+            meta_path.to_str().unwrap()
+        );
+        assert_eq!(
+            read_global_string(&scope, "_meta.dirname"),
+            canonical_sub.to_str().unwrap()
+        );
+        assert_eq!(
+            read_global_string(&scope, "_meta.resolved"),
+            url_of(&canonical_sub.join("target.js"))
+        );
+        assert_eq!(
+            read_global_string(&scope, "`${_meta.main} ${_entryMain}`"),
+            "false true"
+        );
+        assert_eq!(
+            read_global_string(&scope, "_error"),
+            format!(
+                "Cannot find module 'missing-package' imported from {}",
+                entry.display()
+            )
+        );
+        assert!(read_global_string(&scope, "_missing").ends_with("/missing.js"));
+    }
+
+    /// The exports of a synthetic module can have any name, including `default`, reserved words and
+    /// names that aren't identifiers.
+    #[test]
+    fn synthetic_module_exports_can_have_any_name() {
+        let rt = test_runtime();
+        let scope = rt.default_global();
+        let one = scope.root_value(js::value::from_i32(1));
+        let two = scope.root_value(js::value::from_i32(2));
+        let three = scope.root_value(js::value::from_i32(3));
+        register_synthetic_module(
+            &scope,
+            "test:names",
+            &[("default", one), ("delete", two), ("a \"b\"\n", three)],
+        )
+        .expect("registering the module failed");
+        unsafe {
+            evaluate_module(
+                &scope,
+                r#"import a, { delete as b, "a \"b\"\n" as c } from "test:names";
+                   globalThis._names = `${a} ${b} ${c}`;"#,
+                "entry.mjs",
+            )
+            .expect("module evaluation failed");
+        }
+        assert_eq!(read_global_string(&scope, "globalThis._names"), "1 2 3");
     }
 }

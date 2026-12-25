@@ -70,8 +70,8 @@ pub fn content_script(config: &config::RuntimeConfig) -> Result<(String, String)
         return Ok((eval.clone(), "<eval>".to_string()));
     }
     let path = &config.script_path;
-    let source =
-        std::fs::read_to_string(path).map_err(|e| format!("Error reading script '{path}': {e}"))?;
+    let source = module::read_source_file(std::path::Path::new(path))
+        .map_err(|e| format!("Error reading script '{path}': {e}"))?;
     Ok((source, path.clone()))
 }
 

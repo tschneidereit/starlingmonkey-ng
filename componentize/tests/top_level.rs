@@ -107,7 +107,7 @@ async fn missing_relative_import_fails_componentization() {
             .expect_err("a guest importing a missing module must not componentize");
     let message = format!("{err:#}");
     assert!(
-        message.contains("Cannot resolve module './lib/missing.js'"),
+        message.contains("Cannot find module './lib/missing.js'"),
         "{message}"
     );
 }
