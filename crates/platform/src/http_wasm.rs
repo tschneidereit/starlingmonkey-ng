@@ -224,7 +224,8 @@ impl UrlParts {
 ///
 /// An in-memory body has a known length: it is advertised with a `Content-Length` (as a
 /// non-streaming client would) so the peer frames it correctly. A streamed body of unknown length
-/// is sent without one.
+/// is sent without one. A request without a body gets a `Content-Length` of 0, because hosts
+/// send it chunked otherwise. `GET`, `HEAD` and `CONNECT` requests don't need it.
 ///
 /// [`isomorphic_encode`]: crate::http::isomorphic_encode
 pub(crate) fn request_header_entries(request: &Request) -> Vec<(String, Vec<u8>)> {
@@ -233,15 +234,21 @@ pub(crate) fn request_header_entries(request: &Request) -> Vec<(String, Vec<u8>)
         .iter()
         .map(|(name, value)| (name.clone(), crate::http::isomorphic_encode(value)))
         .collect();
-    if let OutgoingBody::Bytes(bytes) = &request.body {
-        if !bytes.is_empty()
-            && !entries
-                .iter()
-                .any(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+    let length = match &request.body {
+        OutgoingBody::Bytes(bytes) if !bytes.is_empty() => Some(bytes.len()),
+        OutgoingBody::Bytes(_) | OutgoingBody::Consumed => {
+            (!matches!(request.method.as_str(), "GET" | "HEAD" | "CONNECT")).then_some(0)
+        }
+        _ => None,
+    };
+    if let Some(length) = length {
+        if !entries
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("content-length"))
         {
             entries.push((
                 "Content-Length".to_string(),
-                bytes.len().to_string().into_bytes(),
+                length.to_string().into_bytes(),
             ));
         }
     }

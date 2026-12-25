@@ -17,7 +17,7 @@ use serve_test_support as common;
 
 use common::read_until_eof;
 use common::wasm_serve::{Ready, Serve, WasmServer};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::panic::AssertUnwindSafe;
 use std::time::Duration;
@@ -1479,6 +1479,58 @@ fn serve_proxies_via_fetch() {
     let b = spawn_request(server.port(), "/b");
     assert!(a.join().unwrap().contains("UPSTREAM-BODY"));
     assert!(b.join().unwrap().contains("UPSTREAM-BODY"));
+}
+
+/// A host can't tell that a request has no body, and sends it chunked unless it has a
+/// `Content-Length`. Servers can reject a chunked `DELETE`, or take the last chunk for another
+/// request.
+#[test]
+fn requests_without_a_body_are_not_sent_chunked() {
+    let (listener, upstream) = common::bind_local();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut head = Vec::new();
+            let mut byte = [0];
+            while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).is_ok_and(|n| n > 0) {
+                head.push(byte[0]);
+            }
+            let framing: Vec<String> = String::from_utf8_lossy(&head)
+                .to_lowercase()
+                .lines()
+                .filter(|line| {
+                    line.starts_with("content-length") || line.starts_with("transfer-encoding")
+                })
+                .map(str::to_string)
+                .collect();
+            let body = framing.join(", ");
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len(),
+            );
+        }
+    });
+    let Some(server) = Serve::new()
+        .script(&format!(
+            r#"addEventListener('fetch', (event) => {{
+                const method = new URL(event.request.url).pathname.slice(1);
+                event.respondWith(fetch('http://127.0.0.1:{upstream}/', {{ method }})
+                    .then((response) => response.text())
+                    .then((text) => new Response(`${{method}} [${{text}}]`)));
+            }});"#
+        ))
+        .ready(Ready::Listening)
+        .start()
+    else {
+        return;
+    };
+    assert_eq!(server.request("GET", "/GET", ""), "GET []");
+    for method in ["DELETE", "OPTIONS", "PATCH", "POST", "PUT", "CUSTOM"] {
+        assert_eq!(
+            server.request("GET", &format!("/{method}"), ""),
+            format!("{method} [content-length: 0]")
+        );
+    }
 }
 
 /// On WASIp3, a proxied response body is out of `--response-body-timeout`'s reach: the handler
