@@ -93,39 +93,72 @@ fn a_host_that_retires_instances_gives_each_request_a_fresh_global() {
     );
 }
 
-/// A `setInterval` in a shared-global script is background work the script expects to keep running
-/// — a cache refresh, a metrics flush — so the content script's own event loop has to go on being
-/// driven between requests, as it is on the native server
-/// (`a_repeating_timer_keeps_running_between_requests`).
+/// A script whose top level starts an interval. `/ticks` responds with how often it ran, `/wait` does so
+/// after 200 ms, and `/extend` responds at once and has `waitUntil` work for 400 ms.
+const TOP_LEVEL_INTERVAL: &str = r#"globalThis.ticks = 0;
+setInterval(() => { globalThis.ticks += 1; }, 20);
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+addEventListener('fetch', (event) => {
+    const { pathname } = new URL(event.request.url);
+    const respond = () => new Response(String(globalThis.ticks));
+    if (pathname === '/extend') event.waitUntil(wait(400));
+    event.respondWith(pathname === '/wait' ? wait(200).then(respond) : respond());
+});"#;
+
+/// The timers a script's top level leaves behind run while a request or `waitUntil` work keeps the
+/// instance alive, and not between requests.
 #[test]
-fn a_repeating_timer_keeps_running_between_requests() {
+fn top_level_timers_run_while_something_else_keeps_the_instance() {
     if common::wasm_serve::needs_wasip3() {
         return;
     }
-    const TICKER: &str = r#"globalThis.ticks = 0;
-    setInterval(() => { globalThis.ticks += 1; }, 20);
-    addEventListener('fetch', (event) => {
-        event.respondWith(new Response('ticks=' + globalThis.ticks));
-    });"#;
-    let Some(server) = Serve::new().reusing_one_instance().script(TICKER).start() else {
+    let Some(server) = Serve::new()
+        .reusing_one_instance()
+        .script(TOP_LEVEL_INTERVAL)
+        .ready(Ready::Listening)
+        .start()
+    else {
         return;
     };
-
-    let ticks = |server: &common::wasm_serve::WasmServer| -> u32 {
-        let body = server.get("/");
-        body.strip_prefix("ticks=")
-            .and_then(|n| n.parse().ok())
-            .unwrap_or_else(|| panic!("a tick count, got {body:?}"))
+    let ticks = |path: &str| -> u32 {
+        let body = server.get(path);
+        body.parse()
+            .unwrap_or_else(|_| panic!("a tick count, got {body:?}"))
     };
+    let idle = || std::thread::sleep(Duration::from_millis(400));
 
-    let first = ticks(&server);
-    // Idle time with no requests at all: the interval has to fire on its own.
-    std::thread::sleep(Duration::from_millis(200));
-    let second = ticks(&server);
-    assert!(
-        second > first,
-        "the interval must fire while the instance idles (went {first} -> {second})"
-    );
+    let first = ticks("/ticks");
+    idle();
+    let second = ticks("/ticks");
+    assert!(second < first + 5, "idle: {first} -> {second}");
+    let third = ticks("/wait");
+    assert!(third > second + 4, "during a request: {second} -> {third}");
+    ticks("/extend");
+    idle();
+    let fourth = ticks("/ticks");
+    assert!(fourth > third + 9, "`waitUntil`: {third} -> {fourth}");
+}
+
+/// The host can drop an idle instance whose top level started an interval. If intervals kept
+/// instances, a server with one would use up the host's memory.
+#[test]
+fn a_top_level_interval_does_not_keep_an_instance() {
+    if common::wasm_serve::needs_wasip3() {
+        return;
+    }
+    let Some(server) = Serve::new()
+        .wasmtime_flags(["--idle-instance-timeout", "1s"])
+        .script(TOP_LEVEL_INTERVAL)
+        .ready(Ready::Listening)
+        .start()
+    else {
+        return;
+    };
+    let ran: u32 = server.get("/wait").parse().expect("a tick count");
+    assert!(ran > 4, "{ran}");
+    std::thread::sleep(Duration::from_secs(3));
+    let fresh: u32 = server.get("/ticks").parse().expect("a tick count");
+    assert!(fresh < 5, "the instance was kept: {fresh}");
 }
 
 /// A content script that leaves a `fetch` in flight when evaluation ends — here to an upstream that

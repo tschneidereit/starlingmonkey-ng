@@ -855,6 +855,23 @@ impl EventLoop {
         self.shared.tasks.borrow().entries.len()
     }
 
+    /// Whether the loop has nothing to do until a timer is due: it has no interest, no futures and no
+    /// tasks other than timers that aren't due yet.
+    pub fn only_waits_for_timers(&self) -> bool {
+        let tasks = self.shared.tasks.borrow();
+        !self.has_interest()
+            && !self.has_pending_sends()
+            && !js::promise::has_pending_futures(self.loop_id)
+            && tasks.ready.is_empty()
+            && tasks.entries.values().all(|entry| entry.deadline.is_some())
+    }
+
+    /// Whether this loop takes no further steps, because [`request_stop`](Self::request_stop) or
+    /// [`terminate`] was called.
+    pub fn is_stopped(&self) -> bool {
+        self.stop_requested.get() || is_terminated()
+    }
+
     /// Returns `true` if the event loop has no tasks.
     pub fn is_empty(&self) -> bool {
         self.shared.tasks.borrow().entries.is_empty()
@@ -1047,6 +1064,25 @@ pub async unsafe fn run_to_completion<S, F>(
     F: std::future::Future<Output = ()>,
 {
     unsafe { run_until(raw_cx, event_loop, sleep, |_| false).await }
+}
+
+/// Run the event loop as [`run_to_completion`] does, except that timers don't count as work. The loop
+/// can hold timers afterwards, which run once it is run again.
+///
+/// # Safety
+///
+/// `raw_cx` must be a valid JSContext pointer that remains valid for the
+/// lifetime of this future (i.e. the `Runtime` must not be dropped).
+pub async unsafe fn run_until_timers<S, F>(
+    raw_cx: *mut js::native::RawJSContext,
+    event_loop: &EventLoop,
+    sleep: S,
+) where
+    S: Fn(Duration) -> F,
+    F: std::future::Future<Output = ()>,
+{
+    let should_stop = |_: &Scope<'_>| event_loop.only_waits_for_timers();
+    unsafe { run_until(raw_cx, event_loop, sleep, should_stop).await }
 }
 
 /// The prefix [`trace_idle`] writes before its tag.

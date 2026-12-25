@@ -22,7 +22,7 @@ use core_runtime::invocation::{InvocationState, OwnedInvocation};
 use core_runtime::runtime::Runtime;
 use platform::http::OutgoingBody;
 use platform::http::{HostErrorCode, HostRequest, HostResponse};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::AtomicU64;
 
@@ -50,9 +50,19 @@ js::instance_local! {
     /// `Driving` must notify, or a waiter in [`ensure_started`] sleeps through it.
     static STARTUP_CHANGED: event_listener::Event = const { event_listener::Event::new() };
 
+    /// The event loop of the script's top level if it only has timers left, set aside until the next
+    /// [`KeepAlive`] (see [`run_while_needed`]).
+    static PARKED: RefCell<Option<OwnedInvocation>> = const { RefCell::new(None) };
+
+    /// The number of [`KeepAlive`]s.
+    static KEPT_ALIVE_BY: Cell<usize> = const { Cell::new(0) };
+
+    /// Notified when the last [`KeepAlive`] is dropped.
+    static KEEP_ALIVE_ENDED: event_listener::Event = const { event_listener::Event::new() };
+
     /// Set while a Wizer snapshot is being taken, so it is set in the snapshot and the resumed
     /// instance can tell it came from one. See [`fix_up_after_resume`].
-    static RESUMED_FROM_SNAPSHOT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static RESUMED_FROM_SNAPSHOT: Cell<bool> = const { Cell::new(false) };
 }
 
 /// The startup event loop's lifecycle.
@@ -632,31 +642,102 @@ fn report_missing_fetch_listener(
     }
 }
 
+/// Work that keeps the instance alive: a request until its `waitUntil` work is done, or the event loop
+/// of the script's top level while it has work other than timers.
+struct KeepAlive(());
+
+impl KeepAlive {
+    /// Start keeping the instance alive, and continue running the event loop in [`PARKED`]. Must be
+    /// called from an async export, whose executor polls the task this spawns.
+    fn start(raw_cx: *mut js::native::RawJSContext) -> Self {
+        KEPT_ALIVE_BY.with(|count| count.set(count.get() + 1));
+        if let Some(invocation) = PARKED.with(|parked| parked.borrow_mut().take()) {
+            keep_startup_loop_running(raw_cx, invocation);
+        }
+        KeepAlive(())
+    }
+}
+
+impl Drop for KeepAlive {
+    fn drop(&mut self) {
+        let count = KEPT_ALIVE_BY.with(|count| {
+            count.set(count.get() - 1);
+            count.get()
+        });
+        if count == 0 {
+            KEEP_ALIVE_ENDED.with(|changed| changed.notify(usize::MAX));
+        }
+    }
+}
+
 /// Keep driving the content script's own event loop, on a task of its own, for as long as it has
-/// work: an instance serves many requests, and the script expects a `setInterval` or promise
-/// chain its top level left behind to keep making progress between them.
+/// work: an instance serves many requests, and the script expects a promise chain its top level
+/// left behind to keep making progress between them. Timers don't count as work: they run while
+/// something else keeps the instance alive (see [`run_while_needed`]).
 ///
 /// The task also keeps the loop from being dropped with async-promise futures still pending,
 /// which [`EventLoop::cancel_pending_futures`] documents as forbidden: it holds the invocation
-/// until [`run_to_completion`] reports the loop empty, which it only does once no future is left
-/// in flight. The task lives as long as the script requires, from one poll for a script that
-/// left nothing behind to the instance's lifetime for one whose `fetch` never responds.
+/// until no future is left in flight. The task lives as long as the script requires, from one poll
+/// for a script that left nothing behind to the instance's lifetime for one whose `fetch` never
+/// responds.
 // TODO: Should reconsider this, it might make more sense to abort async work that's not added to waitUntil.
 fn keep_startup_loop_running(raw_cx: *mut js::native::RawJSContext, invocation: OwnedInvocation) {
     platform::task::spawn_background(async move {
         // SAFETY: `runtime` entered the default global's realm for the process lifetime, and
         // `raw_cx` outlives this task, since the runtime is held in a process-lifetime
         // thread-local.
-        unsafe {
-            core_runtime::event_loop::run_to_completion(
-                raw_cx,
-                invocation.state().event_loop(),
-                platform::clock::sleep,
-            )
-            .await;
-        }
-        drop(invocation);
+        unsafe { run_while_needed(raw_cx, invocation).await }
     });
+}
+
+/// Run the event loop of `invocation` until it has no work left. While it has work other than
+/// timers, it keeps the instance alive with a [`KeepAlive`]. Timers run while a [`KeepAlive`] exists,
+/// and the loop is moved to [`PARKED`] otherwise: a host keeps an instance as long as a task is
+/// running in it, so a task that waits for a timer would keep the instance alive.
+///
+/// # Safety
+///
+/// `raw_cx` must be valid, with the process-wide global's realm entered, for the duration of the
+/// call.
+async unsafe fn run_while_needed(
+    raw_cx: *mut js::native::RawJSContext,
+    invocation: OwnedInvocation,
+) {
+    use core_runtime::event_loop::{run_to_completion, run_until_timers};
+    let event_loop = invocation.state().event_loop();
+    let sleep = platform::clock::sleep;
+    loop {
+        // SAFETY: guaranteed by this function's caller, here and below.
+        let work = unsafe { run_until_timers(raw_cx, event_loop, sleep) };
+        keep_alive_while_pending(raw_cx, work).await;
+        if event_loop.is_stopped() || event_loop.is_empty() {
+            return;
+        }
+        let ended = KEEP_ALIVE_ENDED.with(event_listener::Event::listen);
+        if KEPT_ALIVE_BY.with(Cell::get) == 0 {
+            break;
+        }
+        let timers = unsafe { run_to_completion(raw_cx, event_loop, sleep) };
+        futures_lite::future::or(timers, ended).await;
+    }
+    PARKED.with(|parked| *parked.borrow_mut() = Some(invocation));
+}
+
+/// Run `work`, and keep the instance alive if it doesn't complete at once.
+async fn keep_alive_while_pending(
+    raw_cx: *mut js::native::RawJSContext,
+    work: impl std::future::Future<Output = ()>,
+) {
+    let mut work = std::pin::pin!(work);
+    let mut keep_alive = None;
+    std::future::poll_fn(|cx| {
+        let poll = work.as_mut().poll(cx);
+        if poll.is_pending() && keep_alive.is_none() {
+            keep_alive = Some(KeepAlive::start(raw_cx));
+        }
+        poll
+    })
+    .await
 }
 
 /// Handle one incoming request: create (or reuse) the runtime, drive the
@@ -696,6 +777,7 @@ async fn dispatch_request(
     timeouts: ServeTimeouts,
 ) -> Result<HostResponse, HostErrorCode> {
     let clock = timeouts.start_clock();
+    let keep_alive = KeepAlive::start(raw_cx);
     let (method, url, headers, body) = match platform::http::read_incoming_request(wasi_request) {
         Ok(parts) => parts,
         Err(e) => {
@@ -817,6 +899,7 @@ async fn dispatch_request(
             .await;
         }
         drop(invocation);
+        drop(keep_alive);
     });
 
     Ok(response)

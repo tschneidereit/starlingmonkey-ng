@@ -1036,7 +1036,14 @@ fn serve_pause_suspends_other_requests_on_the_instance() {
     ignore = "needs STARLING_WASM_COMPONENT: run `just test-debugger-wasm`"
 )]
 fn serve_pause_request_stops_the_next_interval_callback() {
-    let mut script = vec!["setInterval(() => {", "  console.log('tick');", "}, 50);"];
+    // The interval runs while the `waitUntil` work of the first request keeps the instance alive.
+    let mut script = vec![
+        "setInterval(() => {",
+        "  console.log('tick');",
+        "}, 50);",
+        "addEventListener('fetch', (event) =>",
+        "  event.waitUntil(new Promise((resolve) => (globalThis.finish = resolve))));",
+    ];
     script.extend_from_slice(HANDLER);
     let Served {
         server,
