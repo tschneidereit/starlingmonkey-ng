@@ -55,3 +55,46 @@ fn url_search_params_keys_and_values() {
         "[[\"a\",\"b\"],[\"1\",\"2\"]]"
     );
 }
+
+/// With a third argument, the second argument of the `URLPattern` constructor is the base URL,
+/// even if it is an object or `undefined`.
+#[test]
+fn url_pattern_with_three_arguments_converts_the_second_to_a_base_url() {
+    assert_eq!(
+        eval(
+            "new URLPattern('/x', { toString: () => 'https://example.com' }, \
+             { ignoreCase: true }).hostname"
+        ),
+        "example.com"
+    );
+    for arguments in [
+        "{ pathname: '/x' }, undefined, {}",
+        "{ pathname: '/x' }, null, undefined",
+        "'https://example.com/x', undefined, undefined",
+    ] {
+        assert_eq!(
+            eval(&format!(
+                "try {{ new URLPattern({arguments}); 'no-throw' }} catch (e) {{ e.name }}"
+            )),
+            "TypeError",
+            "{arguments}"
+        );
+    }
+    assert_eq!(
+        eval("new URLPattern({ pathname: '/x' }, undefined).pathname"),
+        "/x"
+    );
+}
+
+/// A `]` without an earlier `[` leaves the constructor string parser's bracket depth nonzero, so the
+/// port stays part of the hostname, which is then invalid.
+#[test]
+fn url_pattern_with_an_unmatched_bracket_in_the_hostname_throws() {
+    assert_eq!(
+        eval(
+            "try { new URLPattern('https://ex]ample.com:80/x'); 'created' } \
+             catch (error) { error.constructor.name }"
+        ),
+        "TypeError"
+    );
+}

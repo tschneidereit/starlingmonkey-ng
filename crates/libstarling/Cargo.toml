@@ -26,6 +26,7 @@ js.workspace = true
 platform.workspace = true
 fetch-event.workspace = true
 url.workspace = true
+web-compression.workspace = true
 web-fetch.workspace = true
 web-files.workspace = true
 web-globals.workspace = true

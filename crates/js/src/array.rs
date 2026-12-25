@@ -64,6 +64,12 @@ impl<'s> Stack<'s, Array> {
         Ok(len)
     }
 
+    /// Append `value`, as `Array.prototype.push` does with one argument.
+    pub fn push<'v>(&self, scope: &'v Scope<'_>, value: impl ToJSVal<'v>) -> Result<(), ExnThrown> {
+        let length = self.length(scope)?;
+        self.set_element(scope, length, value)
+    }
+
     /// Set the `length` of this array.
     pub fn set_length(&self, scope: &Scope<'_>, length: u32) -> Result<(), ExnThrown> {
         let ok = unsafe { wrappers2::SetArrayLength(scope.cx_mut(), self.handle(), length) };

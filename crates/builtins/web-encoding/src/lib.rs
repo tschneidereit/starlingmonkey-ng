@@ -11,6 +11,8 @@ mod text_decoder_stream;
 mod text_encoder;
 mod text_encoder_stream;
 
+pub use decoder_common::ArrayBufferViewOrArrayBuffer;
+
 use js::gc::scope::Scope;
 use js::Object;
 
