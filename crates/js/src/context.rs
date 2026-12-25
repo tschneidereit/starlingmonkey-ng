@@ -165,3 +165,9 @@ pub unsafe fn malloc(scope: &Scope<'_>, nbytes: usize) -> *mut std::os::raw::c_v
 pub unsafe fn free(scope: &Scope<'_>, p: *mut std::os::raw::c_void) {
     wrappers2::JS_free(scope.cx(), p)
 }
+
+/// Allow `Atomics.wait` to block on the thread of `cx`.
+pub fn set_futex_can_wait(cx: &mut mozjs::context::JSContext) {
+    // SAFETY: `cx` is a live context.
+    unsafe { mozjs::jsapi::JS_SetFutexCanWait(cx.raw_cx()) }
+}

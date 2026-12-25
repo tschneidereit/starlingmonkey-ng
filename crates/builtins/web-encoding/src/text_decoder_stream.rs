@@ -181,6 +181,7 @@ fn decoder_transform_cb(
         match buffer_source {
             ArrayBufferViewOrArrayBuffer::View(view) => view.with_bytes(decode),
             ArrayBufferViewOrArrayBuffer::Buffer(buffer) => buffer.with_bytes(decode),
+            ArrayBufferViewOrArrayBuffer::SharedBuffer(buffer) => buffer.with_bytes(decode),
         }
     }
     .into_js_string(scope)?;

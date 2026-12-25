@@ -126,21 +126,23 @@ check "a listener-less script is refused even when it awaits first" \
     "no \`fetch\` listener added during evaluation" \
     "$gate_output"
 
-# A snapshot holds memory, not a running event loop, so work the top level leaves behind once it
-# has finished evaluating is refused, with the stack that created it.
-cat >leftover.mjs <<'JS'
+# A snapshot holds the timers the top level left pending, and the resumed instance runs each one
+# while it serves, once the time it had left has passed.
+cat >timers.mjs <<'JS'
 globalThis.ticks = 0;
-setInterval(() => { globalThis.ticks++; }, 10);
-await new Promise((resolve) => setTimeout(resolve, 50));
-addEventListener('fetch', (event) => event.respondWith(new Response('ok')));
+globalThis.fired = 0;
+setInterval(() => { globalThis.ticks++; }, 20);
+setTimeout(() => { globalThis.fired++; }, 200);
+addEventListener('fetch', (event) => {
+  const { ticks, fired } = globalThis;
+  event.respondWith(new Promise((resolve) => setTimeout(resolve, 1000)).then(() =>
+    new Response(`before=${ticks},${fired} ticking=${globalThis.ticks >= 10} fired=${globalThis.fired}`)));
+});
 JS
-leftover_output="$(snapshot snap-leftover.wasm "leftover.mjs" || true)"
-check "background work left by the top level fails the snapshot" \
-    "a pending \`interval\` timer, created at:" \
-    "$leftover_output"
-check "the refusal names where the work was created" \
-    "leftover.mjs:2:" \
-    "$leftover_output"
+snapshot snap-timers.wasm "timers.mjs" >/dev/null
+check "the timers in a snapshot run while the resumed instance serves" \
+    "before=0,0 ticking=true fired=1" \
+    "$(serve_and_get snap-timers.wasm "timers.mjs" 18357)"
 
 # The snapshot holds no host handles: libc's stdio streams, opened by a top-level write, are closed
 # before it is taken, and the resumed instance opens them again on its first write.
@@ -238,6 +240,20 @@ snapshot snap-tool.wasm "tool.mjs" >/dev/null
 check "a snapshot's wasi:cli/run calls the main module's run export" \
     "run called after 1 evaluation(s)" \
     "$(wasmtime run --dir=. "${WASI_FLAGS[@]}" snap-tool.wasm 2>&1)"
+
+# A timer the top level left pending runs while `run` does.
+cat >timer-tool.mjs <<'JS'
+setTimeout(() => console.log('top-level timer fired'), 20);
+export async function run() {
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  console.log('run finished');
+}
+JS
+snapshot snap-timer-tool.wasm "timer-tool.mjs" >/dev/null
+check "a snapshot's run export runs the timers the top level left pending" \
+    "top-level timer fired
+run finished" \
+    "$(wasmtime run --dir=. "${WASI_FLAGS[@]}" snap-timer-tool.wasm 2>&1)"
 
 # The same holds for an `-e` module, which has no file.
 snapshot snap-eval-tool.wasm "-e 'export function run() { console.log(\"eval run called\"); }'" >/dev/null

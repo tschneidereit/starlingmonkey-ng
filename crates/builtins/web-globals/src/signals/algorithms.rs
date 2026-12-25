@@ -8,12 +8,13 @@ use std::time::Duration;
 use core_runtime::event_loop::{with_active_event_loop, Task, TaskId};
 use js::conversion::ToJSVal;
 use js::error::ExnThrown;
+use js::function::{Callback, CallbackArgs};
 use js::gc::handle::Heap;
 use js::gc::scope::Scope;
 use js::heap::Trace;
 use js::native::JSTracer;
 use js::prelude::HandleValue;
-use js::Function;
+use js::Object;
 
 use super::abort_signal::{AbortAlgorithm, AbortSignal, AbortSignalImpl};
 use crate::dom_exception::DOMException;
@@ -162,7 +163,7 @@ fn run_the_abort_steps(
     // creating loops.
     enum Pending<'s> {
         RemoveListener(EventTarget<'s>, u64),
-        RunSteps(Function<'s>),
+        Native(Callback, HandleValue<'s>),
     }
     let pending: Vec<Pending<'_>> = signal
         .data()
@@ -172,7 +173,9 @@ fn run_the_abort_steps(
             AbortAlgorithm::RemoveListener { held, listener_id } => {
                 Pending::RemoveListener(held.get(scope), *listener_id)
             }
-            AbortAlgorithm::RunSteps(callback) => Pending::RunSteps(callback.get(scope)),
+            AbortAlgorithm::Native { callback, payload } => {
+                Pending::Native(*callback, payload.get(scope))
+            }
         })
         .collect();
 
@@ -188,12 +191,12 @@ fn run_the_abort_steps(
                 events::algorithms::remove_an_event_listener_by_id(target, *listener_id);
             }
             // Call the registered callback with the signal's abort reason.
-            Pending::RunSteps(callback) => {
+            Pending::Native(callback, payload) => {
                 // An abort algorithm is infallible in the spec. A throwing
                 // callback is reported and must not keep the remaining
                 // algorithms, the `abort` event (step 3), or dependent
                 // signals' abort steps (signal abort step 6) from running.
-                if Function::call(scope, HandleValue::undefined(), callback, &[reason]).is_err() {
+                if callback(scope, CallbackArgs::from_values(&[reason]), *payload).is_err() {
                     js::exception::report_and_clear(scope, "abort algorithm");
                 }
                 script_stack_state.clean_up_after_running_script(scope);
@@ -233,21 +236,30 @@ pub(crate) fn add_listener_removal_algorithm(
 
 /// <https://dom.spec.whatwg.org/#abortsignal-add>
 ///
-/// Add an abort algorithm to `signal` that calls `callback` (with the abort
-/// reason as its argument) when the signal is aborted. For callers such as
-/// `fetch` that react to abort.
-// TODO: add support for native abort algorithms, with a GC-traced state argument.
-pub fn add_abort_algorithm(signal: &AbortSignal<'_>, callback: &Function<'_>) {
+/// Add an abort algorithm to `signal` that calls `callback` with the abort
+/// reason as its argument and with `payload` when the signal is aborted. For
+/// callers such as `fetch` that react to abort.
+pub fn add_native_abort_algorithm<'s>(
+    scope: &'s Scope<'_>,
+    signal: &AbortSignal<'_>,
+    callback: Callback,
+    payload: impl ToJSVal<'s>,
+) -> Result<(), ExnThrown> {
     // Step 1: If _signal_ is `aborted`, then return.
     if signal.aborted() {
-        return;
+        return Ok(());
     }
 
     // Step 2: `Append` _algorithm_ to _signal_'s `abort algorithms`.
+    let payload = payload.to_jsval_throwing(scope)?;
     signal
         .data_mut()
         .abort_algorithms
-        .push(AbortAlgorithm::RunSteps(Heap::from(*callback)));
+        .push(AbortAlgorithm::Native {
+            callback,
+            payload: Heap::from(payload.get()),
+        });
+    Ok(())
 }
 
 /// How many abort algorithms are registered on `signal` and, transitively, on
@@ -273,16 +285,24 @@ pub fn abort_algorithm_count_including_dependents(
 
 /// <https://dom.spec.whatwg.org/#abortsignal-remove>
 ///
-/// Remove the run-steps abort algorithm registered for `callback` (matched by
-/// object identity). For callers such as pipeTo that detach their abort handler
-/// when they finish before the signal aborts. A no-op if the signal already
-/// aborted (its abort algorithms were emptied when it ran the abort steps).
-pub fn remove_abort_algorithm(signal: &AbortSignal<'_>, callback: &js::Function<'_>) {
+/// Remove the abort algorithm that [`add_native_abort_algorithm`] added for
+/// `callback` and the object `payload` (matched by identity). For callers such
+/// as pipeTo that detach their abort handler when they finish before the signal
+/// aborts. Does nothing if the signal already aborted (its abort algorithms were
+/// emptied when it ran the abort steps).
+pub fn remove_native_abort_algorithm(
+    signal: &AbortSignal<'_>,
+    callback: Callback,
+    payload: Object<'_>,
+) {
     signal
         .data_mut()
         .abort_algorithms
         .retain(|algo| match algo {
-            AbortAlgorithm::RunSteps(cb) => !cb.eq_stack(callback),
+            AbortAlgorithm::Native {
+                callback: cb,
+                payload: held,
+            } => !(std::ptr::fn_addr_eq(*cb, callback) && held.eq_object(payload)),
             AbortAlgorithm::RemoveListener { .. } => true,
         });
 }

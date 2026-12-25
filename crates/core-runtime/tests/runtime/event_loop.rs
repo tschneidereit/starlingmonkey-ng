@@ -252,7 +252,7 @@ fn test_event_loop() {
             eval(&scope, "setInterval(function() {}, 100000)").to_number()
         });
         {
-            let other_global = rt.new_global();
+            let other_global = rt.new_global().expect("a new global");
             with_event_loop(&el, |_| {
                 eval(
                     &other_global,

@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0-WITH-LLVM-exception
 
 //! Before-content hooks run once the default global exists, before the initializer script and the
-//! content script, and shutdown hooks run while the runtime's context is still alive.
+//! content script, and shutdown hooks run while the runtime's context is still alive. A global
+//! initializer that leaves an exception pending fails the creation of its global.
 
 use std::cell::Cell;
 
 use core_runtime::config::RuntimeConfig;
 use core_runtime::runtime::{
-    clear_runtime_hooks, register_before_content_hook, register_shutdown_hook, Runtime,
+    clear_global_initializers, clear_runtime_hooks, register_before_content_hook,
+    register_global_initializer, register_shutdown_hook, Runtime,
 };
 
 /// Clears the registered hooks when dropped, so that a test's hooks don't run in later tests on the
@@ -94,4 +96,42 @@ fn shutdown_hook_runs_while_the_context_is_alive() {
     let runtime = Runtime::init(&RuntimeConfig::default()).expect("runtime init");
     drop(runtime);
     assert!(SHUTDOWN_SAW_GLOBAL.get());
+}
+
+thread_local! {
+    static FAIL_INITIALIZER: Cell<bool> = const { Cell::new(false) };
+    static LATER_INITIALIZER_RUNS: Cell<u32> = const { Cell::new(0) };
+}
+
+/// The creation of a global fails with the exception that an initializer leaves pending, without
+/// calling the initializers after it. `Runtime::init` returns that error for the default global.
+#[test]
+fn a_failed_global_initializer_fails_the_creation_of_the_global() {
+    register_global_initializer(|scope, _| {
+        if FAIL_INITIALIZER.get() {
+            let _ = js::error::throw_type_error(scope, c"no such builtin");
+        }
+    });
+    register_global_initializer(|_, _| {
+        LATER_INITIALIZER_RUNS.set(LATER_INITIALIZER_RUNS.get() + 1);
+    });
+    FAIL_INITIALIZER.set(false);
+    LATER_INITIALIZER_RUNS.set(0);
+
+    let rt = Runtime::init(&RuntimeConfig::default()).expect("runtime init");
+    assert_eq!(LATER_INITIALIZER_RUNS.get(), 1);
+    FAIL_INITIALIZER.set(true);
+    let error = rt.new_global().err().expect("the initializer failed");
+    assert!(error.contains("no such builtin"), "got: {error}");
+    assert!(!js::exception::is_pending(&rt.default_global()));
+    FAIL_INITIALIZER.set(false);
+    assert!(rt.new_global().is_ok());
+    assert_eq!(LATER_INITIALIZER_RUNS.get(), 2);
+    drop(rt);
+
+    FAIL_INITIALIZER.set(true);
+    let error = Runtime::init(&RuntimeConfig::default()).expect_err("the initializer failed");
+    clear_global_initializers();
+    assert!(error.contains("no such builtin"), "got: {error}");
+    assert_eq!(LATER_INITIALIZER_RUNS.get(), 2);
 }

@@ -27,7 +27,7 @@ use js::gc::handle::{Heap, OptionHeapExt, RootedHeap};
 use js::gc::scope::Scope;
 use js::native::Value;
 use js::prelude::HandleValue;
-use js::promise::{PromiseFuture, PromiseOutcome};
+use js::promise::PromiseFuture;
 use js::{value, Function, Promise};
 
 use super::byte_stream_controller::{
@@ -312,14 +312,11 @@ fn start_read(
     buf.clear();
     let controller = RootedHeap::new(controller);
     let source = RootedHeap::new(source);
-    let future = async move {
-        let read = reader.read(buf).await;
-        PromiseOutcome::Resolve(Box::new(move |scope: &Scope<'_>| {
-            deliver(scope, source.get(scope), controller.get(scope), read)
-                .map(|()| HandleValue::undefined())
-        }))
-    };
-    promise.spawn(PromiseFuture::new(future));
+    let read = async move { reader.read(buf).await };
+    promise.spawn(PromiseFuture::with_settle(read, move |scope, read| {
+        deliver(scope, source.get(scope), controller.get(scope), read)
+            .map(|()| HandleValue::undefined())
+    }));
     Ok(())
 }
 

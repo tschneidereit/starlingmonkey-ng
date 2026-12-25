@@ -30,11 +30,15 @@ What to use for capabilities that builtins often need:
 | Callback state | The value itself as the payload, or a `#[jsclass(hidden)]` instance read with `js::function::cast_payload` |
 | The arguments of a native function as a list | A `RestArgs<T>` parameter |
 | Timers | The `EventLoop` timer methods, such as `queue_timer`, not the global `setTimeout` |
-| Promise reactions whose derived promise is unused | `Promise::add_reactions`, not `then` |
+| Promise reactions whose derived promise is unused | `Promise::react` with a payload, or `Promise::add_reactions` for existing functions, not `then` |
+| A promise that a Rust future settles | `PromiseFuture::with_settle` with a closure that gets a scope and the future's output |
+| Abort algorithms | `web_globals::signals::algorithms::add_native_abort_algorithm` with a payload |
+| Error values | `js::error::new_error`, not throwing and taking the pending exception |
 | Brand checks | Engine predicates (`cast`, `Array::is_array`), not `Symbol.toStringTag` or probe calls |
 | Property descriptors | `Object::get_own_property_descriptor`, not a JS call to `Object.getOwnPropertyDescriptor` |
 | Array contents | `js::Array::{with_contents, length, set_length}` |
 | Iterators | `js::iteration` |
+| Fallible byte buffers | `js::typedarray::{try_copy, try_append, try_zeroed}` |
 | UTF-8 and UTF-16 conversion | The `JSString` helpers (`from_str`, `from_latin1`, `from_utf16`, `to_utf8`) |
 
 Do an audit for duplicated functionality before opening a PR, and remove any duplication you find.
@@ -65,6 +69,10 @@ builtin crate has an `add_to_global` function, which is registered with
 generated `add_to_global` of each of the builtin's classes. For a
 `#[jsclass(hidden)]` class, the generated function registers the class with
 `js::class::register_hidden_class`, which defines no global property.
+
+An `add_to_global` function whose setup throws leaves the exception pending or panics. It doesn't
+clear the exception. A pending exception fails the creation of the global, so content code never
+runs in a global that is only partly set up.
 
 Registration on first use would run after content code has started. It could observe or overwrite
 globals that content code defined. It would also run on the first request rather than during

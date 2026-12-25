@@ -22,6 +22,10 @@ pub(crate) trait HostBodyWriter {
         body: IncomingBody,
         remaining: &mut Remaining,
     ) -> BodySendOutcome;
+
+    /// Whether the host still reads the body, as far as it can tell. Can wait until the host has
+    /// room for more.
+    async fn is_open(&mut self) -> bool;
 }
 
 /// How a body's send ended, reported through [`BodyDone`].
@@ -63,12 +67,15 @@ impl AbandonBody {
 }
 
 /// The failure of a write that the host stopped reading.
-pub(crate) const HOST_STOPPED_READING: &str = "the host stopped reading the response body";
+pub(crate) const HOST_STOPPED_READING: &str = "the host stopped reading the body";
 
 /// How an abandoned body's send is reported.
 const ABANDONED_BODY: &str =
     "the event loop finished while the response body was still open, so the body can never \
      complete; ending it without the terminating chunk";
+
+/// The size of the pieces in which an in-memory body with another owner is sent.
+const SHARED_BODY_PIECE: usize = 256 * 1024;
 
 /// Write `body` to `writer`, and return how the send ended.
 ///
@@ -84,9 +91,19 @@ pub(crate) async fn write_owned_body(
     let mut remaining = Remaining::new(declared_length);
     match body {
         OutgoingBody::Bytes(bytes) => {
-            // Zero-copy when the bytes are uniquely owned and Vec-backed.
-            if !writer.send_chunk(Vec::from(bytes)).await {
-                return BodySendOutcome::Failed(HOST_STOPPED_READING.to_string());
+            // Bytes that have no other owner are sent without a copy. Others are copied in pieces,
+            // so that at most one piece is in memory twice.
+            let piece = if bytes.is_unique() {
+                bytes.len()
+            } else {
+                SHARED_BODY_PIECE
+            };
+            let mut rest = bytes;
+            while !rest.is_empty() {
+                let chunk = rest.split_to(piece.min(rest.len()));
+                if !writer.send_chunk(Vec::from(chunk)).await {
+                    return BodySendOutcome::Failed(HOST_STOPPED_READING.to_string());
+                }
             }
             BodySendOutcome::Sent
         }
@@ -124,23 +141,52 @@ pub(crate) fn outcome_at_end(remaining: &Remaining) -> BodySendOutcome {
     }
 }
 
+/// How long a streamed body waits for its next chunk before the first check that the host still
+/// reads it. The time doubles with each check, up to [`MAX_OPEN_CHECK_INTERVAL`].
+const OPEN_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// The longest time between two checks that the host still reads a streamed body.
+const MAX_OPEN_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Feed a streamed body's chunks to the host as they arrive, until the stream ends, one of them
-/// fails, the declared length was reached, or [`AbandonBody`] is signaled.
+/// fails, the declared length was reached, or [`AbandonBody`] is signaled. While no chunk arrives,
+/// check regularly whether the host stopped reading, which it does once the client disconnected.
 async fn write_stream_body(
     writer: &mut impl HostBodyWriter,
     receiver: &mut crate::http::OutgoingBodyReceiver,
     mut abandoned: futures_channel::oneshot::Receiver<()>,
     remaining: &mut Remaining,
 ) -> BodySendOutcome {
+    // The timer is started once the body first waits for a chunk, and kept across chunks.
+    let mut timer = None;
+    let mut interval = OPEN_CHECK_INTERVAL;
     loop {
-        let chunk = futures_lite::future::or(async { Some(receiver.next().await) }, async {
+        let next = futures_lite::future::or(async { Some(receiver.next().await) }, async {
             // A dropped sender is no signal: the caller simply had no use for one.
             if std::pin::Pin::new(&mut abandoned).await.is_err() {
                 std::future::pending::<()>().await;
             }
             None
-        })
-        .await;
+        });
+        let closed = async {
+            loop {
+                timer
+                    .get_or_insert_with(|| Box::pin(crate::clock::sleep(interval)))
+                    .await;
+                timer = None;
+                interval = (interval * 2).min(MAX_OPEN_CHECK_INTERVAL);
+                if !writer.is_open().await {
+                    break;
+                }
+            }
+        };
+        let next = futures_lite::future::or(async { Ok(next.await) }, async {
+            closed.await;
+            Err(())
+        });
+        let Ok(chunk) = next.await else {
+            return BodySendOutcome::Failed(HOST_STOPPED_READING.to_string());
+        };
         match chunk {
             Some(Some(Ok(mut chunk))) => {
                 let error = crate::http::coalesce_queued_chunks(receiver, &mut chunk);

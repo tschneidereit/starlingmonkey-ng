@@ -8,6 +8,7 @@
 use core_runtime::{webidl_interface, webidl_methods};
 use js::conversion::FromJSVal;
 use js::error::ExnThrown;
+use js::function::Callback;
 use js::gc::handle::Heap;
 use js::gc::scope::Scope;
 use js::native::{ExceptionStackBehavior, Value};
@@ -36,9 +37,12 @@ pub(crate) enum AbortAlgorithm {
         /// Identity of the listener to remove.
         listener_id: u64,
     },
-    /// Call `callback` with the signal's abort reason when the signal aborts.
+    /// Call `callback` with the signal's abort reason and `payload` when the signal aborts.
     /// Registered by callers such as `fetch` that need to react to abort.
-    RunSteps(Heap<js::function::Function>),
+    Native {
+        callback: Callback,
+        payload: Heap<Value>,
+    },
 }
 
 // Safety: `trc` must be the JS engine's `JSTracer` function.
@@ -46,7 +50,7 @@ unsafe impl js::heap::Trace for AbortAlgorithm {
     unsafe fn trace(&self, trc: *mut js::native::JSTracer) {
         match self {
             AbortAlgorithm::RemoveListener { held, .. } => held.trace(trc),
-            AbortAlgorithm::RunSteps(callback) => callback.trace(trc),
+            AbortAlgorithm::Native { payload, .. } => payload.trace(trc),
         }
     }
 }

@@ -75,6 +75,7 @@ web-encoding = { path = "crates/builtins/web-encoding" }
 
 [profile.release]
 lto = "thin"
+codegen-units = 1
 strip = "symbols"
 
 [profile.test-release]

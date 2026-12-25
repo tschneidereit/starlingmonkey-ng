@@ -36,13 +36,12 @@ impl TextEncoder<'_> {
     fn encode<'r>(
         &self,
         scope: &'r Scope<'_>,
-        input: Option<String>,
+        input: Option<JSString<'_>>,
     ) -> Result<Uint8Array<'r>, ExnThrown> {
-        // Rust strings are already valid UTF-8; the SpiderMonkey-side conversion
-        // has replaced any lone surrogates with U+FFFD, so the bytes here are
-        // exactly what the spec calls for.
-        let input = input.as_deref().unwrap_or("");
-        Uint8Array::with_data(scope, input.as_bytes())
+        let input = input.unwrap_or_else(|| JSString::empty(scope));
+        // The conversion to UTF-8 replaces lone surrogates with U+FFFD, as the
+        // conversion of the argument to a `USVString` does.
+        Uint8Array::from_utf8_of(scope, input)
     }
 
     /// <https://encoding.spec.whatwg.org/#dom-textencoder-encodeinto>

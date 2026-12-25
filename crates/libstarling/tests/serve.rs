@@ -3251,3 +3251,103 @@ fn wait_until_work_does_not_hold_a_connection_slot() {
 
     handle.stop();
 }
+
+/// With `--serve-isolated`, a request whose global can't be set up gets a 500, and the server
+/// keeps serving.
+#[test]
+fn an_isolated_request_whose_global_fails_gets_a_500() {
+    let config = RuntimeConfig {
+        serve_isolated: true,
+        ..legacy_script(
+            "addEventListener('fetch', (event) => event.respondWith(new Response('served')));",
+        )
+    };
+    // The first global is the default global, and the second one is the first request's.
+    let handle = common::start_serve_registering(common::bind_local().0, config, || {
+        libstarling::runtime::register_global_initializer(|scope, _| {
+            static GLOBALS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if GLOBALS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                let _ = js::error::throw_type_error(scope, c"no such builtin");
+            }
+        });
+    });
+    let port = handle.port();
+
+    assert_eq!(request(port, "GET", "/", ""), "Internal Server Error");
+    assert_eq!(request(port, "GET", "/", ""), "served");
+
+    handle.stop();
+}
+
+/// With `--serve-isolated`, the `FinalizationRegistry` cleanup that the full GC at the start of a
+/// request queues for the previous request's registry does not run during the new request, so a
+/// timer it sets is not queued on the new request's event loop. Each request grows the GC heap by
+/// more than the 32 MiB at which the next request starts with a full GC.
+#[test]
+fn isolated_finalization_cleanups_stay_in_their_request() {
+    let handler = r#"const registry = new FinalizationRegistry(() => { setTimeout(() => {}, 0); });
+    addEventListener('fetch', (event) => {
+        globalThis.retained = Array.from({ length: 1000000 }, () => ({}));
+        (() => { registry.register({}, 0); })();
+        event.respondWith(new Promise((resolve) => setTimeout(() => {
+            resolve(new Response('served'));
+        }, 5)));
+    });"#;
+    let handle = start_serve_config(RuntimeConfig {
+        serve_isolated: true,
+        ..legacy_script(handler)
+    });
+    let port = handle.port();
+
+    for _ in 0..3 {
+        assert_eq!(request(port, "GET", "/", ""), "served");
+    }
+
+    handle.stop();
+}
+
+/// If a client disconnects before the response, or while the response body has no chunk to send, the
+/// request's signal is aborted.
+#[test]
+fn a_client_disconnect_aborts_the_request() {
+    let handler = r#"const seen = [];
+    addEventListener('fetch', (event) => {
+        const { pathname } = new URL(event.request.url);
+        if (pathname === '/seen') {
+            event.respondWith(new Response(seen.sort().join()));
+            return;
+        }
+        seen.push(`got ${pathname}`);
+        event.request.signal.addEventListener('abort', () => seen.push(`abort ${pathname}`));
+        setInterval(() => {}, 1000);
+        event.respondWith(pathname === '/dispatch' ? new Promise(() => {}) : new Response(
+            new ReadableStream({
+                start(controller) { controller.enqueue(new Uint8Array(1)); },
+            }),
+        ));
+    });"#;
+    let handle = start_serve(handler);
+    let port = handle.port();
+
+    let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    client
+        .write_all(b"GET /dispatch HTTP/1.1\r\nHost: a.test\r\n\r\n")
+        .unwrap();
+    let dispatched = "got /dispatch";
+    assert_eq!(
+        eventually(port, "/seen", |seen| seen == dispatched),
+        dispatched
+    );
+    drop(client);
+    let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    client
+        .write_all(b"GET /body HTTP/1.1\r\nHost: a.test\r\n\r\n")
+        .unwrap();
+    client.read_exact(&mut [0u8; 32]).unwrap();
+    drop(client);
+
+    let expected = "abort /body,abort /dispatch,got /body,got /dispatch";
+    assert_eq!(eventually(port, "/seen", |seen| seen == expected), expected);
+
+    handle.stop();
+}

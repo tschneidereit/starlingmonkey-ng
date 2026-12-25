@@ -34,6 +34,23 @@ fn text_decoder_windows_1252_maps_every_byte() {
     );
 }
 
+/// `TextEncoder.encode` encodes Latin-1 and two-byte strings and converts other values to strings.
+/// Lone surrogates are replaced with U+FFFD.
+#[test]
+fn text_encoder_encodes_either_string_representation() {
+    assert_eq!(
+        eval(
+            r#"
+            const encoder = new TextEncoder();
+            [encoder.encode(), encoder.encode(undefined), encoder.encode(""),
+             encoder.encode("a\u00e9\u00ff"), encoder.encode("\ud800x\udc00"),
+             encoder.encode("\u65e5\ud83e\udd80"), encoder.encode(12)].join("|")
+            "#
+        ),
+        "|||97,195,169,195,191|239,191,189,120,239,191,189|230,151,165,240,159,166,128|49,50"
+    );
+}
+
 #[test]
 fn text_decoder_label_errors_match() {
     assert_eq!(

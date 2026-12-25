@@ -6,7 +6,8 @@
 //! callbacks itself. It hands the host a `doCleanup` function per registry with
 //! work pending, and calling that function runs the callbacks. [`install`]
 //! registers the hook that receives those functions, and [`run_pending`] calls
-//! them.
+//! them. The queue is shared by every global of the runtime, and [`run_pending`]
+//! calls only the functions of the compartment it runs in.
 //!
 //! The hook runs inside a collection, so it only pushes `do_cleanup` onto the
 //! [`FinalizationState`] queue and returns. The queued functions are traced until they
@@ -14,13 +15,14 @@
 
 use js::function::EmptyArgs;
 use js::gc::handle::Heap;
-use js::gc::scope::Scope;
+use js::gc::scope::{RootScope, Scope};
 use js::heap::Trace;
 use js::native::{JSContext, JSFunction, JSObject, JSTracer, Value};
 use js::prelude::HandleValue;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::os::raw::c_void;
+use std::ptr::NonNull;
 
 /// The queue of `doCleanup` functions, in the order the hook received them.
 ///
@@ -64,21 +66,50 @@ pub fn install(cx: &mut JSContext) {
     }
 }
 
-/// Call every `doCleanup` function queued since the last drain, which runs the
-/// `FinalizationRegistry` callbacks for the targets collected so far.
+/// Call the queued `doCleanup` functions of the compartment of `scope`'s realm, in
+/// the order they were queued, which runs the `FinalizationRegistry` callbacks for
+/// the targets collected so far. Each function is called in the realm of its
+/// registry, whichever realm of the compartment `scope` has entered. The functions
+/// of other compartments stay queued in their order.
 ///
 /// A callback that throws leaves the remaining ones to run: its exception is
 /// reported and cleared.
 pub fn run_pending(scope: &Scope<'_>) {
     // Take the functions one at a time, so the undrained functions stay in the
     // traced queue through any GC a callback triggers.
-    while let Some(fval) =
-        with_pending(|cell| cell.borrow_mut().0.pop_front().map(|h| h.get(scope)))
-    {
-        if js::Function::call(scope, HandleValue::undefined(), fval, EmptyArgs).is_err() {
-            js::exception::report_and_clear(scope, "FinalizationRegistry cleanup");
+    while let Some(fval) = with_pending(|cell| {
+        let mut pending = cell.borrow_mut();
+        let index = pending.0.iter().position(|h| in_compartment(h, scope))?;
+        pending.0.remove(index).map(|h| h.get(scope))
+    }) {
+        // The `JSAutoRealm` of the new scope enters the realm of the object it is given, which
+        // must not be a cross-compartment wrapper. `doCleanup` is a function of its registry's
+        // realm.
+        let function = NonNull::new(fval.to_object()).expect("the queue holds functions");
+        let realm = RootScope::new_with_realm(scope.cx_mut(), function);
+        if js::Function::call(&realm, HandleValue::undefined(), fval, EmptyArgs).is_err() {
+            js::exception::report_and_clear(&realm, "FinalizationRegistry cleanup");
         }
     }
+}
+
+/// Drop the queued `doCleanup` functions of the compartment of `scope`'s realm
+/// without calling them.
+///
+/// Call it when no realm of that compartment will run [`run_pending`] again, such
+/// as when a global that serves one request is released. Its functions would
+/// otherwise stay queued, and keep their registries and globals alive.
+pub fn forget(scope: &Scope<'_>) {
+    with_pending(|cell| cell.borrow_mut().0.retain(|h| !in_compartment(h, scope)));
+}
+
+/// Whether the queued `doCleanup` function `heap` is in the compartment of
+/// `scope`'s realm.
+fn in_compartment(heap: &Heap<Value>, scope: &Scope<'_>) -> bool {
+    // SAFETY: the queue is traced, so the function is alive, and nothing here can GC.
+    let function = NonNull::new(unsafe { heap.as_raw() }.to_object());
+    let function = function.expect("the queue holds functions");
+    js::compartment::is_object_in_context_compartment(function, scope)
 }
 
 /// Whether any `doCleanup` function is waiting to run.
@@ -96,8 +127,8 @@ pub(crate) fn clear(state: &FinalizationState) {
 
 /// The host hook: record `do_cleanup` for [`run_pending`] to call.
 ///
-/// `incumbent_global` is the realm the callbacks should run in. The runtime this
-/// serves has a single realm entered for the process, so it is not read.
+/// `incumbent_global` is not read: [`run_pending`] calls `do_cleanup` in its own
+/// realm.
 ///
 /// # Safety
 ///

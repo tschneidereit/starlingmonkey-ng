@@ -249,12 +249,7 @@ impl HeapCell for crate::native::Value {
 ///
 /// The inner `MozHeap` is boxed so that the GC write barrier address
 /// remains stable when the `Heap` is moved (e.g. into a `Vec` or
-/// `Option`). This makes `From<Stack<T>> for Heap<T>` safe and the overall
-/// API much more ergonomic.
-///
-/// The downside is an extra level of indirection and heap allocation for
-/// every `Heap`. In practice this cost is relatively small compared to the
-/// cost of the JS objects being stored.
+/// `Option`). This makes `From<Stack<T>> for Heap<T>` safe.
 ///
 /// To access the object, root it with [`get`](Heap::get), which returns
 /// the stack newtype directly (e.g. `Item<'s>` for `Heap<ItemImpl>`).
@@ -487,6 +482,12 @@ impl Heap<crate::native::Value> {
     /// so this needs no rooting.
     pub fn is_undefined(&self) -> bool {
         self.heap.get().is_undefined()
+    }
+
+    /// Whether the stored value is the object `object`.
+    pub fn eq_object(&self, object: crate::Object<'_>) -> bool {
+        let value = self.heap.get();
+        value.is_object() && value.to_object() == object.as_raw()
     }
 
     /// A `Heap<Value>` is always initialized: its default is `undefined`, a

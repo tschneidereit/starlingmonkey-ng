@@ -800,13 +800,14 @@ pub(crate) fn transform_stream_default_sink_abort_algorithm<'r>(
     // (Implemented by `ts_sink_abort_fulfilled` / `ts_sink_abort_rejected`, carrying
     //  [controller, reason].)
     let payload = pair_payload(scope, controller, reason).expect("payload");
-    support::react(
-        scope,
-        &cancel_promise,
-        Some((ts_sink_abort_fulfilled, payload)),
-        Some((ts_sink_abort_rejected, payload)),
-    )
-    .expect("react");
+    cancel_promise
+        .react_ignoring_unhandled_rejection(
+            scope,
+            payload,
+            Some(ts_sink_abort_fulfilled),
+            Some(ts_sink_abort_rejected),
+        )
+        .expect("react");
     // Step 8: Return _controller_.`[[finishPromise]]`.
     finish
 }
@@ -845,13 +846,14 @@ pub(crate) fn transform_stream_default_sink_close_algorithm<'r>(
     //         `DefaultControllerError`(_readable_.`[[controller]]`, _r_). `Reject`
     //         _controller_.`[[finishPromise]]` with _r_.
     // (Implemented by `ts_sink_close_fulfilled` / `ts_sink_close_rejected`.)
-    support::react(
-        scope,
-        &flush_promise,
-        Some((ts_sink_close_fulfilled, controller)),
-        Some((ts_sink_close_rejected, controller)),
-    )
-    .expect("react");
+    flush_promise
+        .react_ignoring_unhandled_rejection(
+            scope,
+            controller,
+            Some(ts_sink_close_fulfilled),
+            Some(ts_sink_close_rejected),
+        )
+        .expect("react");
     // Step 8: Return _controller_.`[[finishPromise]]`.
     finish
 }
@@ -895,13 +897,14 @@ pub(crate) fn transform_stream_default_source_cancel_algorithm<'r>(
     // (Implemented by `ts_source_cancel_fulfilled` / `ts_source_cancel_rejected`, carrying
     //  [controller, reason].)
     let payload = pair_payload(scope, controller, reason).expect("payload");
-    support::react(
-        scope,
-        &cancel_promise,
-        Some((ts_source_cancel_fulfilled, payload)),
-        Some((ts_source_cancel_rejected, payload)),
-    )
-    .expect("react");
+    cancel_promise
+        .react_ignoring_unhandled_rejection(
+            scope,
+            payload,
+            Some(ts_source_cancel_fulfilled),
+            Some(ts_source_cancel_rejected),
+        )
+        .expect("react");
     // Step 8: Return _controller_.`[[finishPromise]]`.
     finish
 }

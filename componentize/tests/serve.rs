@@ -391,6 +391,47 @@ async fn one_instance_serves_several_requests() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The timers the top level leaves pending are in the snapshot, and an instance
+/// resumed from it runs them while it serves: an interval's count grows from one
+/// request to the next, and a timeout fires once. This holds for the runtime's
+/// handler and for the application's own.
+#[tokio::test]
+async fn timers_left_by_the_top_level_run_while_serving() -> anyhow::Result<()> {
+    if shared::needs_wasip3() {
+        return Ok(());
+    }
+    for component in [listener().await, raw().await] {
+        let mut store = store();
+        let service = shared::HttpService::instantiate(
+            &mut store,
+            component,
+            &shared::http_linker(&ENGINE, component),
+        )
+        .await?;
+        let mut samples: Vec<(u32, u32)> = Vec::new();
+        for request in 0..3 {
+            if request > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            }
+            let (status, body) = shared::serve_on(&mut store, &service, "GET", "/timers", "")
+                .await?
+                .map_err(|code| anyhow::anyhow!("handler errored: {code}"))?;
+            assert_eq!(status, 200, "{body}");
+            let (ticks, fired) = body.split_once(' ').expect("two counts");
+            samples.push((ticks.parse()?, fired.parse()?));
+        }
+        assert!(
+            samples.windows(2).all(|pair| pair[1].0 > pair[0].0),
+            "the interval fires during requests: {samples:?}"
+        );
+        assert!(
+            samples.windows(2).all(|pair| pair[1].1 >= pair[0].1) && samples[2].1 == 1,
+            "the timeout fires once: {samples:?}"
+        );
+    }
+    Ok(())
+}
+
 /// A listener reads the request's body.
 #[tokio::test]
 async fn listener_reads_the_request_body() -> anyhow::Result<()> {

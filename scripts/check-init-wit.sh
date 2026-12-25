@@ -2,10 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0-WITH-LLVM-exception
 #
 # Fail if `starling/wit/p2/init.wit` differs from `starling/wit/init.wit` in anything but its doc
-# comments and a synchronous `init`, or if `starling/wit/init.wit` changed since a release without
-# a version of its package that is not compatible with the release's. `starling-componentize`
-# accepts a runtime whose version of the `init` interface has the same canonical version as its
-# own, so a change to the interface needs a different canonical version. Doc comments are ignored.
+# comments and an `init` that is synchronous and has none of the parameters in `p3_params`, or if
+# `starling/wit/init.wit` changed since a release without a version of its package that is not
+# compatible with the release's. `starling-componentize` accepts a runtime whose version of the
+# `init` interface has the same canonical version as its own, so a change to the interface needs a
+# different canonical version. Doc comments are ignored.
 #
 # Usage: scripts/check-init-wit.sh [<revision>]
 #
@@ -15,11 +16,22 @@ set -euo pipefail
 
 file=starling/wit/init.wit
 p2_file=starling/wit/p2/init.wit
+# The parameters of `init` for what a wasm32-wasip2 runtime doesn't support.
+p3_params=(debug filesystem)
 
-if ! diff -u --label "$file, with a synchronous init" --label "$p2_file" \
-    <(wasm-tools component wit --no-docs "$file" | sed 's/: async func(/: func(/') \
-    <(wasm-tools component wit --no-docs "$p2_file") >&2; then
-    echo "$p2_file must declare what $file does, with a synchronous \`init\`." >&2
+# Print the declarations of `$file` as `$p2_file` must have them.
+expected_p2() {
+    local edits=(-e 's/: async func(/: func(/') param
+    for param in "${p3_params[@]}"; do
+        edits+=(-e "s/, $param: bool//")
+    done
+    wasm-tools component wit --no-docs "$file" | sed "${edits[@]}"
+}
+
+if ! diff -u --label "$file, as expected for wasm32-wasip2" --label "$p2_file" \
+    <(expected_p2) <(wasm-tools component wit --no-docs "$p2_file") >&2; then
+    echo "$p2_file must declare what $file does, with a synchronous \`init\` without the" \
+        "parameters ${p3_params[*]}." >&2
     exit 1
 fi
 

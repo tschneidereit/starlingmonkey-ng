@@ -10,6 +10,7 @@ pub mod writable;
 
 pub use support::AlgorithmArg;
 
+use js::error::ExnThrown;
 use js::gc::scope::Scope;
 use js::Object;
 use readable::readable_stream::ReadableStreamImpl;
@@ -44,18 +45,23 @@ pub fn add_to_global(scope: &Scope<'_>, global: Object<'_>) {
     readable::native_pump::NativePump::add_to_global(scope, global);
     js::iteration::AsyncIteratorRecord::add_to_global(scope, global);
 
+    // A failure leaves its exception pending, which fails the creation of the global.
+    let _ = finish_setup(scope);
+}
+
+/// The steps of [`add_to_global`] that follow the registration of the classes.
+fn finish_setup(scope: &Scope<'_>) -> Result<(), ExnThrown> {
     // Chain the async iterator's prototype under `%AsyncIteratorPrototype%` so it
     // inherits `[Symbol.asyncIterator]` (returning `this`).
     if let Some(proto) = js::class::get_prototype_object_for::<
         readable::async_iterator::ReadableStreamAsyncIteratorImpl,
     >(scope)
     {
-        if let Ok(async_proto) = js::class::get_async_iterator_prototype(scope) {
-            let _ = proto.set_prototype(scope, async_proto);
-        }
+        let async_proto = js::class::get_async_iterator_prototype(scope)?;
+        proto.set_prototype(scope, async_proto)?;
         // The default async iterator prototype has no `constructor` property
         // (per WebIDL §3.7.10.1, only `next`/`return`).
-        let _ = proto.delete_property(scope, c"constructor");
+        proto.delete_property(scope, c"constructor")?;
     }
 
     // WebIDL `async iterable<chunk>`: `ReadableStream.prototype[@@asyncIterator]`
@@ -76,6 +82,7 @@ pub fn add_to_global(scope: &Scope<'_>, global: Object<'_>) {
         js::class_spec::JSProtoKey::JSProto_Uint8Array,
         js::class_spec::JSProtoKey::JSProto_DataView,
     ] {
-        let _ = js::class::get_class_object(scope, key);
+        js::class::get_class_object(scope, key)?;
     }
+    Ok(())
 }

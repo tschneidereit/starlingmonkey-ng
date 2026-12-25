@@ -58,6 +58,22 @@ fn event_stop_propagation_and_cancel_bubble() {
     );
 }
 
+/// Dispatching an event whose propagation was stopped before runs no listeners, and dispatching it
+/// again runs them.
+#[test]
+fn dispatching_an_event_with_stopped_propagation() {
+    assert_eq!(
+        eval(
+            "var target = new EventTarget(); var calls = 0; \
+             target.addEventListener('x', () => calls++); \
+             var e = new Event('x'); e.stopPropagation(); \
+             target.dispatchEvent(e); var first = calls; \
+             target.dispatchEvent(e); first + ',' + calls"
+        ),
+        "0,1"
+    );
+}
+
 // ── Event.initEvent (only Event-initEvent.html otherwise) ──
 
 #[test]

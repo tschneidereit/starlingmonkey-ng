@@ -561,9 +561,7 @@ pub struct ComponentizeOptions<'a> {
     /// Whether to build a debuggable component. Instances resumed from its
     /// snapshot start a debug session from the `STARLING_DEBUG` environment
     /// variable, and the component keeps the `wasi:sockets` imports that the
-    /// debug connection uses. The entry module is then named by its path in
-    /// the guest, `/` followed by its path relative to `base_directory`, if it
-    /// is a file there. `disabled` can't contain
+    /// debug connection uses. `disabled` can't contain
     /// [`finalize::WasiApiSet::Sockets`] if this is set.
     ///
     /// If this isn't set, [`finalize::WasiApiSet::Sockets`] is disabled, except
@@ -757,8 +755,8 @@ pub async fn componentize(
     let js = js.into();
     let main_path = base_directory.and_then(|base| path_in(Path::new(js.name), base));
     let main_name = match &main_path {
-        Some(path) if debug => format!("/{path}"),
-        _ => js.name.to_string(),
+        Some(path) => format!("/{path}"),
+        None => js.name.to_string(),
     };
     let mut wasi = WasiCtxBuilder::new();
     if let Some(dir) = base_directory {
@@ -961,8 +959,9 @@ fn path_in(file: &Path, base: &Path) -> Option<String> {
 /// A JavaScript module's source, and the name shown for it in stack traces and
 /// error messages. A `&str` converts to a source named `main.js`.
 ///
-/// If the name is the path of a file in the base directory, a module that
-/// imports that file gets this module.
+/// If the name is the path of a file in the base directory, the module is shown
+/// under its path in the guest, `/` followed by its path relative to the base
+/// directory, and a module that imports that file gets this module.
 #[derive(Clone, Copy, Debug)]
 pub struct JsSource<'a> {
     pub name: &'a str,

@@ -150,6 +150,11 @@ pub struct RuntimeConfig {
     /// taken (see [`EventLoop::ensure_idle_for_snapshot`](crate::event_loop::EventLoop::ensure_idle_for_snapshot)).
     #[arg(skip)]
     pub pre_initialize: bool,
+
+    /// Define `SharedArrayBuffer` and `Atomics` on every global, and let `Atomics.wait` block,
+    /// without cross-origin isolation.
+    #[arg(skip)]
+    pub shared_memory: bool,
 }
 
 impl RuntimeConfig {

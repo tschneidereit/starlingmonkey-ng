@@ -202,10 +202,12 @@ impl BodySender {
         send_on(&mut self.0, Err(Error(message))).await
     }
 
-    /// Abort the body with an error without waiting for capacity. If the channel is full, the
-    /// error is not queued and the body ends after the chunks already queued.
-    pub fn fail(mut self, message: String) {
-        let _ = self.0.try_send(Err(Error(message)));
+    /// Abort the body with an error, after the chunks already queued, without waiting for
+    /// capacity.
+    pub fn fail(self, message: String) {
+        // A new sender can queue one item even if the channel is full, so this only fails if the
+        // receiver was dropped.
+        let _ = self.0.clone().try_send(Err(Error(message)));
     }
 }
 
@@ -264,6 +266,12 @@ pub fn isomorphic_decode(bytes: &[u8]) -> String {
 /// A transport error (DNS, connection, TLS, protocol, …).
 #[derive(Debug, Clone)]
 pub struct Error(pub String);
+
+impl Error {
+    pub fn new(message: impl Into<String>) -> Self {
+        Error(message.into())
+    }
+}
 
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

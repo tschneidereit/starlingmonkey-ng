@@ -135,15 +135,9 @@ pub(crate) fn read_all_bytes_chunk_steps(
     // Step 2: Append the bytes represented by chunk to bytes.
     let mut data = state.data_mut();
     let bytes = &mut data.bytes;
-    let appended = array.with_slice(|chunk| {
-        let reserved = bytes.try_reserve(chunk.len()).is_ok();
-        if reserved {
-            bytes.extend_from_slice(chunk);
-        }
-        reserved
-    });
+    let appended = array.with_slice(|chunk| js::typedarray::try_append(bytes, chunk));
     drop(data);
-    if !appended {
+    if appended.is_err() {
         OutOfMemory.throw(scope);
         let promise = state.data().promise.get(scope);
         return promise.reject_with_pending(scope);

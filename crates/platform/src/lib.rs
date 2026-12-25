@@ -5,10 +5,9 @@
 //!
 //! Builtins call the backend-agnostic APIs here. Each capability holds its
 //! platform-agnostic parts in one module and its backends in `<capability>_native`,
-//! `<capability>_p2` and `<capability>_p3` modules, selected with `#[cfg]` on
-//! `target_arch` and `target_env`. The capabilities are HTTP ([`http`]), used by `fetch`,
-//! the monotonic clock ([`clock`]), and on wasm, running futures on the host's executor
-//! ([`task`]).
+//! `<capability>_p2` and `<capability>_p3` modules, or `<capability>_wasm` for both wasm targets,
+//! selected with `#[cfg]` on `target_arch` and `target_env`. The capabilities are HTTP
+//! ([`http`]), used by `fetch`, the monotonic clock ([`clock`]), and on wasm, running futures on the host's executor ([`task`]).
 
 pub mod clock;
 pub mod http;

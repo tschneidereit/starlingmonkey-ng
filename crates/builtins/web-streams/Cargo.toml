@@ -10,6 +10,10 @@ edition.workspace = true
 # No unit tests. This skips building the (SpiderMonkey-sized) lib test harness binary.
 test = false
 
+[features]
+# For `cargo test --features debugmozjs`.
+debugmozjs = ["js/debugmozjs", "libstarling/debugmozjs"]
+
 [dependencies]
 smallvec.workspace = true
 core-runtime.workspace = true

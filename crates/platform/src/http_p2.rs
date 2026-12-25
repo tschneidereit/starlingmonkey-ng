@@ -290,6 +290,10 @@ impl HostBodyWriter for BodyWriter {
             }
         }
     }
+
+    async fn is_open(&mut self) -> bool {
+        self.stream.check_write().is_ok()
+    }
 }
 
 /// The resource an incoming body was consumed from, which the host requires to outlive it.

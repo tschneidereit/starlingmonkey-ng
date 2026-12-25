@@ -294,11 +294,7 @@ impl Event {
     /// Used in some tests, but not part of the stable public API.
     #[doc(hidden)]
     pub fn start_dispatching(&self) {
-        debug_assert!(!self.data().flags.intersects(
-            EventFlags::DISPATCH
-                | EventFlags::STOP_PROPAGATION
-                | EventFlags::STOP_IMMEDIATE_PROPAGATION,
-        ));
+        debug_assert!(!self.data().flags.contains(EventFlags::DISPATCH));
         self.data_mut().flags.set(EventFlags::DISPATCH, true);
     }
 

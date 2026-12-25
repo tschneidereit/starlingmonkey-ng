@@ -9,6 +9,7 @@ use js::builtins::IsPrimitive;
 use js::builtins::{Boolean, Double, Int32, Null, StringPrimitive, SymbolPrimitive, Undefined};
 use js::conversion::{ConversionBehavior, FromJSVal, ToJSVal};
 use js::error::{CapturedError, ExnThrown};
+use js::prelude::HandleValue;
 use js::value;
 use js::Array;
 use js::Date;
@@ -532,13 +533,13 @@ fn test_js_api_with_runtime() {
             assert_eq!(result.to_int32(), 42);
         }
 
-        // Callback that returns an error
+        // Callback that throws
         {
             let fun = js::Function::new_callback(
                 &scope,
                 c"fail",
                 0,
-                |_scope, _args, _| Err(ExnThrown),
+                |scope, _args, _| Err(js::error::throw_type_error(scope, c"fail")),
                 (),
             )
             .expect("new_callback should succeed");
@@ -607,9 +608,14 @@ fn test_queue_microtask() {
     )
     .unwrap();
 
-    let thrower =
-        js::Function::new_callback(&scope, c"thrower", 0, |_scope, _args, _| Err(ExnThrown), ())
-            .unwrap();
+    let thrower = js::Function::new_callback(
+        &scope,
+        c"thrower",
+        0,
+        |scope, _args, _| Err(js::error::throw_type_error(scope, c"thrower")),
+        (),
+    )
+    .unwrap();
 
     // Nothing runs until the queue is drained.
     js::jobs::queue_microtask(&scope, &record).unwrap();
@@ -676,6 +682,64 @@ fn held_jobs_run_on_the_next_drain_after_the_hold() {
     let joined = js::compile::evaluate(&scope, "globalThis.__order.join('')").unwrap();
     let joined = String::from_jsval(&scope, joined, ()).unwrap();
     assert_eq!(joined, "lh");
+}
+
+/// Promises that get a handler before `take_unhandled_rejections` is called aren't returned by it,
+/// in whichever order they get one.
+#[test]
+fn handled_rejections_are_not_reported() {
+    let rt = Runtime::init(&RuntimeConfig::default()).expect("runtime init");
+    let scope = rt.default_global();
+    js::compile::evaluate(
+        &scope,
+        "globalThis.rejected = Array.from({ length: 6 }, (_, i) => Promise.reject(i)); \
+         for (const i of [0, 1, 3, 5, 4]) rejected[i].catch(() => {}); 0",
+    )
+    .unwrap();
+    let unhandled = js::jobs::take_unhandled_rejections(&scope);
+    let rejected = js::compile::evaluate(&scope, "rejected[2]").unwrap();
+    assert_eq!(unhandled.len(), 1);
+    assert!(unhandled[0].as_value() == rejected.get());
+}
+
+/// Rejected promises are only returned to a scope of their own compartment, and
+/// `js::jobs::forget` drops those of its scope's compartment.
+#[test]
+fn rejections_are_taken_and_forgotten_per_compartment() {
+    let rt = Runtime::init(&RuntimeConfig::default()).expect("runtime init");
+    let scope = rt.default_global();
+    let source = "globalThis.rejected = [Promise.reject(1), Promise.reject(2)]; 0";
+    js::compile::evaluate(&scope, source).unwrap();
+    {
+        let other = rt.new_global().expect("a new global");
+        js::compile::evaluate(&other, source).unwrap();
+        assert_eq!(js::jobs::take_unhandled_rejections(&other).len(), 2);
+        js::compile::evaluate(&other, source).unwrap();
+        js::jobs::forget(&other);
+        assert!(js::jobs::take_unhandled_rejections(&other).is_empty());
+    }
+    assert_eq!(js::jobs::take_unhandled_rejections(&scope).len(), 2);
+}
+
+/// A growable `SharedArrayBuffer` casts to `js::SharedArrayBuffer`, whose bytes have the buffer's
+/// current length.
+#[test]
+fn growable_shared_array_buffers_are_shared_array_buffers() {
+    let config = RuntimeConfig {
+        shared_memory: true,
+        ..Default::default()
+    };
+    let rt = Runtime::init(&config).expect("runtime init");
+    let scope = rt.default_global();
+    let buffer = js::compile::evaluate(
+        &scope,
+        "const growable = new SharedArrayBuffer(2, { maxByteLength: 8 }); \
+         growable.grow(4); new Uint8Array(growable)[3] = 7; growable",
+    )
+    .unwrap();
+    let buffer = Object::from_value(&scope, buffer).unwrap();
+    let buffer = buffer.cast::<js::SharedArrayBuffer>().unwrap();
+    assert!(buffer.with_bytes(|bytes| bytes == [0, 0, 0, 7]));
 }
 
 /// Jobs held while `run_jobs` drains the queue, as by a breakpoint in a microtask, run in the same
@@ -754,6 +818,56 @@ fn array_buffer_transfer_moves_the_contents() {
     assert_eq!(moved_empty.byte_length(), 0);
 }
 
+/// A `FinalizationRegistry` cleanup stays queued while a global in another compartment drains the
+/// queue, and runs when its registry's compartment drains it.
+#[test]
+fn finalization_cleanups_run_in_their_registrys_compartment() {
+    let rt = Runtime::init(&RuntimeConfig::default()).expect("runtime init");
+    let scope = rt.default_global();
+    js::compile::evaluate(
+        &scope,
+        "globalThis.registry = new FinalizationRegistry((held) => { globalThis.cleaned = held; });\n\
+         registry.register({}, 'held');",
+    )
+    .unwrap();
+    js::gc::gc(&scope, js::gc::GCReason::API);
+    assert!(core_runtime::finalization::has_pending());
+    {
+        let other = rt.new_global().expect("a new global");
+        core_runtime::finalization::run_pending(&other);
+        assert!(core_runtime::finalization::has_pending());
+    }
+    core_runtime::finalization::run_pending(&scope);
+    assert!(!core_runtime::finalization::has_pending());
+    let cleaned = js::compile::evaluate(&scope, "globalThis.cleaned").unwrap();
+    assert_eq!(String::from_jsval(&scope, cleaned, ()).unwrap(), "held");
+}
+
+/// `finalization::forget` drops the queued `FinalizationRegistry` cleanups of its scope's
+/// compartment, and only those.
+#[test]
+fn forgotten_finalization_cleanups_do_not_run() {
+    let rt = Runtime::init(&RuntimeConfig::default()).expect("runtime init");
+    let scope = rt.default_global();
+    js::compile::evaluate(
+        &scope,
+        "globalThis.registry = new FinalizationRegistry((held) => { globalThis.cleaned = held; });\n\
+         registry.register({}, 'held');",
+    )
+    .unwrap();
+    js::gc::gc(&scope, js::gc::GCReason::API);
+    {
+        let other = rt.new_global().expect("a new global");
+        core_runtime::finalization::forget(&other);
+        assert!(core_runtime::finalization::has_pending());
+    }
+    core_runtime::finalization::forget(&scope);
+    assert!(!core_runtime::finalization::has_pending());
+    core_runtime::finalization::run_pending(&scope);
+    let cleaned = js::compile::evaluate(&scope, "globalThis.cleaned").unwrap();
+    assert!(cleaned.is_undefined());
+}
+
 /// Byte access to a cross-compartment wrapper of an `ArrayBuffer` or a typed array reads the
 /// wrapped object's bytes.
 #[test]
@@ -765,7 +879,7 @@ fn byte_access_reads_through_cross_compartment_wrappers() {
     let value = js::compile::evaluate(&scope, "new Uint8Array([5, 6]).buffer").unwrap();
     let buffer = Object::from_value(&scope, value).unwrap();
 
-    let other = rt.new_global();
+    let other = rt.new_global().expect("a new global");
     let wrapped_array = array.wrap_object(&other).unwrap();
     let wrapped_buffer = buffer.wrap_object(&other).unwrap();
     assert_ne!(wrapped_array.as_raw(), array.as_raw());
@@ -827,7 +941,7 @@ fn weak_collection_keys_read_through_cross_compartment_wrappers() {
         .unwrap()
         .is_none());
 
-    let other = rt.new_global();
+    let other = rt.new_global().expect("a new global");
     let wrapped_key = key.wrap_object(&other).unwrap();
     let wrapped_map = map.wrap_object(&other).unwrap();
     let wrapped_set = set.wrap_object(&other).unwrap();
@@ -915,7 +1029,79 @@ fn strings_convert_to_utf8_from_either_representation() {
         let value = js::compile::evaluate(&scope, source).unwrap();
         let s = js::string::Str::from_value(&scope, value).unwrap();
         assert_eq!(s.to_utf8(&scope).unwrap(), *expected, "{source}");
+        let array = js::Uint8Array::from_utf8_of(&scope, s).unwrap();
+        let equal = array.with_slice(|bytes| bytes == expected.as_bytes());
+        assert!(equal, "{source}");
     }
+}
+
+/// `try_zeroed` returns `None` if the allocation fails, and `try_append` appends the bytes.
+#[test]
+fn fallible_byte_allocations() {
+    use js::typedarray::{try_append, try_zeroed};
+
+    assert_eq!(try_zeroed(0), Some(Vec::new()));
+    assert_eq!(try_zeroed(3), Some(vec![0; 3]));
+    assert_eq!(try_zeroed(usize::MAX), None);
+
+    let mut bytes = b"ab".to_vec();
+    try_append(&mut bytes, b"cd").unwrap();
+    assert_eq!(bytes, b"abcd");
+}
+
+/// `Promise::react` and `Promise::react_ignoring_unhandled_rejection` call the callback for the
+/// promise's outcome with the value or reason and the payload.
+#[test]
+fn promise_reactions_get_the_outcome_and_the_payload() {
+    let rt = Runtime::init(&RuntimeConfig::default()).expect("runtime init");
+    let scope = rt.default_global();
+
+    fn log(
+        scope: &js::gc::scope::Scope<'_>,
+        log: HandleValue<'_>,
+        outcome: &str,
+        value: HandleValue<'_>,
+    ) -> Result<js::native::Value, ExnThrown> {
+        let log = Object::from_value(scope, log).unwrap();
+        let entry = format!(
+            "{outcome} {}",
+            String::from_jsval(scope, value, ()).unwrap()
+        );
+        js::Function::call_by_name(scope, log.handle(), c"push", &[entry.as_str()])?;
+        Ok(value::undefined())
+    }
+    fn fulfilled(
+        scope: &js::gc::scope::Scope<'_>,
+        args: js::function::CallbackArgs<'_>,
+        payload: HandleValue<'_>,
+    ) -> Result<js::native::Value, ExnThrown> {
+        log(scope, payload, "fulfilled", args.get(0))
+    }
+    fn rejected(
+        scope: &js::gc::scope::Scope<'_>,
+        args: js::function::CallbackArgs<'_>,
+        payload: HandleValue<'_>,
+    ) -> Result<js::native::Value, ExnThrown> {
+        log(scope, payload, "rejected", args.get(0))
+    }
+
+    let payload = js::compile::evaluate(&scope, "globalThis.log = []").unwrap();
+    for source in ["Promise.resolve('value')", "Promise.reject('reason')"] {
+        let promise = js::compile::evaluate(&scope, source).unwrap();
+        let promise = Promise::from_jsval(&scope, promise, ()).unwrap();
+        promise
+            .react(&scope, payload, Some(fulfilled), Some(rejected))
+            .unwrap();
+        promise
+            .react_ignoring_unhandled_rejection(&scope, payload, Some(fulfilled), None)
+            .unwrap();
+    }
+    js::jobs::run_jobs(&scope);
+    let entries = js::compile::evaluate(&scope, "log.join()").unwrap();
+    assert_eq!(
+        String::from_jsval(&scope, entries, ()).unwrap(),
+        "fulfilled value,fulfilled value,rejected reason"
+    );
 }
 
 /// Calling a value that isn't callable from native code throws a `TypeError` naming the method or

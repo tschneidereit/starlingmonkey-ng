@@ -33,6 +33,10 @@
 //! [`try_copy`]. `copy_bytes` returns an owned copy and reports out of memory if allocating it
 //! fails.
 //!
+//! Views of a `SharedArrayBuffer` and the buffer itself are accessed the same way. That is sound
+//! because the runtime runs JavaScript on a single thread and gives no other thread access to a
+//! `SharedArrayBuffer`'s memory, so nothing writes to the memory while a closure runs.
+//!
 //! A closure that uses the scope doesn't compile:
 //!
 //! ```compile_fail,E0277
@@ -46,6 +50,7 @@
 //! `TypedArray<T, S>` wrapper are an internal implementation detail of this
 //! module and are not part of the public surface.
 
+use std::collections::TryReserveError;
 use std::os::raw::c_void;
 use std::ptr::NonNull;
 
@@ -372,6 +377,13 @@ impl JSType for SharedArrayBuffer {
     fn js_class() -> *const JSClass {
         crate::class::proto_key_to_class(JSProtoKey::JSProto_SharedArrayBuffer)
     }
+
+    /// Fixed-length and growable `SharedArrayBuffer`s have different classes.
+    #[inline]
+    unsafe fn is_instance(obj: *mut JSObject) -> bool {
+        // SAFETY: `obj` is a valid object pointer, per the trait's contract.
+        unsafe { JS::IsSharedArrayBufferObject(obj) }
+    }
 }
 
 impl<'s> Stack<'s, SharedArrayBuffer> {
@@ -379,6 +391,12 @@ impl<'s> Stack<'s, SharedArrayBuffer> {
     pub fn new(scope: &'s Scope<'_>, byte_length: usize) -> Result<Self, ExnThrown> {
         let obj = unsafe { wrappers2::NewSharedArrayBuffer(scope.cx_mut(), byte_length) };
         root_or_throw(scope, obj)
+    }
+
+    /// Call `f` with the buffer's bytes. See the [module docs](self#byte-access).
+    pub fn with_bytes<R>(self, f: impl FnOnce(&[u8]) -> R + Send) -> R {
+        // SAFETY: `self` is a live `SharedArrayBuffer`, and `f` can't run a GC.
+        f(unsafe { slice_from_parts(shared_array_buffer_length_and_data(self.as_raw())) })
     }
 }
 
@@ -438,6 +456,24 @@ pub enum ViewKind {
 }
 
 impl ViewKind {
+    /// Whether this is an integer typed array kind: `Int8Array`, `Uint8Array`,
+    /// `Uint8ClampedArray`, `Int16Array`, `Uint16Array`, `Int32Array`, `Uint32Array`,
+    /// `BigInt64Array` or `BigUint64Array`.
+    pub fn is_integer_array(self) -> bool {
+        matches!(
+            self,
+            ViewKind::Int8
+                | ViewKind::Uint8
+                | ViewKind::Uint8Clamped
+                | ViewKind::Int16
+                | ViewKind::Uint16
+                | ViewKind::Int32
+                | ViewKind::Uint32
+                | ViewKind::BigInt64
+                | ViewKind::BigUint64
+        )
+    }
+
     /// The name of the view kind's constructor, such as `Uint8Array`.
     pub fn name(self) -> &'static str {
         match self {
@@ -491,12 +527,25 @@ impl<'s> Stack<'s, ArrayBufferView> {
         unsafe { mozjs::jsapi::JS_GetArrayBufferViewByteOffset(self.as_raw()) }
     }
 
-    /// Get this view's underlying `ArrayBuffer` (its `[[ViewedArrayBuffer]]`).
+    /// Whether this view's buffer is a `SharedArrayBuffer`.
+    pub fn is_shared(self) -> bool {
+        // SAFETY: `self` is a live, rooted array buffer view.
+        unsafe { JS::IsArrayBufferViewShared(self.as_raw()) }
+    }
+
+    /// Get this view's underlying `ArrayBuffer` (its `[[ViewedArrayBuffer]]`). Throws a `TypeError`
+    /// if the buffer is a `SharedArrayBuffer`.
     ///
     /// Materialising the buffer can allocate (a view created over inline data
     /// gets a buffer object on demand), so a context is required and the result
     /// is rooted.
     pub fn viewed_buffer(self, scope: &'s Scope<'_>) -> Result<Stack<'s, ArrayBuffer>, ExnThrown> {
+        if self.is_shared() {
+            return Err(crate::error::throw_type_error(
+                scope,
+                c"The view's buffer must not be a SharedArrayBuffer",
+            ));
+        }
         let mut is_shared = false;
         // SAFETY: `self` is a live, rooted array buffer view.
         let obj = unsafe {
@@ -663,6 +712,27 @@ pub fn try_copy(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(copy)
 }
 
+/// Append `bytes` to `out`. If the room for them can't be allocated, returns an error and leaves
+/// `out` as it was.
+pub fn try_append(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), TryReserveError> {
+    out.try_reserve(bytes.len())?;
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+/// `length` zero bytes, or `None` if allocating them fails.
+pub fn try_zeroed(length: usize) -> Option<Vec<u8>> {
+    if length == 0 {
+        return Some(Vec::new());
+    }
+    let layout = std::alloc::Layout::array::<u8>(length).ok()?;
+    // SAFETY: `layout` has a non-zero size.
+    let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+    // SAFETY: `ptr` was allocated by the global allocator with `layout`, and its `length` bytes are
+    // initialized to zero.
+    (!ptr.is_null()).then(|| unsafe { Vec::from_raw_parts(ptr, length, length) })
+}
+
 // ---------------------------------------------------------------------------
 // Typed array specializations
 // ---------------------------------------------------------------------------
@@ -754,6 +824,17 @@ impl<'s, T: TypedArrayKind> Stack<'s, T> {
 }
 
 impl<'s> Stack<'s, Uint8Array> {
+    /// Create a `Uint8Array` of the UTF-8 encoding of `string`, with each lone surrogate as U+FFFD.
+    pub fn from_utf8_of(
+        scope: &'s Scope<'_>,
+        string: crate::JSString<'_>,
+    ) -> Result<Self, ExnThrown> {
+        let length = string.utf8_length(scope)?;
+        let array = Self::new(scope, length)?;
+        string.write_utf8(scope, array.as_array_buffer_view(), 0..length)?;
+        Ok(array)
+    }
+
     /// Construct a `Uint8Array` viewing the region `[byte_offset,
     /// byte_offset + length)` of `buffer`, without copying.
     ///
@@ -775,6 +856,24 @@ impl<'s> Stack<'s, Uint8Array> {
             )
         };
         root_or_throw(scope, obj)
+    }
+}
+
+/// The data pointer and element count of the typed array `obj`, whose elements are of type `E`, for
+/// a view of an `ArrayBuffer` or a `SharedArrayBuffer`. A detached array yields a null pointer and a
+/// length of zero.
+///
+/// # Safety
+///
+/// `obj` must be a non-null typed array with elements of type `E`.
+unsafe fn typed_array_length_and_data<E>(obj: *mut JSObject) -> (*mut E, usize) {
+    let mut is_shared = false;
+    let nogc = JS::AutoRequireNoGC { _address: 0 };
+    let data = mozjs::jsapi::JS_GetArrayBufferViewData(obj, &mut is_shared, &nogc);
+    if data.is_null() {
+        (std::ptr::null_mut(), 0)
+    } else {
+        (data.cast(), mozjs::jsapi::JS_GetTypedArrayLength(obj))
     }
 }
 
@@ -810,10 +909,7 @@ macro_rules! typed_array_marker {
                 // `length_and_data` requires an unwrapped typed array.
                 let obj = <$tag as TypedArrayElement>::unwrap_array(obj);
                 debug_assert!(!obj.is_null(), concat!("expected a ", $name));
-                match <$tag as TypedArrayElement>::length_and_data(obj) {
-                    Some(data) => (data.as_ptr().cast(), data.len()),
-                    None => (std::ptr::null_mut(), 0),
-                }
+                typed_array_length_and_data(obj)
             }
         }
 
@@ -868,7 +964,7 @@ typed_array_marker!(Float64Array, "Float64Array", JSProto_Float64Array, Float64)
 /// so the marker is written out against the JSAPI entry points directly.
 // TODO: add element tags to mozjs and remove the need for this.
 macro_rules! bigint_typed_array_marker {
-    ($Marker:ident, $name:literal, $proto:ident, $elem:ty, $new:ident, $data:ident, $unwrap:ident) => {
+    ($Marker:ident, $name:literal, $proto:ident, $elem:ty, $new:ident, $unwrap:ident) => {
         #[doc = concat!("Marker type for JavaScript `", $name, "` objects.")]
         pub struct $Marker;
 
@@ -897,15 +993,7 @@ macro_rules! bigint_typed_array_marker {
             }
 
             unsafe fn length_and_data(obj: *mut JSObject) -> (*mut Self::Element, usize) {
-                let mut is_shared = false;
-                let nogc = JS::AutoRequireNoGC { _address: 0 };
-                let data = mozjs::jsapi::$data(obj, &mut is_shared, &nogc);
-                debug_assert!(!is_shared, "expected an unshared typed array");
-                if data.is_null() {
-                    (std::ptr::null_mut(), 0)
-                } else {
-                    (data, mozjs::jsapi::JS_GetTypedArrayLength(obj))
-                }
+                typed_array_length_and_data(obj)
             }
         }
 
@@ -947,7 +1035,6 @@ bigint_typed_array_marker!(
     JSProto_BigInt64Array,
     i64,
     JS_NewBigInt64Array,
-    JS_GetBigInt64ArrayData,
     UnwrapBigInt64Array
 );
 bigint_typed_array_marker!(
@@ -956,7 +1043,6 @@ bigint_typed_array_marker!(
     JSProto_BigUint64Array,
     u64,
     JS_NewBigUint64Array,
-    JS_GetBigUint64ArrayData,
     UnwrapBigUint64Array
 );
 
@@ -988,6 +1074,20 @@ unsafe fn array_buffer_length_and_data(obj: *mut JSObject) -> (*mut u8, usize) {
     let mut data: *mut u8 = std::ptr::null_mut();
     JS::GetArrayBufferLengthAndData(obj, &mut length, &mut is_shared, &mut data);
     debug_assert!(!is_shared, "expected an unshared ArrayBuffer");
+    (data, length)
+}
+
+/// Read the data pointer and length of a `SharedArrayBuffer`.
+///
+/// # Safety
+///
+/// `obj` must be a live `SharedArrayBuffer` object, or a cross-compartment wrapper of one. The
+/// returned pointer is valid only until the next GC.
+unsafe fn shared_array_buffer_length_and_data(obj: *mut JSObject) -> (*mut u8, usize) {
+    let length = JS::GetSharedArrayBufferByteLength(obj);
+    let mut is_shared = false;
+    let nogc = JS::AutoRequireNoGC { _address: 0 };
+    let data = JS::GetSharedArrayBufferData(obj, &mut is_shared, &nogc);
     (data, length)
 }
 

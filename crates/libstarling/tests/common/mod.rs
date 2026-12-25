@@ -81,12 +81,23 @@ pub fn start_serve_config(config: RuntimeConfig) -> ServeHandle {
 /// The listener is bound before this returns, so a request made right away waits in its backlog
 /// until the script has finished evaluating.
 pub fn start_serve_on(listener: TcpListener, config: RuntimeConfig) -> ServeHandle {
+    start_serve_registering(listener, config, || {})
+}
+
+/// Like [`start_serve_on`], but calls `register` on the server's thread before the runtime is
+/// created, to register global initializers.
+pub fn start_serve_registering(
+    listener: TcpListener,
+    config: RuntimeConfig,
+    register: fn(),
+) -> ServeHandle {
     let port = listener.local_addr().unwrap().port();
     let (shutdown_tx, shutdown_rx) = futures_channel::oneshot::channel();
     let thread = std::thread::spawn(move || {
         // `run` does this before serving; the test calls `serve` directly, so register here.
         libstarling::apply_pre_init_config(&config).expect("valid config");
         libstarling::register_builtins();
+        register();
         let _ = libstarling::serve_native::serve_with_shutdown(config, listener, async {
             let _ = shutdown_rx.await;
         });

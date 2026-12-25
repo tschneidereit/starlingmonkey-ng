@@ -40,7 +40,7 @@ fn async_stacks_flag_records_async_parent_frames() {
 fn debuggee_realms_record_async_parent_frames() {
     let rt = Runtime::init(&RuntimeConfig::default()).expect("runtime init");
     {
-        let debugger_scope = rt.new_global();
+        let debugger_scope = rt.new_global().expect("a new global");
         js::debug::define_debugger_object(&debugger_scope, debugger_scope.global().handle())
             .expect("defining Debugger");
         eval_and_read_out(

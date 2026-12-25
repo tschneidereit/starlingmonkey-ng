@@ -14,7 +14,7 @@ use js::gc::handle::Heap;
 use js::gc::scope::Scope;
 use js::native::Value;
 use js::prelude::{HandleValue, OptionHeapExt};
-use js::{value, Function, Promise, PromiseOf};
+use js::{value, Promise, PromiseOf};
 use std::ops::Deref;
 use web_fetch::request::{Request, RequestImpl};
 use web_fetch::response::{Response, ResponseImpl};
@@ -234,13 +234,12 @@ impl FetchEvent {
         // The same reactions that run steps 9 and 10 below; step 5.1's decrement is
         // [`ExtendableEvent::note_lifetime_promise_settled`].
         // Step 9: `Upon rejection` of _r_:
-        let on_fulfilled = Function::new_callback(scope, c"", 1, on_respond_fulfilled, *self)?;
         // Step 10: `Upon fulfillment` of _r_ with _response_:
-        let on_rejected = Function::new_callback(scope, c"", 1, on_respond_rejected, *self)?;
-        r.add_reactions_ignoring_unhandled_rejection(
+        r.react_ignoring_unhandled_rejection(
             scope,
-            Some(*on_fulfilled),
-            Some(*on_rejected),
+            *self,
+            Some(on_respond_fulfilled),
+            Some(on_respond_rejected),
         )?;
         // [inlined `add lifetime promise`] Step 3: Add _promise_ to _event_’s `extend lifetime
         //     promises`.

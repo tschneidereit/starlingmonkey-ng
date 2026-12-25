@@ -363,8 +363,37 @@ mod constructor_tests {
         }
     }
 
+    #[jsclass]
+    struct SetupStyle {
+        label: String,
+        count: u32,
+    }
+
+    #[jsmethods]
+    impl SetupStyle {
+        /// A constructor that initializes an existing instance.
+        #[constructor]
+        fn new(&self, label: String, rest: RestArgs<String>) -> Result<(), js::error::ExnThrown> {
+            let mut data = self.data_mut();
+            data.label = label;
+            data.count = rest.len() as u32;
+            Ok(())
+        }
+
+        #[getter]
+        fn label(&self) -> String {
+            self.data().label.clone()
+        }
+
+        #[getter]
+        fn count(&self) -> u32 {
+            self.data().count
+        }
+    }
+
     fn setup() {
         core_runtime::runtime::register_global_initializer(|scope, global| {
+            SetupStyle::add_to_global(scope, global);
             Tally::add_to_global(scope, global);
             Labelled::add_to_global(scope, global);
         });
@@ -372,6 +401,18 @@ mod constructor_tests {
 
     fn eval(code: &str) -> String {
         eval_with_setup(setup, code)
+    }
+
+    #[test]
+    fn setup_style_constructor_collects_the_variadic_tail() {
+        assert_eq!(
+            eval_with_setup(
+                setup,
+                "const a = new SetupStyle('a', 'x', undefined), b = new SetupStyle('b'); \
+                 [a.label, a.count, b.label, b.count].join()"
+            ),
+            "a,2,b,0"
+        );
     }
 
     #[test]

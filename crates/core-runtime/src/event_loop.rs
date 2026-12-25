@@ -382,8 +382,6 @@ pub struct PendingWork {
 /// The kinds of [`PendingWork`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PendingKind {
-    /// A task waiting for its deadline, labelled with its [`Task::kind`].
-    Timer(&'static str),
     /// A task waiting to be signalled ready or to run, labelled with its [`Task::kind`].
     Task(&'static str),
     /// External interest held through an [`InterestHandle`], such as a stream being read.
@@ -397,7 +395,6 @@ pub enum PendingKind {
 impl std::fmt::Display for PendingKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            PendingKind::Timer(kind) => write!(f, "a pending `{kind}` timer"),
             PendingKind::Task(kind) => write!(f, "a queued `{kind}` task"),
             PendingKind::Interest => f.write_str("an operation that keeps the event loop alive"),
             PendingKind::Future => f.write_str("a host operation in flight"),
@@ -448,8 +445,9 @@ struct TaskEntry {
     /// For timer tasks: the `Instant` at which this task becomes ready.
     /// `None` for non-timer tasks.
     ///
-    /// The reading comes from `platform::clock`, not `std::time`, so a deadline
-    /// taken before a Wizer snapshot is already past when the instance resumes.
+    /// The reading comes from `platform::clock`, not `std::time`, so a timer
+    /// pending when a Wizer snapshot is taken has the time it had left then
+    /// when an instance resumes from the snapshot.
     deadline: Option<Instant>,
     /// Where the task was queued, if origins were being recorded then. See
     /// [`js::stack::record_origins`].
@@ -657,19 +655,30 @@ impl EventLoop {
     /// Queue a task without a deadline, and wake the driver if it is `ready`.
     fn insert_task(&self, task: Box<dyn Task>, ready: bool) -> TaskId {
         let id = self.next_task_id();
-        // Read before `tasks` is borrowed: recording the origin can GC, which traces the loop.
-        let origin = js::stack::current_origin();
         self.shared.tasks.borrow_mut().insert(TaskEntry {
             id,
             task,
             ready,
             deadline: None,
-            origin,
+            origin: None,
         });
+        self.record_origin(id);
         if ready {
             self.notify.notify(1);
         }
         id
+    }
+
+    /// Record the origin of the queued task `id`. Recording the origin can GC, which traces the
+    /// loop, so it happens once the task is in `tasks`, which traces the task's GC pointers, and
+    /// while `tasks` isn't borrowed.
+    fn record_origin(&self, id: TaskId) {
+        let Some(origin) = js::stack::current_origin() else {
+            return;
+        };
+        if let Some(entry) = self.shared.tasks.borrow_mut().entries.get_mut(&id) {
+            entry.origin = Some(origin);
+        }
     }
 
     /// Queue a task with a timer deadline.
@@ -679,7 +688,8 @@ impl EventLoop {
     /// similar, use a deadline of `Instant::now()`.
     pub fn queue_timer(&self, task: Box<dyn Task>, deadline: Instant) -> TaskId {
         let id = self.next_task_id();
-        self.insert_timer(id, task, deadline, js::stack::current_origin());
+        self.insert_timer(id, task, deadline, None);
+        self.record_origin(id);
         id
     }
 
@@ -928,9 +938,13 @@ impl EventLoop {
         js::promise::has_pending_futures(self.loop_id)
     }
 
-    /// `Ok` if this loop holds no work, and otherwise `Err` describing each piece of work it holds
-    /// and where it was created, for a caller about to take a Wizer snapshot, which cannot capture
-    /// pending work.
+    /// `Ok` if this loop holds no [`pending_work`](Self::pending_work), and otherwise `Err`
+    /// describing each piece of it and where it was created, for a caller about to take a Wizer
+    /// snapshot, which cannot hold that work.
+    ///
+    /// Timers are not reported: a snapshot holds them, and an instance resumed from it runs each
+    /// one when the time it had left has passed. The work that is reported holds host resources,
+    /// such as I/O in flight, that a resumed instance doesn't have.
     pub fn ensure_idle_for_snapshot(&self) -> Result<(), String> {
         use std::fmt::Write as _;
 
@@ -963,22 +977,24 @@ impl EventLoop {
         Err(message)
     }
 
-    /// Everything that keeps this loop alive: its tasks, its external interest, the async-promise
-    /// futures it owns, and its pending sends. Each entry's origin is set if origins were being
-    /// recorded when the work was created (see [`js::stack::record_origins`]).
+    /// Everything that keeps this loop alive except its timers: its tasks without a deadline, its
+    /// external interest, the async-promise futures it owns, and its pending sends. Each entry's
+    /// origin is set if origins were being recorded when the work was created (see
+    /// [`js::stack::record_origins`]).
     ///
     /// Tasks come first, in the order they were queued, then interest, then futures, then sends.
     pub fn pending_work(&self) -> Vec<PendingWork> {
         let tasks = self.shared.tasks.borrow();
-        let mut entries: Vec<&TaskEntry> = tasks.entries.values().collect();
+        let mut entries: Vec<&TaskEntry> = tasks
+            .entries
+            .values()
+            .filter(|entry| entry.deadline.is_none())
+            .collect();
         entries.sort_unstable_by_key(|entry| entry.id.0);
         let mut work: Vec<PendingWork> = entries
             .into_iter()
             .map(|entry| PendingWork {
-                kind: match entry.deadline {
-                    Some(_) => PendingKind::Timer(entry.task.kind()),
-                    None => PendingKind::Task(entry.task.kind()),
-                },
+                kind: PendingKind::Task(entry.task.kind()),
                 origin: entry.origin.clone(),
             })
             .collect();
@@ -1214,6 +1230,11 @@ pub async unsafe fn finish_pending_sends<S, F>(
     }
 }
 
+/// How long the event loop runs tasks before it gives the executor a turn. `wasmtime serve` starts
+/// another instance for a request that arrives after an instance yielded and before it continues,
+/// so we don't yield after every step.
+const YIELD_INTERVAL_NS: u64 = 1_000_000;
+
 /// Runs the event loop in an async loop, calling `should_stop` each turn, and returns when it
 /// returns true.
 ///
@@ -1230,6 +1251,7 @@ pub async unsafe fn run_until<S, F>(
     S: Fn(Duration) -> F,
     F: std::future::Future<Output = ()>,
 {
+    let mut running_since = platform::clock::monotonic_ns();
     loop {
         if is_suspended() {
             let ended = SUSPENSION_ENDED.with(Event::listen);
@@ -1274,13 +1296,17 @@ pub async unsafe fn run_until<S, F>(
                 // whose handler outlasts the 4ms nested-timer clamp — never
                 // reaches the await arm below, where async-promise futures
                 // are normally polled: a fetch would never even issue its
-                // request. Give the executor one turn (so the platform
-                // reactor can deliver I/O readiness) and this loop's futures
-                // one poll before re-stepping; completions settle with the
-                // loop active, same as in the await arm.
-                futures_lite::future::yield_now().await;
-                if is_suspended() {
-                    continue;
+                // request. Give the executor a turn every `YIELD_INTERVAL_NS`
+                // (so the platform reactor can deliver I/O readiness) and this
+                // loop's futures one poll before re-stepping. Completions
+                // settle with the loop active, same as in the await arm.
+                let now = platform::clock::monotonic_ns();
+                if now.saturating_sub(running_since) >= YIELD_INTERVAL_NS {
+                    futures_lite::future::yield_now().await;
+                    running_since = platform::clock::monotonic_ns();
+                    if is_suspended() {
+                        continue;
+                    }
                 }
                 let completed = std::future::poll_fn(|cx| {
                     std::task::Poll::Ready(with_event_loop(event_loop, |_| {
@@ -1349,6 +1375,7 @@ pub async unsafe fn run_until<S, F>(
                     drive_futures,
                 )
                 .await;
+                running_since = platform::clock::monotonic_ns();
 
                 if is_suspended() {
                     // A poll only completes futures while no suspension is in effect, and a
@@ -1373,7 +1400,7 @@ pub async unsafe fn run_until<S, F>(
 /// stack through [`js::exception::report`], and clears the pending state, allowing
 /// the event loop to continue. This is called by [`EventLoop::step`] when a
 /// task or microtask throws.
-fn handle_and_clear_exception(scope: &Scope<'_>) {
+pub fn handle_and_clear_exception(scope: &Scope<'_>) {
     if js::exception::is_pending(scope) {
         let captured = js::error::ExnThrown::capture(scope);
         js::exception::report(&format!("Uncaught {}", captured.to_string().trim_end()));
@@ -1508,8 +1535,10 @@ impl Drop for EventLoop {
 /// promise reactions or other microtasks. It drains the job queue and
 /// then clears the weak-reference set for the current "turn".
 ///
-/// Any `FinalizationRegistry` cleanup a collection queued runs first, so a
-/// callback's own microtasks are drained in the same turn. A promise rejected
+/// Any `FinalizationRegistry` cleanup a collection queued for a registry in the
+/// compartment of `scope`'s realm runs first (see
+/// [`crate::finalization::run_pending`]), so a callback's own microtasks are
+/// drained in the same turn. A promise rejected
 /// with no handler attached by the end of the drain is reported by
 /// [`report_unhandled_rejections`]. The messages
 /// [`crate::diagnostics::report_later`] queued are reported last.
@@ -1530,11 +1559,12 @@ pub fn run_microtasks(scope: &Scope<'_>) {
     crate::diagnostics::report_queued();
 }
 
-/// Report each promise that was rejected with no handler attached, and still has none, with the
-/// rejection reason's message and stack, through [`js::exception::report`].
+/// Report each promise in the compartment of `scope`'s realm that was rejected with no handler
+/// attached, and still has none, with the rejection reason's message and stack, through
+/// [`js::exception::report`].
 pub fn report_unhandled_rejections(scope: &Scope<'_>) {
-    for promise in jobs::take_unhandled_rejections(scope) {
-        let Some(reason) = promise.result(scope) else {
+    for rejection in jobs::take_unhandled_rejections(scope) {
+        let Some(reason) = rejection.result(scope) else {
             continue;
         };
         js::exception::set_pending(scope, reason, js::native::ExceptionStackBehavior::Capture);

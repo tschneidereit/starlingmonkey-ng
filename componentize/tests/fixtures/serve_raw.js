@@ -11,10 +11,21 @@
 // `Response` stays visible. A request for `/fail` fails with the `error-code`
 // variant's `internal-error` case instead, thrown as an instance of `ErrorCode`,
 // the class of the handler's `err` type. A request for `/throw` throws an
-// `Error` before `handle` returns, and the `error-code` cannot hold it. The
-// handler is in the package layer.
+// `Error` before `handle` returns, and the `error-code` cannot hold it. For
+// `/timers`, the handler waits 50 ms and responds with how often the interval
+// and the timeout the top level leaves pending have fired. The handler is in
+// the package layer.
 
 import { ErrorCode, Fields, Response as WasiResponse } from "wasi:http/types@0.3";
+
+let ticks = 0;
+let fired = 0;
+setInterval(() => {
+  ticks += 1;
+}, 20);
+setTimeout(() => {
+  fired += 1;
+}, 300);
 
 export const wasiHttp = {
   handler: {
@@ -34,7 +45,11 @@ async function respond(request) {
   if (path === "/fail") {
     throw new ErrorCode({ tag: "internalError", val: `raw ${method} ${path}` });
   }
-  const body = new TextEncoder().encode(`raw ${method} ${path}`);
+  if (path === "/timers") {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  const text = path === "/timers" ? `${ticks} ${fired}` : `raw ${method} ${path}`;
+  const body = new TextEncoder().encode(text);
   // The body is any iterable of chunks, and the trailers a promise of none.
   const [response] = WasiResponse.new(new Fields(), [body], Promise.resolve(undefined));
   return response;

@@ -223,9 +223,7 @@ pub fn future_to_handle(
         move || done.set()
     });
     let state = FutureWrite::new(scope, index, ManuallyDrop::new(writer), done)?;
-    let on_fulfilled = Function::new_callback(scope, c"", 1, future_fulfilled, state)?;
-    let on_rejected = Function::new_callback(scope, c"", 1, future_rejected, state)?;
-    promise.add_reactions(scope, Some(*on_fulfilled), Some(*on_rejected))?;
+    promise.react(scope, state, Some(future_fulfilled), Some(future_rejected))?;
     Ok(rx)
 }
 

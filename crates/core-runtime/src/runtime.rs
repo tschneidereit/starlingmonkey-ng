@@ -88,6 +88,9 @@ js::instance_local! {
 /// functions and constants on every global without creating a dependency
 /// from `core-runtime` to the builtins crate.
 ///
+/// An initializer that leaves an exception pending makes the creation of the
+/// global fail with it.
+///
 /// Must be called before `Runtime::init()` to take effect on the default
 /// global. Registration is idempotent and applies to all future runtimes and global objects.
 pub fn register_global_initializer(init: GlobalInitFn) {
@@ -280,6 +283,9 @@ pub struct Runtime {
     /// instances. The GC trace callback iterates this to trace all event
     /// loops across concurrent invocations.
     invocations: RefCell<InvocationRegistry>,
+    /// Whether globals define `SharedArrayBuffer` and `Atomics`, from
+    /// [`RuntimeConfig::shared_memory`].
+    shared_memory: bool,
 }
 
 impl std::fmt::Debug for Runtime {
@@ -324,6 +330,7 @@ impl Runtime {
             modules: module::ModuleState::default(),
             finalization: crate::finalization::FinalizationState::default(),
             invocations: RefCell::new(InvocationRegistry::new()),
+            shared_memory: config.shared_memory,
         });
 
         // Set before anything can call back into us. Cleared by the `Drop` impl.
@@ -353,10 +360,13 @@ impl Runtime {
         // Ensure `FinalizationRegistry` callbacks get run.
         crate::finalization::install(rt.mozjs_rt_mut().cx());
 
+        if rt.shared_memory {
+            js::context::set_futex_can_wait(rt.mozjs_rt_mut().cx());
+        }
         module::init_module_loader(&rt, config.base_path());
 
         // Create the default global and register builtins.
-        drop(rt.new_global());
+        drop(rt.new_global()?);
         js::jobs::track_unhandled_rejections(&rt.default_global());
         if config.pre_initialize {
             let scope = rt.default_global();
@@ -376,12 +386,12 @@ impl Runtime {
     /// The first global created becomes the runtime's default global (see
     /// [`default_global`](Self::default_global)), later ones are additional realms and leave the
     /// default untouched.
-    pub fn new_global(&self) -> RootScope<'_, js::gc::scope::EnteredRealm> {
+    ///
+    /// Returns an error with the exception's message if an initializer leaves an exception
+    /// pending. The initializers after it aren't called then.
+    pub fn new_global(&self) -> Result<RootScope<'_, js::gc::scope::EnteredRealm>, String> {
         let cx = self.mozjs_rt_mut().cx();
-        // Trace any private data a global initializer stores on the
-        // global via `set_global_private_and_proto`.
-        let mut options = RealmOptions::default();
-        js::class::install_global_private_trace(&mut options);
+        let options = self.realm_options();
         let scope = RootScope::new_global(
             cx,
             &js::class::STARLING_GLOBAL_CLASS,
@@ -403,10 +413,30 @@ impl Runtime {
         let inits = GLOBAL_INITIALIZERS.with(HookList::snapshot);
         for init in inits {
             init(&scope, scope.global());
+            if js::exception::is_pending(&scope) {
+                return Err(format!(
+                    "Setting up the global failed: {}",
+                    js::error::ExnThrown::capture(&scope)
+                ));
+            }
         }
         js::class::fire_on_new_global_object(&scope, scope.global().handle());
 
-        scope
+        Ok(scope)
+    }
+
+    /// The options of the realm of a new global: its private data is traced, and it defines
+    /// `SharedArrayBuffer` and `Atomics` if [`RuntimeConfig::shared_memory`] is set.
+    fn realm_options(&self) -> RealmOptions {
+        // Trace any private data a global initializer stores on the
+        // global via `set_global_private_and_proto`.
+        let mut options = RealmOptions::default();
+        js::class::install_global_private_trace(&mut options);
+        if self.shared_memory {
+            options.creationOptions_.sharedMemoryAndAtomics_ = true;
+            options.creationOptions_.defineSharedArrayBufferConstructor_ = true;
+        }
+        options
     }
 
     /// Enter the default global realm and return a rooting scope for it.

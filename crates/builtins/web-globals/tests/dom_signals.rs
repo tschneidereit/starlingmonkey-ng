@@ -17,33 +17,65 @@
 
 use core_runtime::test_util::eval_with_setup;
 use js::conversion::FromJSVal;
+use js::error::ExnThrown;
+use js::function::{Callback, CallbackArgs};
+use js::gc::scope::Scope;
+use js::native::Value;
+use js::prelude::HandleValue;
+use web_globals::signals::algorithms::{add_native_abort_algorithm, remove_native_abort_algorithm};
 use web_globals::signals::AbortSignal;
 
 fn setup() {
     core_runtime::runtime::register_global_initializer(|scope, global| {
         web_globals::add_to_global(scope, global);
-        // Test-only hook: `__addAbortAlgorithm(signal, fn)` registers `fn` as a
-        // native abort algorithm — the internal API builtins like fetch use —
-        // so tests can exercise algorithm semantics that have no public JS
-        // surface (notably: a throwing algorithm must not short-circuit the
-        // remaining algorithms, the `abort` event, or dependent signals).
-        let helper = js::Function::new_callback(
-            scope,
-            c"__addAbortAlgorithm",
-            2,
-            |scope, args, _| {
-                let signal = AbortSignal::from_jsval_throwing(scope, args.get(0), ())?;
-                let callback = js::Function::from_jsval_throwing(scope, args.get(1), ())?;
-                web_globals::signals::algorithms::add_abort_algorithm(&signal, &callback);
-                Ok(js::value::undefined())
-            },
-            (),
-        )
-        .expect("create __addAbortAlgorithm");
-        global
-            .set_property(scope, c"__addAbortAlgorithm", helper)
-            .expect("install __addAbortAlgorithm");
+        // Test-only hooks: `__addAbortAlgorithm(signal, fn)` registers a native abort algorithm
+        // that calls `fn`, with the internal API builtins like fetch use, and
+        // `__removeAbortAlgorithm(signal, fn)` removes it. They cover semantics without a public JS
+        // surface, such as a throwing algorithm not keeping the remaining algorithms, the `abort`
+        // event and dependent signals from running.
+        for (name, callback) in [
+            (c"__addAbortAlgorithm", add_native as Callback),
+            (c"__removeAbortAlgorithm", remove_native),
+        ] {
+            let helper = js::Function::new_callback(scope, name, 2, callback, ()).unwrap();
+            global.set_property(scope, name, helper).unwrap();
+        }
     });
+}
+
+/// The callback of the algorithms `__addAbortAlgorithm` adds: calls its payload with the reason.
+fn call_payload(
+    scope: &Scope<'_>,
+    args: CallbackArgs<'_>,
+    payload: HandleValue<'_>,
+) -> Result<Value, ExnThrown> {
+    let payload = js::Function::from_jsval_throwing(scope, payload, ())?;
+    js::Function::call(scope, HandleValue::undefined(), payload, &[args.get(0)])?;
+    Ok(js::value::undefined())
+}
+
+/// `__addAbortAlgorithm(signal, fn)`: add a native abort algorithm with `fn` as its payload.
+fn add_native(
+    scope: &Scope<'_>,
+    args: CallbackArgs<'_>,
+    _payload: HandleValue<'_>,
+) -> Result<Value, ExnThrown> {
+    let signal = AbortSignal::from_jsval_throwing(scope, args.get(0), ())?;
+    let payload = js::Function::from_jsval_throwing(scope, args.get(1), ())?;
+    add_native_abort_algorithm(scope, &signal, call_payload, payload)?;
+    Ok(js::value::undefined())
+}
+
+/// `__removeAbortAlgorithm(signal, fn)`: remove the algorithm added for `fn`.
+fn remove_native(
+    scope: &Scope<'_>,
+    args: CallbackArgs<'_>,
+    _payload: HandleValue<'_>,
+) -> Result<Value, ExnThrown> {
+    let signal = AbortSignal::from_jsval_throwing(scope, args.get(0), ())?;
+    let payload = js::Function::from_jsval_throwing(scope, args.get(1), ())?;
+    remove_native_abort_algorithm(&signal, call_payload, *payload);
+    Ok(js::value::undefined())
 }
 
 fn eval(code: &str) -> String {
@@ -157,6 +189,45 @@ fn throwing_abort_algorithm_does_not_short_circuit() {
             "#
         ),
         "algo-2,event"
+    );
+}
+
+/// Native algorithms run in order with the abort reason and their payload, which the signal keeps
+/// alive. A removed algorithm doesn't run, and one that throws doesn't stop the others.
+#[test]
+fn native_abort_algorithms_get_the_reason_and_their_payload() {
+    setup();
+    let rt = core_runtime::runtime::Runtime::init(&core_runtime::config::RuntimeConfig::default())
+        .expect("runtime init");
+    let scope = rt.default_global();
+    js::compile::evaluate(
+        &scope,
+        r#"
+        const events = [];
+        const controller = new AbortController();
+        const removed = () => events.push("removed");
+        __addAbortAlgorithm(controller.signal, reason => events.push("first " + reason));
+        __addAbortAlgorithm(controller.signal, removed);
+        __addAbortAlgorithm(controller.signal, () => { throw new Error("boom"); });
+        __addAbortAlgorithm(controller.signal, reason => events.push("last " + reason));
+        __removeAbortAlgorithm(controller.signal, removed);
+        "#,
+    )
+    .expect("adding the algorithms");
+    js::gc::prepare_for_full_gc(&scope);
+    js::gc::non_incremental_gc(&scope, js::gc::GCOptions::Shrink, js::gc::GCReason::API);
+    let value = js::compile::evaluate(
+        &scope,
+        r#"
+        controller.abort("stop");
+        __addAbortAlgorithm(controller.signal, () => events.push("late"));
+        events.join()
+        "#,
+    )
+    .expect("aborting");
+    assert_eq!(
+        String::from_jsval(&scope, value, ()).unwrap(),
+        "first stop,last stop"
     );
 }
 

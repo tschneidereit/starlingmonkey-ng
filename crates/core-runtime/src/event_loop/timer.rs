@@ -9,8 +9,9 @@
 //! # Global registration
 //!
 //! Call [`install_timer_globals`] to add `setTimeout`, `setInterval`,
-//! `clearTimeout`, and `clearInterval` to a global object. These functions
-//! interact with the event loop via [`with_active_event_loop`].
+//! `clearTimeout`, `clearInterval`, and `queueMicrotask` to a global object.
+//! The timer functions interact with the event loop via
+//! [`with_active_event_loop`].
 
 use platform::clock::Instant;
 use std::time::Duration;
@@ -148,8 +149,8 @@ impl Task for TimerTask {
 // Timer global functions (setTimeout, setInterval, etc.)
 // ---------------------------------------------------------------------------
 
-/// Install `setTimeout`, `setInterval`, `clearTimeout`, and `clearInterval`
-/// on a global object.
+/// Install `setTimeout`, `setInterval`, `clearTimeout`, `clearInterval`, and
+/// `queueMicrotask` on a global object.
 pub fn install_timer_globals(scope: &Scope<'_>, global: js::Object<'_>) {
     timer_globals::add_to_global(scope, global);
 }
@@ -161,7 +162,7 @@ pub enum TimerHandlerArg<'a> {
     String(String),
 }
 
-/// The timer methods of `WindowOrWorkerGlobalScope`.
+/// The timer and microtask methods of `WindowOrWorkerGlobalScope`.
 #[js::macros::jsglobals]
 mod timer_globals {
     use js::error::ExnThrown;
@@ -203,6 +204,27 @@ mod timer_globals {
         // `remove` `this`'s `map of setTimeout and setInterval IDs`[_id_].
         super::with_active_event_loop(|el| el.clear_js_timer(scope, id.unwrap_or(0)));
     }
+
+    /// <https://html.spec.whatwg.org/#dom-queuemicrotask>
+    pub fn queue_microtask(scope: &Scope<'_>, callback: js::Callable<'_>) -> Result<(), ExnThrown> {
+        // Queue a microtask to invoke _callback_ with « » and "report".
+        let job = js::Function::new_callback(scope, c"", 0, super::invoke_microtask, *callback)?;
+        js::jobs::queue_microtask(scope, &job)
+    }
+}
+
+/// The body of a microtask `queueMicrotask` queued, whose payload is its callback: invoke the
+/// callback with no arguments, and report an exception it throws.
+fn invoke_microtask(
+    scope: &Scope<'_>,
+    _args: js::function::CallbackArgs<'_>,
+    payload: HandleValue,
+) -> Result<Value, ExnThrown> {
+    let undefined = scope.root_value(js::value::undefined());
+    if js::Function::call(scope, undefined, payload, js::function::EmptyArgs).is_err() {
+        super::handle_and_clear_exception(scope);
+    }
+    Ok(js::value::undefined())
 }
 
 /// <https://html.spec.whatwg.org/#timer-initialisation-steps>, for `setTimeout` (`repeat` false)

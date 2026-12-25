@@ -24,7 +24,7 @@ use js::error::{ExnThrown, ThrowException, TypeError};
 use js::gc::handle::{Heap, RootedHeap};
 use js::gc::scope::Scope;
 use js::prelude::HandleValue;
-use js::promise::{PromiseFuture, PromiseOutcome};
+use js::promise::PromiseFuture;
 use js::{Object, Promise};
 
 use super::default_reader::{DefaultReader, DefaultReaderImpl};
@@ -393,14 +393,10 @@ fn spawn_write(scope: &Scope<'_>, pump: &NativePump<'_>) {
         return;
     };
     let pump = RootedHeap::new(*pump);
-    let future = async move {
-        let sink = write.await;
-        PromiseOutcome::Resolve(Box::new(move |scope: &Scope<'_>| {
-            write_done(scope, &pump.get(scope), sink);
-            Ok(HandleValue::undefined())
-        }))
-    };
-    let future = PromiseFuture::new(future);
+    let future = PromiseFuture::with_settle(write, move |scope, sink| {
+        write_done(scope, &pump.get(scope), sink);
+        Ok(HandleValue::undefined())
+    });
     if poll_now && core_runtime::event_loop::has_active_event_loop() {
         promise.spawn_polled(future);
     } else {

@@ -5,8 +5,8 @@
 ///
 /// This is the interface a wasm32-wasip2 runtime exports: `../init.wit` with a
 /// synchronous `init`, since a WASIp2 host has no async functions, and without
-/// `debug`, since a wasm32-wasip2 runtime has no debugger. The two files change
-/// together and have the same version.
+/// `debug` and `filesystem`, since a wasm32-wasip2 runtime has no debugger. The
+/// two files change together and have the same version.
 package starling:componentize@0.2.0;
 
 interface init {

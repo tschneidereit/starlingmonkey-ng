@@ -109,6 +109,7 @@ impl TextDecoder<'_> {
         let decoded = match input {
             Some(ArrayBufferViewOrArrayBuffer::Buffer(input)) => input.with_bytes(decode),
             Some(ArrayBufferViewOrArrayBuffer::View(input)) => input.with_bytes(decode),
+            Some(ArrayBufferViewOrArrayBuffer::SharedBuffer(input)) => input.with_bytes(decode),
             None => decode(&[]),
         };
         drop(data);

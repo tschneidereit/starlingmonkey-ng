@@ -218,9 +218,10 @@ impl<'s> Stack<'s, Promise> {
         ExnThrown::check(ok)
     }
 
-    /// Reject this promise with the pending exception.
+    /// Reject this promise with the pending exception, and clear it. Without a pending exception,
+    /// as after a termination, returns `Err` and leaves the promise pending.
     pub fn reject_with_pending(&self, scope: &Scope<'_>) -> Result<(), ExnThrown> {
-        let error = crate::exception::take_pending_or_undefined(scope);
+        let error = crate::exception::take_pending(scope).ok_or(ExnThrown)?;
         let ok = unsafe { wrappers2::RejectPromise(scope.cx_mut(), self.handle(), error) };
         ExnThrown::check(ok)
     }
@@ -262,6 +263,35 @@ impl<'s> Stack<'s, Promise> {
             )
         };
         ExnThrown::check(ok)
+    }
+
+    /// Add reactions that call `on_fulfilled` and `on_rejected` with the value or reason and with
+    /// `payload`, as [`add_reactions`](Self::add_reactions) adds functions.
+    pub fn react<'r>(
+        &self,
+        scope: &'r Scope<'_>,
+        payload: impl ToJSVal<'r>,
+        on_fulfilled: Option<Callback>,
+        on_rejected: Option<Callback>,
+    ) -> Result<(), ExnThrown> {
+        let [on_fulfilled, on_rejected] =
+            reaction_functions(scope, payload, [on_fulfilled, on_rejected])?;
+        self.add_reactions(scope, on_fulfilled, on_rejected)
+    }
+
+    /// Like [`react`](Self::react), but a rejection is ignored if there is no `on_rejected`, as
+    /// [`add_reactions_ignoring_unhandled_rejection`](Self::add_reactions_ignoring_unhandled_rejection)
+    /// does.
+    pub fn react_ignoring_unhandled_rejection<'r>(
+        &self,
+        scope: &'r Scope<'_>,
+        payload: impl ToJSVal<'r>,
+        on_fulfilled: Option<Callback>,
+        on_rejected: Option<Callback>,
+    ) -> Result<(), ExnThrown> {
+        let [on_fulfilled, on_rejected] =
+            reaction_functions(scope, payload, [on_fulfilled, on_rejected])?;
+        self.add_reactions_ignoring_unhandled_rejection(scope, on_fulfilled, on_rejected)
     }
 
     /// Call `Promise.resolve(value)` using the original `Promise` constructor.
@@ -392,6 +422,23 @@ impl<'s> Stack<'s, Promise> {
         }
         self.spawn(PromiseFuture { future });
     }
+}
+
+/// A function with `payload` for each of `callbacks`.
+fn reaction_functions<'r>(
+    scope: &'r Scope<'_>,
+    payload: impl ToJSVal<'r>,
+    callbacks: [Option<Callback>; 2],
+) -> Result<[Option<Object<'r>>; 2], ExnThrown> {
+    let payload = payload.to_jsval_throwing(scope)?;
+    let function = |callback: Option<Callback>| {
+        callback
+            .map(|callback| crate::Function::new_callback(scope, c"", 1, callback, payload))
+            .transpose()
+            .map(|function| function.map(|function| *function))
+    };
+    let [first, second] = callbacks;
+    Ok([function(first)?, function(second)?])
 }
 
 crate::gc::handle::deref_to_object!(Promise);
@@ -612,6 +659,21 @@ impl PromiseFuture {
         PromiseFuture {
             future: Box::pin(future),
         }
+    }
+
+    /// Create a `PromiseFuture` that calls `settle` with a scope and the output of `future` once
+    /// that completes. The promise is resolved with the value `settle` returns, or rejected with
+    /// the exception it throws.
+    pub fn with_settle<T, F, S>(future: F, settle: S) -> Self
+    where
+        T: 'static,
+        F: Future<Output = T> + 'static,
+        S: for<'r> FnOnce(&'r Scope<'_>, T) -> Result<HandleValue<'r>, ExnThrown> + 'static,
+    {
+        Self::new(async move {
+            let output = future.await;
+            PromiseOutcome::Resolve(Box::new(move |scope: &Scope<'_>| settle(scope, output)))
+        })
     }
 
     /// Create a `PromiseFuture` from a future that resolves to `()` (void).

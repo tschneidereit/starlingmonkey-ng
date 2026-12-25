@@ -209,6 +209,37 @@ fn parse_url(input: &str, base: Option<&Url>) -> Option<Url> {
     Url::options().base_url(base).parse(input).ok()
 }
 
+js::instance_local! {
+    /// The start of the last URL [`parse_received_url`] parsed, up to the end of its authority, and
+    /// the URL it parses as.
+    static LAST_ORIGIN: std::cell::RefCell<Option<(String, Url)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Parse `input`, the absolute URL of an incoming request. Successive requests mostly have the same
+/// authority, which is parsed once then.
+fn parse_received_url(input: &str) -> Option<Url> {
+    let path = input
+        .find("://")
+        .and_then(|scheme| Some(scheme + 3 + input[scheme + 3..].find(['/', '\\', '?', '#'])?));
+    // A relative URL that starts with a single slash only replaces the path, query and fragment. The
+    // parser drops tabs and newlines, and takes a backslash as a slash.
+    let Some(path) = path.filter(|&path| {
+        input[path..].starts_with('/')
+            && !input[path + 1..].starts_with(['/', '\\', '\t', '\n', '\r'])
+    }) else {
+        return parse_url(input, None);
+    };
+    let (origin, target) = input.split_at(path);
+    LAST_ORIGIN.with_borrow_mut(|last| {
+        if !matches!(last, Some((known, _)) if known == origin) {
+            *last = Some((origin.to_string(), parse_url(origin, None)?));
+        }
+        let (_, base) = last.as_ref()?;
+        parse_url(target, Some(base))
+    })
+}
+
 /// Returns `init` if present, unless it has no present member.
 fn request_init_if_not_empty(init: Option<RequestInit>) -> Option<RequestInit> {
     let init = init?;
@@ -728,7 +759,7 @@ impl Request {
         length: Option<u64>,
         signal: AbortSignal,
     ) -> Result<Self, ExnThrown> {
-        let parsed = parse_url(url, None)
+        let parsed = parse_received_url(url)
             .ok_or_else(|| throw_type_error(scope, c"invalid incoming request URL"))?;
         let record = RequestRecord {
             method: method.to_string(),

@@ -47,7 +47,7 @@ fn displaced_global_registry_survives_compacting_gc() {
     let scope_a = rt.default_global();
 
     // Realm B displaces A as the runtime's default global.
-    drop(rt.new_global());
+    drop(rt.new_global().expect("a new global"));
 
     // Provoke compacting GCs that relocate *all* arenas: zeal mode 14
     // (Compact) at frequency 1 turns every allocation into a DEBUG_GC-reason

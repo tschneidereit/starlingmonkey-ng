@@ -7,6 +7,7 @@
 //! queue.
 
 use std::cell::{Cell, RefCell};
+use std::ptr::NonNull;
 
 use crate::gc::handle::RootedHeap;
 use crate::gc::scope::{RootScope, Scope};
@@ -18,7 +19,8 @@ use super::error::ExnThrown;
 
 crate::instance_local! {
     /// Promises rejected while no handler was attached, in rejection order, until
-    /// [`take_unhandled_rejections`] takes them. A promise that gets a handler first is removed.
+    /// [`take_unhandled_rejections`] takes them. A promise that gets a handler first is removed
+    /// once no unhandled promise follows it.
     static UNHANDLED_REJECTIONS: RefCell<Vec<RootedHeap<crate::promise::Promise>>> =
         const { RefCell::new(Vec::new()) };
 
@@ -96,6 +98,14 @@ pub fn hold_jobs_queued_during<R>(scope: &Scope<'_>, f: impl FnOnce() -> R) -> R
     let holding = HOLDING.with(|holding| holding.replace(true));
     let result = f();
     HOLDING.with(|cell| cell.set(holding));
+    let mut jobs = take_queued_jobs(scope);
+    HELD_JOBS.with(|held| held.borrow_mut().append(&mut jobs));
+    result
+}
+
+/// Take every regular microtask out of the job queue, in queue order.
+fn take_queued_jobs(scope: &Scope<'_>) -> Vec<RootedHeap<crate::object::Object>> {
+    let mut jobs = Vec::new();
     // SAFETY: the context is valid while `scope` is.
     while unsafe { wrappers2::HasRegularMicroTasks(scope.cx()) } {
         // SAFETY: as above. The job is rooted below before anything can GC.
@@ -107,10 +117,10 @@ pub fn hold_jobs_queued_during<R>(scope: &Scope<'_>, f: impl FnOnce() -> R) -> R
         }
         // SAFETY: `job` is a live object the queue held until now.
         if let Some(job) = unsafe { crate::Object::from_raw(scope, job.to_object()) } {
-            HELD_JOBS.with(|held| held.borrow_mut().push(RootedHeap::new(job)));
+            jobs.push(RootedHeap::new(job));
         }
     }
-    result
+    jobs
 }
 
 /// Enqueue the held jobs, in the order they were taken, unless
@@ -138,6 +148,48 @@ fn enqueue_held_jobs(scope: &Scope<'_>) -> bool {
         held.drain(..enqueued);
         none_held || enqueued > 0
     })
+}
+
+/// Drop the queued and held jobs of the compartment of `scope`'s realm without running them, and
+/// the promises of that compartment recorded for [`take_unhandled_rejections`]. The jobs and
+/// promises of other compartments are kept in their order, with the held jobs after the queued
+/// ones.
+///
+/// Call it when the event loop of the compartment's global has ended. Its jobs would otherwise
+/// run in the next drain, on the event loop of whichever global drains the queue. Must not be
+/// called during [`hold_jobs_queued_during`].
+pub fn forget(scope: &Scope<'_>) {
+    let mut jobs = take_queued_jobs(scope);
+    HELD_JOBS.with(|held| {
+        let mut held = held.borrow_mut();
+        jobs.append(&mut held);
+        jobs.retain(|job| !job_in_compartment(job, scope));
+        *held = jobs;
+    });
+    enqueue_held_jobs(scope);
+    UNHANDLED_REJECTIONS.with(|list| {
+        list.borrow_mut()
+            .retain(|promise| !promise_in_compartment(promise, scope));
+    });
+}
+
+/// Whether the global in whose realm `job` runs is in the compartment of `scope`'s realm. A job
+/// whose global is gone, which never runs, counts as in the compartment.
+fn job_in_compartment(job: &RootedHeap<crate::object::Object>, scope: &Scope<'_>) -> bool {
+    // SAFETY: `job` roots a live microtask, and nothing here can GC.
+    let global = unsafe { mozjs::jsapi::JS::GetExecutionGlobalFromJSMicroTask(job.as_ptr()) };
+    NonNull::new(global)
+        .is_none_or(|global| crate::compartment::is_object_in_context_compartment(global, scope))
+}
+
+/// Whether `promise` is in the compartment of `scope`'s realm.
+fn promise_in_compartment(
+    promise: &RootedHeap<crate::promise::Promise>,
+    scope: &Scope<'_>,
+) -> bool {
+    // SAFETY: `promise` roots a live object, and nothing here can GC.
+    let promise = NonNull::new(unsafe { promise.as_ptr() }).expect("a rooted promise isn't null");
+    crate::compartment::is_object_in_context_compartment(promise, scope)
 }
 
 /// Forget every held job. The held jobs are rooted, so this must run before
@@ -176,7 +228,7 @@ pub fn track_unhandled_rejections(scope: &Scope<'_>) {
 }
 
 /// The engine's rejection tracker: records a promise rejected with no handler, and forgets it
-/// again once a handler is attached.
+/// again once a handler is attached and no unhandled promise follows it.
 unsafe extern "C" fn track_rejection(
     cx: *mut RawJSContext,
     _muted_errors: bool,
@@ -199,17 +251,30 @@ unsafe extern "C" fn track_rejection(
     };
     UNHANDLED_REJECTIONS.with(|list| {
         let mut list = list.borrow_mut();
-        match state {
-            PromiseRejectionHandlingState::Unhandled => list.push(RootedHeap::new(promise)),
-            PromiseRejectionHandlingState::Handled => list.retain(|tracked| *tracked != promise),
+        if state == PromiseRejectionHandlingState::Unhandled {
+            list.push(RootedHeap::new(promise));
+            return;
+        }
+        // The handled promises at the end of the list are removed. The engine marks `promise` as
+        // handled after this call.
+        while let Some(tracked) = list.last() {
+            if *tracked != promise && !tracked.get(&scope).is_handled() {
+                break;
+            }
+            list.pop();
         }
     });
 }
 
-/// The promises that were rejected with no handler attached since the last call, and still have
-/// none, in rejection order.
+/// The promises of the compartment of `scope`'s realm that were rejected with no handler attached
+/// since the last call for that compartment, and still have none, in rejection order. The promises
+/// of other compartments stay recorded.
 pub fn take_unhandled_rejections<'s>(scope: &'s Scope<'_>) -> Vec<crate::Promise<'s>> {
-    let taken = UNHANDLED_REJECTIONS.with(|list| std::mem::take(&mut *list.borrow_mut()));
+    let taken: Vec<_> = UNHANDLED_REJECTIONS.with(|list| {
+        list.borrow_mut()
+            .extract_if(.., |promise| promise_in_compartment(promise, scope))
+            .collect()
+    });
     taken
         .iter()
         .map(|tracked| tracked.get(scope))

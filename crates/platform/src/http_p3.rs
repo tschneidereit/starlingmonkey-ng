@@ -139,6 +139,14 @@ impl HostBodyWriter for StreamBodyWriter {
     ) -> BodySendOutcome {
         unreachable!("`body_contents` hands host bodies to the host")
     }
+
+    async fn is_open(&mut self) -> bool {
+        let (status, _) = self.0.write(Vec::new()).await;
+        !matches!(
+            status,
+            wasip3::wit_bindgen::rt::async_support::StreamResult::Dropped
+        )
+    }
 }
 
 crate::http_wasm::wasi_http_conversions!(

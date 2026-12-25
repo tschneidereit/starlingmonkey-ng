@@ -694,13 +694,14 @@ pub(crate) fn writable_stream_finish_erroring(scope: &Scope<'_>, stream: &Writab
     // (Steps 13 and 14 are implemented by `ws_abort_promise_fulfilled` / `ws_abort_promise_rejected`.)
     let payload =
         abort_reaction_payload(scope, stream, &abort_promise).expect("build abort payload");
-    support::react(
-        scope,
-        &promise,
-        Some((ws_abort_promise_fulfilled, payload)),
-        Some((ws_abort_promise_rejected, payload)),
-    )
-    .expect("attach abort reactions");
+    promise
+        .react_ignoring_unhandled_rejection(
+            scope,
+            payload,
+            Some(ws_abort_promise_fulfilled),
+            Some(ws_abort_promise_rejected),
+        )
+        .expect("attach abort reactions");
 }
 
 /// <https://streams.spec.whatwg.org/#writable-stream-finish-in-flight-close>
@@ -1263,11 +1264,11 @@ pub(crate) fn set_up_writable_stream_default_controller(
     //          "`writable`" or "`erroring`". Set _controller_.`[[started]]` to true. Perform !
     //          `WritableStreamDealWithRejection`(_stream_, _r_).
     // (Steps 17 and 18 are implemented by `ws_start_promise_fulfilled` / `ws_start_promise_rejected`.)
-    support::react(
+    start_promise.react_ignoring_unhandled_rejection(
         scope,
-        &start_promise,
-        Some((ws_start_promise_fulfilled, controller)),
-        Some((ws_start_promise_rejected, controller)),
+        controller,
+        Some(ws_start_promise_fulfilled),
+        Some(ws_start_promise_rejected),
     )?;
     Ok(())
 }
@@ -1534,13 +1535,14 @@ pub(crate) fn writable_stream_default_controller_process_close(
     // Step 8: `Upon rejection` of _sinkClosePromise_ with reason _reason_, Perform !
     //         `WritableStreamFinishInFlightCloseWithError`(_stream_, _reason_).
     // (Steps 7 and 8 are implemented by `ws_close_promise_fulfilled` / `ws_close_promise_rejected`.)
-    support::react(
-        scope,
-        &sink_close_promise,
-        Some((ws_close_promise_fulfilled, stream)),
-        Some((ws_close_promise_rejected, stream)),
-    )
-    .expect("attach close reactions");
+    sink_close_promise
+        .react_ignoring_unhandled_rejection(
+            scope,
+            stream,
+            Some(ws_close_promise_fulfilled),
+            Some(ws_close_promise_rejected),
+        )
+        .expect("attach close reactions");
 }
 
 /// <https://streams.spec.whatwg.org/#writable-stream-default-controller-process-write>

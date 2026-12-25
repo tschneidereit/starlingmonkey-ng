@@ -231,6 +231,41 @@ pub(crate) fn signal_request_abort(
     });
 }
 
+/// Signals the abort of a request when it is dropped, unless it is disarmed: the transport drops
+/// the dispatch of a completely received request whose client disconnected before the response.
+struct AbortOnDrop<'a, 's> {
+    scope: &'a js::gc::scope::Scope<'s>,
+    event_loop: &'a EventLoop,
+    abort_controller: AbortController<'a>,
+    armed: bool,
+}
+
+impl Drop for AbortOnDrop<'_, '_> {
+    fn drop(&mut self) {
+        // When the server shuts down, the dispatch can be dropped without a realm entered. No
+        // JavaScript can run then, and none may run while a panic unwinds.
+        // SAFETY: the scope's context is valid.
+        let realm = unsafe { js::debug::current_global(self.scope.cx_mut().raw_cx()) };
+        if !self.armed
+            || realm.is_none()
+            || std::thread::panicking()
+            || core_runtime::event_loop::is_terminated()
+        {
+            return;
+        }
+        signal_request_abort(
+            self.scope,
+            self.event_loop,
+            &self.abort_controller,
+            "AbortError",
+            "the client disconnected before the response",
+        );
+        with_event_loop(self.event_loop, |_| {
+            core_runtime::event_loop::run_microtasks(self.scope);
+        });
+    }
+}
+
 /// The request's header fields as the list a `Headers` object holds. The fetch spec stores those
 /// as ordered name/value pairs, not as a map, so the fields are flattened back out here.
 pub(crate) fn header_list(headers: &http::HeaderMap) -> Vec<(String, String)> {
@@ -375,6 +410,12 @@ where
         event
     });
     let (event, abort_controller) = event?;
+    let mut abort_on_drop = AbortOnDrop {
+        scope,
+        event_loop: invocation.event_loop(),
+        abort_controller,
+        armed: true,
+    };
 
     // Step 17.4.15: If _e_’s `respond-with entered flag` is set, set _respondWithEntered_ to
     //     true.
@@ -397,6 +438,7 @@ where
     let timed_out = with_timeout(&sleep, clock.dispatch_time_limit(), drive)
         .await
         .is_none();
+    abort_on_drop.armed = false;
     // Report any exception left pending before reading the response (the JSAPI
     // calls below assert no-pending).
     js::exception::report_and_clear(scope, "serve request");
@@ -411,8 +453,9 @@ where
     //
     // Timing out is one way to become "terminated". The transport sees the other ways and signals
     // them itself, on the controller it gets back from
-    // [`DispatchedFetch::rooted_abort_controller`]. A disconnect during the dispatch does not
-    // count: on the wire it is indistinguishable from a legitimate half-close.
+    // [`DispatchedFetch::rooted_abort_controller`]. If a client disconnects during the dispatch
+    // after its request arrived completely, the transport drops this future, and [`AbortOnDrop`]
+    // signals the abort then. If the request's body is incomplete, only reading the body fails.
     if timed_out {
         signal_request_abort(
             scope,

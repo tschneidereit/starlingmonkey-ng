@@ -25,8 +25,8 @@ struct AttrOpts {
     /// Optional name override for the JS class or method. By default, a
     /// camel-case version of the Rust struct or method name is used.
     name: Option<String>,
-    /// Optional length property for the class. Used by `#[method(length = N)]`
-    /// to set the `length` property on generated methods.
+    /// `#[method(length = N)]`, `#[static_method(length = N)]` and `#[constructor(length = N)]` set
+    /// the `length` of the generated function.
     length: Option<usize>,
     /// Optional parent class for inheritance. `#[jsclass(extends = Parent)]`
     /// or `#[webidl_interface(extends = Parent)]` generates a JS class that
@@ -538,6 +538,11 @@ fn process_class_def(attr: TokenStream, item: TokenStream, config: ClassConfig) 
                 &#class_static
             }
 
+            fn inheritance_cache() -> &'static ::js::class::InheritanceCache {
+                static CACHE: ::js::class::InheritanceCache = ::js::class::InheritanceCache::new();
+                &CACHE
+            }
+
             fn constructor(
                 scope: &::js::gc::scope::Scope<'_>,
                 args: &::js::native::CallArgs,
@@ -770,8 +775,7 @@ fn process_class_def(attr: TokenStream, item: TokenStream, config: ClassConfig) 
 
                 impl ::js::class::HasParent for #inner_name {
                     type Parent = #inner_parent_name;
-                    fn as_parent(&self) -> &#inner_parent_name { &self.parent }
-                    fn as_parent_mut(&mut self) -> &mut #inner_parent_name { &mut self.parent }
+                    const PARENT_OFFSET: usize = ::core::mem::offset_of!(#inner_name, parent);
                 }
 
                 impl ::js::class::DerivedFrom<#inner_parent_name> for #inner_name {}
@@ -897,6 +901,20 @@ impl Inputs {
         parsed
     }
 
+    /// The parameter declarations of a Rust fn that takes the converted parameters and the
+    /// variadic tail.
+    fn param_decls(&self) -> Vec<proc_macro2::TokenStream> {
+        let rest = self
+            .rest
+            .iter()
+            .map(|(name, ty)| quote! { #name: ::js::class::RestArgs<#ty> });
+        self.params
+            .iter()
+            .map(|(name, ty)| quote! { #name: #ty })
+            .chain(rest)
+            .collect()
+    }
+
     /// The arguments a trampoline passes to the Rust fn after its receiver: `scope` and `args`
     /// for a raw fn, and otherwise `scope` if the fn takes one, then the converted parameters and
     /// the variadic tail.
@@ -948,7 +966,9 @@ struct MethodInfo {
 ///
 /// To make a class constructible from JS, at most one function can be
 /// annotated with `#[constructor]`. Otherwise, attempting to instantiate the
-/// class will throw a `TypeError`.
+/// class will throw a `TypeError`. `#[constructor(length = N)]` sets the
+/// constructor's `length` and required argument count, as `length = N` does
+/// for `#[method]`.
 ///
 /// Independently of that, every constructor-shaped fn in the `impl` block is
 /// added to the stack newtype as a constructor, with the return type
@@ -1108,6 +1128,12 @@ fn process_methods(_attr: TokenStream, item: TokenStream, config: ClassConfig) -
             // Check for our attributes
             fn_item.attrs.retain(|attr| {
                 if attr.path().is_ident("constructor") {
+                    match parse_marker_opts(attr, &["length"]) {
+                        Ok(opts) => custom_nargs = opts.length,
+                        Err(e) => {
+                            attr_error.get_or_insert(e);
+                        }
+                    }
                     kind = Some(MethodKind::Constructor);
                     assert_eq!(&fn_item.sig.ident, js_ctor_name.unwrap());
                     ctor_indices.push(methods.len());
@@ -1208,14 +1234,6 @@ fn process_methods(_attr: TokenStream, item: TokenStream, config: ClassConfig) -
                 );
             }
 
-            let info = parse_method_info(
-                fn_item.clone(),
-                kind,
-                custom_rename,
-                custom_nargs,
-                &type_name,
-            );
-
             // Rewrite RestArgs<T> in the function signature to use the
             // fully-qualified type path so the impl block compiles.
             let fn_name = fn_item.sig.ident.clone();
@@ -1223,6 +1241,14 @@ fn process_methods(_attr: TokenStream, item: TokenStream, config: ClassConfig) -
                 attr_error.get_or_insert(e);
                 break;
             }
+
+            let info = parse_method_info(
+                fn_item.clone(),
+                kind,
+                custom_rename,
+                custom_nargs,
+                &type_name,
+            );
 
             methods.push(info);
         }
@@ -1406,85 +1432,61 @@ fn process_methods(_attr: TokenStream, item: TokenStream, config: ClassConfig) -
 
     // Remove setup ctors and stack newtype methods from the FooImpl impl block.
     let mut newtype_items: Vec<ImplItem> = Vec::new();
-    {
-        let remove_names: Vec<&Ident> = remove_fn_names.iter().collect();
-
-        let mut retained = Vec::new();
-        for item in input.items.drain(..) {
-            if let ImplItem::Fn(ref fn_item) = item {
-                let ident = &fn_item.sig.ident;
-                if remove_names.iter().any(|n| *ident == **n) {
-                    continue; // setup ctors are dropped entirely
-                }
-                if newtype_method_names.contains(ident) || helper_fn_names.contains(ident) {
-                    // Registered methods and unannotated helpers alike move to
-                    // the newtype impl.
-                    newtype_items.push(item);
-                    continue;
-                }
+    let mut retained = Vec::new();
+    for item in input.items.drain(..) {
+        if let ImplItem::Fn(ref fn_item) = item {
+            let ident = &fn_item.sig.ident;
+            if remove_fn_names.contains(ident) {
+                continue; // setup ctors are dropped entirely
             }
-            retained.push(item);
+            if newtype_method_names.contains(ident) || helper_fn_names.contains(ident) {
+                // Registered methods and unannotated helpers alike move to
+                // the newtype impl.
+                newtype_items.push(item);
+                continue;
+            }
         }
-        input.items = retained;
+        retained.push(item);
     }
+    input.items = retained;
 
     let ctor_nargs: u32 = js_ctor_index.map_or(0, |i| methods[i].nargs);
-    let ctor_nargs_method = quote! {
-        fn nargs(&self) -> u32 {
-            #ctor_nargs
-        }
-    };
-
     let has_js_ctor = js_ctor_name.is_some();
-    let ctor_defined_method = quote! {
-        fn defined(&self) -> bool {
-            #has_js_ctor
-        }
-    };
 
     // Generate the ConstructorRegistrar impl (on FooImpl)
-    let ctor_impl = if setup_ctor_info.is_some() {
+    let (scope_param, args_param, construct_body) = if setup_ctor_info.is_some() {
         // Setup-style: return FooImpl::default(). The real constructor logic
         // runs in the PostInitRegistrar after the object is boxed and rooted.
-        quote! {
-            impl ::js::class::__ConstructorRegistrar<#inner_name> for ::js::class::__CtorReg<#inner_name> {
-                fn construct(
-                    &self,
-                    _scope: &::js::gc::scope::Scope<'_>,
-                    _args: &::js::native::CallArgs,
-                ) -> ::std::result::Result<#inner_name, ::js::error::ExnThrown> {
-                    Ok(#inner_name::default())
-                }
-                #ctor_nargs_method
-                #ctor_defined_method
-            }
-        }
+        (
+            quote!(_scope),
+            quote!(_args),
+            quote! { Ok(#inner_name::default()) },
+        )
     } else if let Some(body) = constructor_body {
-        quote! {
-            impl ::js::class::__ConstructorRegistrar<#inner_name> for ::js::class::__CtorReg<#inner_name> {
-                fn construct(
-                    &self,
-                    scope: &::js::gc::scope::Scope<'_>,
-                    args: &::js::native::CallArgs,
-                ) -> ::std::result::Result<#inner_name, ::js::error::ExnThrown> {
-                    unsafe { #body }
-                }
-                #ctor_nargs_method
-                #ctor_defined_method
-            }
-        }
+        (quote!(scope), quote!(args), quote! { unsafe { #body } })
     } else {
-        quote! {
-            impl ::js::class::__ConstructorRegistrar<#inner_name> for ::js::class::__CtorReg<#inner_name> {
-                fn construct(
-                    &self,
-                    scope: &::js::gc::scope::Scope<'_>,
-                    _args: &::js::native::CallArgs,
-                ) -> ::std::result::Result<#inner_name, ::js::error::ExnThrown> {
-                    Err(::js::error::throw_type_error(scope, c"Illegal constructor"))
-                }
-                #ctor_nargs_method
-                #ctor_defined_method
+        (
+            quote!(scope),
+            quote!(_args),
+            quote! {
+                Err(::js::error::throw_type_error(scope, c"Illegal constructor"))
+            },
+        )
+    };
+    let ctor_impl = quote! {
+        impl ::js::class::__ConstructorRegistrar<#inner_name> for ::js::class::__CtorReg<#inner_name> {
+            fn construct(
+                &self,
+                #scope_param: &::js::gc::scope::Scope<'_>,
+                #args_param: &::js::native::CallArgs,
+            ) -> ::std::result::Result<#inner_name, ::js::error::ExnThrown> {
+                #construct_body
+            }
+            fn nargs(&self) -> u32 {
+                #ctor_nargs
+            }
+            fn defined(&self) -> bool {
+                #has_js_ctor
             }
         }
     };
@@ -1565,6 +1567,7 @@ fn process_methods(_attr: TokenStream, item: TokenStream, config: ClassConfig) -
             quote!(scope),
             info.nargs,
         );
+        let rest_setup = gen_rest_setup(&info.inputs, &quote!(args), true, &quote!(scope));
         let args = info.inputs.forwarded_args(quote!(scope), quote!(args));
         let call = quote! { #type_name::#setup_fn_name(&__typed, #(#args),*) };
         quote! {
@@ -1578,6 +1581,7 @@ fn process_methods(_attr: TokenStream, item: TokenStream, config: ClassConfig) -
                 ) -> ::std::result::Result<(), ::js::error::ExnThrown> {
                     let __typed = obj.cast::<#type_name>().unwrap();
                     #(#arg_extractions)*
+                    #rest_setup
                     #call.map_err(|__e| ::js::error::ThrowException::throw(__e, scope))
                 }
             }
@@ -2451,6 +2455,10 @@ fn cstr_literal(s: &str) -> proc_macro2::Literal {
 /// enough arguments". This lets `#[method(length = N)]` make trailing `any`
 /// params optional without wrapping them in `Option<…>`, matching how WebIDL
 /// `optional any` defaults to `undefined`.
+///
+/// A call without one of the leading parameters that must be passed throws "Not enough arguments"
+/// before any argument is converted, as WebIDL's overload resolution checks the number of
+/// arguments first.
 fn gen_arg_extractions(
     params: &[(Ident, Type)],
     args_expr: proc_macro2::TokenStream,
@@ -2458,7 +2466,24 @@ fn gen_arg_extractions(
     scope_expr: proc_macro2::TokenStream,
     required: u32,
 ) -> Vec<proc_macro2::TokenStream> {
-    params
+    let must_pass = |(i, (_, ty)): &(usize, &(Ident, Type))| {
+        !is_option_type(ty) && (!is_any_value_type(ty) || (*i as u32) < required)
+    };
+    let leading = params.iter().enumerate().take_while(must_pass).count() as u32;
+    let arity_check = (leading > 0).then(|| {
+        let fail = if use_question_mark {
+            quote! { return Err(__e); }
+        } else {
+            quote! { let ::js::error::ExnThrown = __e; return false; }
+        };
+        quote! {
+            if (#args_expr).argc_ < #leading {
+                let __e = ::js::error::throw_type_error(#scope_expr, c"Not enough arguments");
+                #fail
+            }
+        }
+    });
+    let extractions: Vec<_> = params
         .iter()
         .enumerate()
         .map(|(i, (name, ty))| {
@@ -2524,7 +2549,8 @@ fn gen_arg_extractions(
                 }
             }
         })
-        .collect()
+        .collect();
+    arity_check.into_iter().chain(extractions).collect()
 }
 
 /// How an input of a given type is converted from JS.
@@ -2611,12 +2637,7 @@ fn gen_setup_factory(
 ) -> proc_macro2::TokenStream {
     let factory_name = &info.fn_item.sig.ident;
     let setup_ident = setup_fn_ident(factory_name);
-    let param_decls: Vec<_> = info
-        .inputs
-        .params
-        .iter()
-        .map(|(name, ty)| quote! { #name: #ty })
-        .collect();
+    let param_decls = info.inputs.param_decls();
     let args = info.inputs.forwarded_args(quote!(scope), quote!(args));
     let call = quote! { #type_name::#setup_ident(&__typed, #(#args),*) };
 
@@ -2667,17 +2688,7 @@ fn gen_instance_factory(
     type_name: &Ident,
     inner_name: &Ident,
 ) -> proc_macro2::TokenStream {
-    let param_decls = info
-        .inputs
-        .params
-        .iter()
-        .map(|(name, ty)| quote! { #name: #ty })
-        .chain(
-            info.inputs
-                .rest
-                .iter()
-                .map(|(name, ty)| quote! { #name: ::js::class::RestArgs<#ty> }),
-        );
+    let param_decls = info.inputs.param_decls();
     let ctor_fn = &info.fn_item.sig.ident;
     let args = info.inputs.forwarded_args(quote!(scope), quote!(args));
     let call = quote! { #inner_name::#ctor_fn(#(#args),*) };

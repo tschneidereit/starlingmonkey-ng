@@ -12,9 +12,10 @@
 // again. For `/count`, the listener responds with the number of requests this instance
 // has served, and for `/echo-body` with the request's body. For `/no-response`
 // it does not call `respondWith`. For `/reject`, it leaves a rejected promise
-// unhandled and responds without waiting on anything. Otherwise the handler
-// echoes the request method and the URL's pathname into the response body,
-// after a `setTimeout` turn: `respondWith` is handed a promise that only
+// unhandled and responds without waiting on anything. For `/timers`, it waits
+// 50 ms and responds with how often the interval and the timeout the top level
+// leaves pending have fired. Otherwise the handler echoes the request method
+// and the URL's pathname into the response body, after a `setTimeout` turn: `respondWith` is handed a promise that only
 // resolves after the timer fires, so a runtime that did not drive the request's
 // loop would never produce the body.
 
@@ -22,6 +23,14 @@ const greeting = await new Promise((resolve) => setTimeout(() => resolve("ready"
 console.log(`top level ${greeting}`);
 
 let served = 0;
+let ticks = 0;
+let fired = 0;
+setInterval(() => {
+  ticks += 1;
+}, 20);
+setTimeout(() => {
+  fired += 1;
+}, 300);
 
 addEventListener("fetch", (event) => {
   served += 1;
@@ -36,6 +45,12 @@ addEventListener("fetch", (event) => {
   } else if (pathname === "/reject") {
     Promise.reject(new Error("listener rejection"));
     event.respondWith(new Response("ok"));
+  } else if (pathname === "/timers") {
+    event.respondWith(
+      new Promise((resolve) => setTimeout(resolve, 50)).then(
+        () => new Response(`${ticks} ${fired}`),
+      ),
+    );
   } else if (pathname !== "/no-response") {
     event.respondWith(handle(event.request));
   }

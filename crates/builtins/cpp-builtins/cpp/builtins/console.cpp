@@ -1,12 +1,21 @@
 #include "console.h"
 #include "encode.h"
 #include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <cstdio>
 #include <map>
+#include <string>
 #include <string_view>
+
+#ifndef __wasi__
+#include <poll.h>
+#include <unistd.h>
+#endif
 
 #include <js/Array.h>
 #include <js/experimental/TypedData.h>
+#include <js/friend/StackLimits.h>
 #include <js/PropertyAndElement.h>
 #include "mozilla/Try.h"
 
@@ -95,8 +104,9 @@ JS::Result<mozilla::Ok> MapToSource(JSContext *cx, std::string &sourceOut, JS::H
     }
 
     entry = &entry_val.toObject();
-    JS_GetElement(cx, entry, 0, &name_val);
-    JS_GetElement(cx, entry, 1, &value_val);
+    if (!JS_GetElement(cx, entry, 0, &name_val) || !JS_GetElement(cx, entry, 1, &value_val)) {
+      return JS::Result<mozilla::Ok>(JS::Error());
+    }
     MOZ_TRY(ToSource(cx, sourceOut, name_val, visitedObjects));
     sourceOut += " => ";
     MOZ_TRY(ToSource(cx, sourceOut, value_val, visitedObjects));
@@ -157,7 +167,9 @@ JS::Result<mozilla::Ok> ArrayToSource(JSContext *cx, std::string &sourceOut, JS:
 
   for (int i = 0; i < len; i++) {
     JS::RootedValue entry_val(cx);
-    JS_GetElement(cx, obj, i, &entry_val);
+    if (!JS_GetElement(cx, obj, i, &entry_val)) {
+      return JS::Result<mozilla::Ok>(JS::Error());
+    }
     if (i > 0) {
       sourceOut += ", ";
     }
@@ -188,7 +200,9 @@ JS::Result<mozilla::Ok> ObjectToSource(JSContext *cx, std::string &sourceOut, JS
     const auto &id = ids[i];
 
     JS::Rooted<mozilla::Maybe<JS::PropertyDescriptor>> desc(cx);
-    JS_GetOwnPropertyDescriptorById(cx, obj, id, &desc);
+    if (!JS_GetOwnPropertyDescriptorById(cx, obj, id, &desc)) {
+      return JS::Result<mozilla::Ok>(JS::Error());
+    }
 
     bool getter_setter = !desc.isNothing() && (desc->hasGetter() || desc->hasSetter());
 
@@ -248,22 +262,32 @@ JS::Result<mozilla::Ok> ObjectToSource(JSContext *cx, std::string &sourceOut, JS
   return mozilla::Ok();
 }
 
-mozilla::Maybe<std::string> get_class_name(JSContext *cx, JS::HandleObject obj) {
-  mozilla::Maybe<std::string> result = {};
+/**
+ * Set `result` to the `name` of `obj.constructor` if that is a string, and leave it empty
+ * otherwise. Returns false if reading either property or encoding the name fails.
+ */
+bool get_class_name(JSContext *cx, JS::HandleObject obj, mozilla::Maybe<std::string> &result) {
   JS::RootedValue constructorVal(cx);
-  if (JS_GetProperty(cx, obj, "constructor", &constructorVal) && constructorVal.isObject()) {
-    JS::RootedValue name(cx);
-    JS::RootedObject constructorObj(cx, &constructorVal.toObject());
-    if (JS_GetProperty(cx, constructorObj, "name", &name) && name.isString()) {
-      auto msg = core::encode(cx, name);
-      if (!msg) {
-        return result;
-      }
-      std::string name_str(msg.begin(), msg.len);
-      result.emplace(name_str);
-    }
+  if (!JS_GetProperty(cx, obj, "constructor", &constructorVal)) {
+    return false;
   }
-  return result;
+  if (!constructorVal.isObject()) {
+    return true;
+  }
+  JS::RootedValue name(cx);
+  JS::RootedObject constructorObj(cx, &constructorVal.toObject());
+  if (!JS_GetProperty(cx, constructorObj, "name", &name)) {
+    return false;
+  }
+  if (!name.isString()) {
+    return true;
+  }
+  auto msg = core::encode(cx, name);
+  if (!msg) {
+    return false;
+  }
+  result.emplace(msg.begin(), msg.len);
+  return true;
 }
 
 /**
@@ -271,6 +295,10 @@ mozilla::Maybe<std::string> get_class_name(JSContext *cx, JS::HandleObject obj) 
  */
 JS::Result<mozilla::Ok> ToSource(JSContext *cx, std::string &sourceOut, JS::HandleValue val,
                                  JS::MutableHandleObjectVector visitedObjects) {
+  js::AutoCheckRecursionLimit recursion(cx);
+  if (!recursion.check(cx)) {
+    return JS::Result<mozilla::Ok>(JS::Error());
+  }
 
   auto type = val.type();
   switch (type) {
@@ -306,7 +334,10 @@ JS::Result<mozilla::Ok> ToSource(JSContext *cx, std::string &sourceOut, JS::Hand
 
     if (JS_IsTypedArrayObject(obj)) {
       // Show the typed array type
-      mozilla::Maybe<std::string> name_str = get_class_name(cx, obj);
+      mozilla::Maybe<std::string> name_str;
+      if (!get_class_name(cx, obj, name_str)) {
+        return JS::Result<mozilla::Ok>(JS::Error());
+      }
       if (!name_str.isNothing()) {
         sourceOut += *name_str;
         sourceOut += " ";
@@ -336,6 +367,9 @@ JS::Result<mozilla::Ok> ToSource(JSContext *cx, std::string &sourceOut, JS::Hand
     case js::ESClass::Error:
     case js::ESClass::RegExp: {
       JS::RootedString source(cx, JS_ValueToSource(cx, val));
+      if (!source) {
+        return JS::Result<mozilla::Ok>(JS::Error());
+      }
       auto msg = core::encode(cx, source);
       if (!msg) {
         return JS::Result<mozilla::Ok>(JS::Error());
@@ -372,7 +406,10 @@ JS::Result<mozilla::Ok> ToSource(JSContext *cx, std::string &sourceOut, JS::Hand
       }
 
       // Lookup the class name if a custom class
-      mozilla::Maybe<std::string> name_str = get_class_name(cx, obj);
+      mozilla::Maybe<std::string> name_str;
+      if (!get_class_name(cx, obj, name_str)) {
+        return JS::Result<mozilla::Ok>(JS::Error());
+      }
       if (!name_str.isNothing() && *name_str != "Object") {
         sourceOut += *name_str;
         sourceOut += " ";
@@ -395,6 +432,9 @@ JS::Result<mozilla::Ok> ToSource(JSContext *cx, std::string &sourceOut, JS::Hand
   }
   default: {
     JS::RootedString source(cx, JS_ValueToSource(cx, val));
+    if (!source) {
+      return JS::Result<mozilla::Ok>(JS::Error());
+    }
     auto msg = core::encode(cx, source);
     if (!msg) {
       return JS::Result<mozilla::Ok>(JS::Error());
@@ -417,6 +457,29 @@ std::atomic<bool (*)(JSContext *cx, uint8_t level, const char *msg, size_t len)>
 extern "C" void starling_set_console_sink(bool (*sink)(JSContext *cx, uint8_t level,
                                                        const char *msg, size_t len)) {
   console_sink.store(sink, std::memory_order_relaxed);
+}
+
+// Write `text` to `stream` and flush it. If the descriptor doesn't block, this waits whenever it
+// accepts no more bytes. Other errors are ignored.
+static void write_whole(FILE *stream, std::string_view text) {
+#ifdef __wasi__
+  fwrite(text.data(), 1, text.size(), stream);
+  fflush(stream);
+#else
+  fflush(stream);
+  int fd = fileno(stream);
+  while (!text.empty()) {
+    ssize_t count = write(fd, text.data(), text.size());
+    if (count >= 0) {
+      text.remove_prefix(count);
+    } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+      pollfd ready = {fd, POLLOUT, 0};
+      poll(&ready, 1, -1);
+    } else if (errno != EINTR) {
+      return;
+    }
+  }
+#endif
 }
 
 // If a sink is set, the message and its level are passed to it. If no sink is set, or the sink
@@ -447,10 +510,10 @@ void builtin_impl_console_log(JSContext *cx, Console::LogType log_ty, std::strin
   default:
     break;
   }
-  fputs(prefix, stream);
-  fwrite(msg.data(), 1, msg.size(), stream);
-  fputc('\n', stream);
-  fflush(stream);
+  std::string line(prefix);
+  line.append(msg);
+  line.push_back('\n');
+  write_whole(stream, line);
 }
 
 template <Console::LogType log_ty>

@@ -172,36 +172,6 @@ pub(crate) fn invoke_algorithm<'r>(
     }
 }
 
-/// Attach native fulfillment/rejection reactions to `promise`, each called with a
-/// single payload value (typically the controller or reader the reaction
-/// operates on). Implements the spec's "upon fulfillment / upon rejection of
-/// promise" and "react to promise".
-///
-/// The dependent promise is never exposed to author code, so it is excluded from
-/// unhandled-rejection tracking. Otherwise a fulfillment-only reaction on a
-/// promise that later rejects would report a spurious unhandled rejection.
-/// Attaching the reactions also marks `promise` handled.
-pub(crate) fn react<'r, P: ToJSVal<'r>>(
-    scope: &'r Scope<'_>,
-    promise: &Promise<'_>,
-    on_fulfilled: Option<(Callback, P)>,
-    on_rejected: Option<(Callback, P)>,
-) -> Result<(), ExnThrown> {
-    let fulfilled = match on_fulfilled {
-        Some((cb, payload)) => Some(Function::new_callback(scope, c"", 1, cb, payload)?),
-        None => None,
-    };
-    let rejected = match on_rejected {
-        Some((cb, payload)) => Some(Function::new_callback(scope, c"", 1, cb, payload)?),
-        None => None,
-    };
-    promise.add_reactions_ignoring_unhandled_rejection(
-        scope,
-        fulfilled.map(|f| *f),
-        rejected.map(|f| *f),
-    )
-}
-
 /// Report and clear the exception a failed operation left pending, for callers
 /// that have no caller of their own to propagate it to.
 pub(crate) fn report_failure<T>(scope: &Scope<'_>, result: Result<T, ExnThrown>, context: &str) {

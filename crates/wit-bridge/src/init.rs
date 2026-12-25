@@ -10,6 +10,7 @@
 //! Builtins must be registered with `register_global_initializer` before
 //! [`initialize_runtime`] is called.
 
+use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::mem::ManuallyDrop;
 use std::rc::Rc;
@@ -36,7 +37,14 @@ js::instance_local! {
 
     /// Run at the start of every export call, set by [`set_before_export`].
     static BEFORE_EXPORT: Cell<Option<fn()>> = const { Cell::new(None) };
+
+    /// Run at the start of every call of the application's own `wasi:http/handler` export, set by
+    /// [`set_before_http_export`].
+    static BEFORE_HTTP_EXPORT: Cell<Option<HttpExportHook>> = const { Cell::new(None) };
 }
+
+/// A hook of [`set_before_http_export`], which returns the value to drop when the call is done.
+pub type HttpExportHook = fn() -> Box<dyn Any>;
 
 /// Run `hook` at the start of every export call, before any JS runs.
 pub fn set_before_export(hook: fn()) {
@@ -49,6 +57,20 @@ pub(crate) fn before_export() {
     if let Some(hook) = BEFORE_EXPORT.with(Cell::get) {
         hook();
     }
+}
+
+/// Run `hook` at the start of every call of the export through which the application implements
+/// its HTTP handler (see `interpreter::install_exports`), after the hook set by
+/// [`set_before_export`].
+pub fn set_before_http_export(hook: HttpExportHook) {
+    BEFORE_HTTP_EXPORT.with(|cell| cell.set(Some(hook)));
+}
+
+/// Run the hook set by [`set_before_http_export`], if any, and return the value to drop when the
+/// call is done.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn before_http_export() -> Option<Box<dyn Any>> {
+    BEFORE_HTTP_EXPORT.with(Cell::get).map(|hook| hook())
 }
 
 /// One-time bootstrap state.

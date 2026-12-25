@@ -157,10 +157,12 @@ fn decode_to_utf16(
     Ok(output)
 }
 
+/// <https://webidl.spec.whatwg.org/#AllowSharedBufferSource>
 #[webidl_union]
 pub enum ArrayBufferViewOrArrayBuffer<'a> {
     View(ArrayBufferView<'a>),
     Buffer(ArrayBuffer<'a>),
+    SharedBuffer(js::SharedArrayBuffer<'a>),
 }
 
 /// Options dictionary for TextDecoder and TextDecoderStream constructors.

@@ -442,8 +442,15 @@ impl FromJSVal<'_, '_> for bool {
         val: HandleValue,
         _option: (),
     ) -> Result<bool, ConversionError> {
-        Ok(unsafe { ToBoolean(val) })
+        Ok(to_boolean(val))
     }
+}
+
+/// ECMAScript's `ToBoolean`: whether `value` is truthy.
+#[inline]
+pub fn to_boolean(value: HandleValue) -> bool {
+    // SAFETY: `value` is rooted. `ToBoolean` reads it and cannot GC.
+    unsafe { ToBoolean(value) }
 }
 
 // https://heycam.github.io/webidl/#es-byte

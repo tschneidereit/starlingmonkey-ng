@@ -583,6 +583,9 @@ impl Interpreter for StarlingInterpreter {
     #[cfg(target_env = "p2")]
     fn export_call(_wit: Wit, func: ExportFunction, cx: &mut CallCx<'_>) {
         init::before_export();
+        let is_http_handler = func.interface().is_some()
+            && RAW_HTTP_HANDLER.with(|cell| cell.borrow().as_deref() == func.interface());
+        let request = is_http_handler.then(init::before_http_export);
         platform::task::block_on(async {
             let invocation =
                 core_runtime::invocation::OwnedInvocation::new(init::runtime(), Default::default());
@@ -590,6 +593,7 @@ impl Interpreter for StarlingInterpreter {
             crate::run::drain_async_work(init::raw_cx(), &invocation).await;
             drop(invocation);
         });
+        drop(request);
     }
 
     /// Call an async export: create an event loop for the call, call the export
@@ -621,6 +625,9 @@ impl Interpreter for StarlingInterpreter {
             // SAFETY: `initialize_runtime` left the default global's realm entered for the
             // process, and keeps its runtime and context alive for the process.
             unsafe { debugger::before_export(&init::runtime(), init::raw_cx()) };
+            let is_http_handler = func.interface().is_some()
+                && RAW_HTTP_HANDLER.with(|cell| cell.borrow().as_deref() == func.interface());
+            let request = is_http_handler.then(init::before_http_export);
             let mut cx = cx;
             let invocation =
                 core_runtime::invocation::OwnedInvocation::new(init::runtime(), Default::default());
@@ -642,6 +649,7 @@ impl Interpreter for StarlingInterpreter {
 
             // Pending timers are dropped with the event loop.
             drop(invocation);
+            drop(request);
         }
     }
 

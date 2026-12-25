@@ -9,14 +9,13 @@
 
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use std::any::TypeId;
-#[cfg(debug_assertions)]
-use std::cell::Cell;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::{c_void, CStr, CString};
 use std::marker::PhantomData;
 use std::os::raw::c_char;
 use std::ptr::{self, NonNull};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub use crate::builtins::is_derived_from_type;
 use crate::builtins::{get_class_tag, CastError, CastTarget, JSType};
@@ -292,7 +291,7 @@ impl<T: ClassDef> JSType for T {
         // The class tag must match (allowing subclasses), and the object must carry private data.
         // Both must be checked because the prototype object shares the instance JSClass but
         // doesn't have the private slot.
-        is_derived_from_type(unsafe { get_class_tag(obj) }, Self::js_class() as usize)
+        is_derived_from::<T>(unsafe { get_class_tag(obj) })
             && unsafe { get_raw_private(obj).is_some() }
     }
 }
@@ -396,8 +395,8 @@ impl<'a, T> IntoIterator for &'a RestArgs<T> {
 /// ```
 pub trait HasParent: ClassDef {
     type Parent: ClassDef;
-    fn as_parent(&self) -> &Self::Parent;
-    fn as_parent_mut(&mut self) -> &mut Self::Parent;
+    /// The byte offset of the `parent` field within `Self`.
+    const PARENT_OFFSET: usize;
 }
 
 /// Marker trait indicating that a class derives from another class.
@@ -569,7 +568,7 @@ fn acquire_mut(flag: &Cell<BorrowFlag>) {
 /// `obj` must be a valid JS object.
 #[inline]
 unsafe fn borrow<'a, T: ClassDef>(obj: *mut JSObject) -> Option<Ref<'a, T>> {
-    let ptr = unsafe { private_data_ptr::<T>(obj, step_to_parent)? };
+    let ptr = unsafe { private_data_ptr::<T>(obj)? };
     // Check (and panic on conflict) before materializing the `&T`, so the
     // reference is never created while a mutable borrow is live.
     #[cfg(debug_assertions)]
@@ -596,7 +595,7 @@ unsafe fn borrow<'a, T: ClassDef>(obj: *mut JSObject) -> Option<Ref<'a, T>> {
 /// Same as [`borrow`].
 #[inline]
 unsafe fn borrow_mut<'a, T: ClassDef>(obj: *mut JSObject) -> Option<RefMut<'a, T>> {
-    let ptr = unsafe { private_data_ptr::<T>(obj, step_to_parent_mut)? };
+    let ptr = unsafe { private_data_ptr::<T>(obj)? };
     #[cfg(debug_assertions)]
     let flag = {
         let flag =
@@ -832,7 +831,8 @@ const CLASS_REGISTRY_SLOT: u32 = MIN_CLASS_RESERVED_SLOTS + 1;
 
 /// Per-global map from `TypeId` to class prototype.
 ///
-/// Stored as private data in [`CLASS_REGISTRY_SLOT`] of the global object.
+/// Stored as private data in [`CLASS_REGISTRY_SLOT`] of the global object, and traced by the
+/// global's trace op (see [`install_global_private_trace`]).
 #[crate::allow_unrooted_interior]
 struct ClassRegistry {
     map: FxHashMap<TypeId, Box<MozHeap<*mut JSObject>>>,
@@ -844,12 +844,14 @@ struct ClassRegistry {
     /// plumbing objects reused across calls (e.g. a resolved promise serving
     /// as a microtask trigger). Traced like prototypes.
     shared_objects: FxHashMap<usize, Box<MozHeap<*mut JSObject>>>,
-    /// Per-global interned property names keyed by an arbitrary `usize` (by
-    /// convention the address of a `static` unique to the call site), so a hot
-    /// property name is interned once per global. Traced like prototypes.
-    property_atoms: FxHashMap<usize, Box<MozHeap<*mut crate::native::JSString>>>,
     /// Per-global Rust state that holds no GC things, keyed by its type (see [`global_state`]).
     state: FxHashMap<TypeId, std::rc::Rc<dyn std::any::Any>>,
+    /// Per-global keys of interned property names, keyed by the address of their
+    /// `&'static CStr`. Traced like prototypes.
+    property_ids: FxHashMap<usize, Box<MozHeap<mozjs::jsapi::jsid>>>,
+    /// The last entries of `property_ids` that were looked up, each at the index that
+    /// [`id_cache_index`] returns for its key. The cells live as long as the registry.
+    id_cache: Box<[Cell<(usize, *const mozjs::jsapi::jsid)>; ID_CACHE_SIZE]>,
     /// Type-erased GC glue for the global's private data,
     /// installed by [`set_global_private`].
     ///
@@ -864,13 +866,23 @@ struct GlobalPrivateGlue {
     finalize: unsafe extern "C" fn(*mut GCContext, *mut JSObject),
 }
 
+/// The number of entries of [`ClassRegistry::id_cache`], a power of two.
+const ID_CACHE_SIZE: usize = 512;
+
+/// The index of the entry for `key` in [`ClassRegistry::id_cache`], from the high bits of a
+/// multiplicative hash, since the keys are addresses of adjacent literals.
+fn id_cache_index(key: usize) -> usize {
+    ((key as u32).wrapping_mul(0x9E37_79B1) >> (32 - ID_CACHE_SIZE.trailing_zeros())) as usize
+}
+
 impl ClassRegistry {
     fn new() -> Self {
         Self {
             map: FxHashMap::default(),
             shared_objects: FxHashMap::default(),
-            property_atoms: FxHashMap::default(),
             state: FxHashMap::default(),
+            property_ids: FxHashMap::default(),
+            id_cache: Box::new([const { Cell::new((0, ptr::null())) }; ID_CACHE_SIZE]),
             global_private: None,
         }
     }
@@ -908,7 +920,7 @@ impl ClassRegistry {
         for heap in self.shared_objects.values() {
             heap.trace(trc);
         }
-        for heap in self.property_atoms.values() {
+        for heap in self.property_ids.values() {
             heap.trace(trc);
         }
     }
@@ -941,14 +953,11 @@ unsafe fn get_or_init_class_registry(global: *mut JSObject) -> &'static mut Clas
     let registry = Box::into_raw(Box::new(ClassRegistry::new()));
     let pv = value::from_private(registry as *const c_void);
     crate::object::set_reserved_slot(global, CLASS_REGISTRY_SLOT, &pv);
-    live_registries(|regs| regs.borrow_mut().push(registry));
     &mut *registry
 }
 
 /// This module's share of the crate's thread-local state. See [`crate::tls`].
 pub(crate) struct ClassTls {
-    /// All live `ClassRegistry` boxes on this thread, traced by [`trace_class_registries`].
-    live_registries: RefCell<Vec<*mut ClassRegistry>>,
     /// Child-to-parent derivations, keyed by the child's runtime `JSClass` tag.
     inheritance: RefCell<TagMap<InheritanceInfo>>,
     /// Per-`ClassDef` property and method tables, built once each.
@@ -963,15 +972,10 @@ type TagMap<V, K = usize> = HashMap<K, V, FxBuildHasher>;
 impl ClassTls {
     pub(crate) const fn new() -> Self {
         Self {
-            live_registries: RefCell::new(Vec::new()),
             inheritance: RefCell::new(HashMap::with_hasher(FxBuildHasher)),
             spec_tables: RefCell::new(HashMap::with_hasher(FxBuildHasher)),
         }
     }
-}
-
-fn live_registries<R>(f: impl FnOnce(&RefCell<Vec<*mut ClassRegistry>>) -> R) -> R {
-    crate::tls::with(|tls| f(&tls.class.live_registries))
 }
 
 fn inheritance_registry<R>(f: impl FnOnce(&RefCell<TagMap<InheritanceInfo>>) -> R) -> R {
@@ -982,23 +986,6 @@ fn spec_tables_map<R>(f: impl FnOnce(&RefCell<TagMap<SpecTables, TypeId>>) -> R)
     crate::tls::with(|tls| f(&tls.class.spec_tables))
 }
 
-/// Trace each global's class registry, rooting prototype and shared-function objects.
-/// Registered as an extra-GC-roots tracer by [`crate::gc::init`].
-///
-/// # Safety
-///
-/// `trc` must be a valid `JSTracer` provided by SpiderMonkey's GC.
-pub(crate) unsafe extern "C" fn trace_class_registries(trc: *mut JSTracer, _data: *mut c_void) {
-    live_registries(|regs| {
-        // `as_ptr` bypasses RefCell borrow tracking: GC tracing pauses JS execution, so a borrow
-        // held by interrupted code isn't actively used while the list is read here.
-        let regs = &*regs.as_ptr();
-        for &registry in regs {
-            (*registry).trace(trc);
-        }
-    });
-}
-
 fn register_prototype<T: 'static>(global: Object, proto: *mut JSObject) {
     let registry = unsafe { get_or_init_class_registry(global.as_raw()) };
     registry.register(TypeId::of::<T>(), proto);
@@ -1007,6 +994,21 @@ fn register_prototype<T: 'static>(global: Object, proto: *mut JSObject) {
 fn get_prototype<T: 'static>(global: Object) -> Option<*mut JSObject> {
     let registry = unsafe { get_class_registry(global.as_raw())? };
     registry.get(TypeId::of::<T>())
+}
+
+/// The object [`register_realm_object`] registered for the marker type `T` in the current realm.
+///
+/// Objects that aren't the constructor or prototype of a [`ClassDef`], such as a singleton instance
+/// or an intrinsic function, are cached this way.
+pub fn realm_object<'s, T: 'static>(scope: &'s Scope<'_>) -> Option<Object<'s>> {
+    // SAFETY: the registry holds live objects, which the global's trace keeps alive.
+    get_prototype::<T>(scope.global()).and_then(|object| unsafe { Object::from_raw(scope, object) })
+}
+
+/// Register `object` for the marker type `T` in the current realm, for [`realm_object`] to
+/// return. The realm's global keeps `object` alive.
+pub fn register_realm_object<T: 'static>(scope: &Scope<'_>, object: Object<'_>) {
+    register_prototype::<T>(scope.global(), object.as_raw());
 }
 
 // ============================================================================
@@ -1049,8 +1051,6 @@ unsafe extern "C" fn finalize_starling_global(gc: *mut GCContext, obj: *mut JSOb
             if let Some(glue) = &(*ptr).global_private {
                 (glue.finalize)(gc, obj);
             }
-            // Unregister from the tracer's list before freeing.
-            live_registries(|regs| regs.borrow_mut().retain(|&r| r != ptr));
             drop(Box::from_raw(ptr));
             // Clear the slot so we don't double-free.
             let undef = value::undefined();
@@ -1094,7 +1094,7 @@ pub unsafe fn set_global_private_and_proto<T: ClassDef>(
     register_global_parent::<T>();
 }
 
-/// Custom global trace op for private data, installed via
+/// Custom global trace op for the global's [`ClassRegistry`] and private data, installed via
 /// [`install_global_private_trace`].
 ///
 /// # Safety
@@ -1102,19 +1102,20 @@ pub unsafe fn set_global_private_and_proto<T: ClassDef>(
 /// `trc` and `global` must be the valid tracer and global supplied by the GC.
 unsafe extern "C" fn global_private_trace(trc: *mut JSTracer, global: *mut JSObject) {
     if let Some(registry) = get_class_registry(global) {
+        registry.trace(trc);
         if let Some(glue) = &registry.global_private {
             (glue.trace)(trc, global);
         }
     }
 }
 
-/// Install the custom global trace op that traces a global's private
-/// data as the realm's `setTrace` op.
+/// Install the custom global trace op that traces a global's [`ClassRegistry`]
+/// and private data as the realm's `setTrace` op.
 ///
 /// Must be called on the [`RealmOptions`](crate::engine::RealmOptions) used to
 /// create a [`STARLING_GLOBAL_CLASS`] global, before `JS_NewGlobalObject`. The
-/// op does nothing until [`set_global_private`] populates the global, so it is
-/// safe to install unconditionally for Starling globals.
+/// registry is traced only by this op, so the objects it holds stay alive as
+/// long as the global and no longer.
 pub fn install_global_private_trace(options: &mut crate::engine::RealmOptions) {
     options.creationOptions_.traceGlobal_ = Some(global_private_trace);
 }
@@ -1139,50 +1140,42 @@ pub fn get_prototype_object_for<'s, T: 'static>(scope: &'s Scope<'_>) -> Option<
 /// Information about a class's direct parent for inheritance support.
 struct InheritanceInfo {
     parent_tag: usize,
-    /// All ancestor type tags (parent, grandparent, ...).
-    ancestors: Vec<usize>,
-    accessor: unsafe fn(*const c_void) -> *const c_void,
-    accessor_mut: unsafe fn(*mut c_void) -> *mut c_void,
+    /// The byte offset of the parent's data within the child's data.
+    offset: usize,
 }
 
 pub(crate) fn inherits_from(concrete_tag: usize, target_tag: usize) -> bool {
+    ancestor_offset(concrete_tag, target_tag).is_some()
+}
+
+/// The byte offset of the data of the class with tag `target_tag` within the data of the class
+/// with tag `concrete_tag`, found by walking the inheritance registry from `concrete_tag` to its
+/// ancestor `target_tag`. Returns `None` if `target_tag` isn't an ancestor of `concrete_tag`.
+fn ancestor_offset(concrete_tag: usize, target_tag: usize) -> Option<usize> {
     inheritance_registry(|reg| {
         let map = reg.borrow();
-        map.get(&concrete_tag)
-            .is_some_and(|info| info.ancestors.contains(&target_tag))
+        let mut info = map.get(&concrete_tag)?;
+        let mut offset = 0;
+        loop {
+            offset += info.offset;
+            if info.parent_tag == target_tag {
+                return Some(offset);
+            }
+            info = map.get(&info.parent_tag)?;
+        }
     })
 }
 
 /// Register a child→parent derivation in the inheritance registry, keyed by the
 /// child's runtime `JSClass` tag.
 ///
-/// `accessor`/`accessor_mut` map a pointer to the child's private data onto a
-/// pointer to the embedded parent data, so [`borrow`] can reach a `Parent`'s data through a
-/// concrete child instance.
-fn register_parent_info_raw(
-    child_tag: usize,
-    parent_tag: usize,
-    accessor: unsafe fn(*const c_void) -> *const c_void,
-    accessor_mut: unsafe fn(*mut c_void) -> *mut c_void,
-) {
+/// `offset` is the byte offset of the embedded parent data within the child's
+/// private data, so [`borrow`] can reach a `Parent`'s data through a concrete
+/// child instance.
+fn register_parent_info_raw(child_tag: usize, parent_tag: usize, offset: usize) {
     inheritance_registry(|reg| {
-        let mut map = reg.borrow_mut();
-
-        // Build the ancestor list: parent + parent's ancestors (if any).
-        let mut ancestors = vec![parent_tag];
-        if let Some(parent_info) = map.get(&parent_tag) {
-            ancestors.extend(&parent_info.ancestors);
-        }
-
-        map.insert(
-            child_tag,
-            InheritanceInfo {
-                parent_tag,
-                ancestors,
-                accessor,
-                accessor_mut,
-            },
-        );
+        reg.borrow_mut()
+            .insert(child_tag, InheritanceInfo { parent_tag, offset });
     });
 }
 
@@ -1191,22 +1184,7 @@ fn register_parent_info_raw(
 /// Called from generated `__ParentPrototypeRegistrar` code.
 #[doc(hidden)]
 pub fn register_parent_info<C: HasParent>() {
-    unsafe fn immutable_accessor<T: HasParent>(ptr: *const c_void) -> *const c_void {
-        let concrete = &*(ptr as *const T);
-        T::as_parent(concrete) as *const T::Parent as *const c_void
-    }
-
-    unsafe fn mutable_accessor<T: HasParent>(ptr: *mut c_void) -> *mut c_void {
-        let concrete = &mut *(ptr as *mut T);
-        T::as_parent_mut(concrete) as *mut T::Parent as *mut c_void
-    }
-
-    register_parent_info_raw(
-        class_tag::<C>(),
-        class_tag::<C::Parent>(),
-        immutable_accessor::<C>,
-        mutable_accessor::<C>,
-    );
+    register_parent_info_raw(class_tag::<C>(), class_tag::<C::Parent>(), C::PARENT_OFFSET);
 }
 
 /// Register that the [`STARLING_GLOBAL_CLASS`] global derives from `P`, whose
@@ -1216,19 +1194,102 @@ pub fn register_parent_info<C: HasParent>() {
 /// This makes brand checks and casts against `P` succeed on the global — e.g.
 /// `global instanceof EventTarget` and `obj.cast::<EventTarget>()`.
 fn register_global_parent<P: ClassDef>() {
-    unsafe fn identity_const(ptr: *const c_void) -> *const c_void {
-        ptr
-    }
-    unsafe fn identity_mut(ptr: *mut c_void) -> *mut c_void {
-        ptr
-    }
-
     register_parent_info_raw(
         &STARLING_GLOBAL_CLASS as *const JSClass as usize,
         class_tag::<P>(),
-        identity_const,
-        identity_mut,
+        0,
     );
+}
+
+/// The number of derived classes an [`InheritanceCache`] holds.
+const INHERITANCE_CACHE_SLOTS: usize = 8;
+
+/// The tag of an [`InheritanceCache`] slot that holds no class.
+const EMPTY_SLOT: usize = 0;
+
+/// The tag of an [`InheritanceCache`] slot that a thread is filling.
+const FILLING_SLOT: usize = 1;
+
+/// The byte offsets of a class's data within the data of classes derived from it, keyed by the
+/// derived class's `JSClass` tag. [`ClassDef::inheritance_cache`] returns the cache of a class.
+///
+/// An offset depends only on the Rust types of the two classes, so one cache serves all runtimes
+/// and threads of the process. It holds only classes that the inheritance registry of some thread
+/// lists, and never the [`STARLING_GLOBAL_CLASS`], whose parent depends on the global's private
+/// data. Once all slots are filled, lookups of other classes walk the registry.
+#[doc(hidden)]
+pub struct InheritanceCache {
+    /// Pairs of a class tag and an offset. Slots are filled in order and never cleared.
+    slots: [(AtomicUsize, AtomicUsize); INHERITANCE_CACHE_SLOTS],
+}
+
+impl InheritanceCache {
+    #[allow(clippy::new_without_default)]
+    pub const fn new() -> Self {
+        Self {
+            slots: [const { (AtomicUsize::new(EMPTY_SLOT), AtomicUsize::new(0)) };
+                INHERITANCE_CACHE_SLOTS],
+        }
+    }
+
+    /// The offset stored for the class with tag `tag`.
+    #[inline]
+    fn get(&self, tag: usize) -> Option<usize> {
+        for (slot_tag, offset) in &self.slots {
+            match slot_tag.load(Ordering::Acquire) {
+                EMPTY_SLOT => return None,
+                found if found == tag => return Some(offset.load(Ordering::Relaxed)),
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Store `offset` for the class with tag `tag` in the first empty slot, unless a slot holds
+    /// the class already or all slots are filled.
+    fn insert(&self, tag: usize, offset: usize) {
+        for (slot_tag, slot_offset) in &self.slots {
+            match slot_tag.compare_exchange(
+                EMPTY_SLOT,
+                FILLING_SLOT,
+                Ordering::Acquire,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    slot_offset.store(offset, Ordering::Relaxed);
+                    slot_tag.store(tag, Ordering::Release);
+                    return;
+                }
+                Err(found) if found == tag => return,
+                Err(_) => {}
+            }
+        }
+    }
+}
+
+/// The byte offset of `T`'s data within the private data of an instance of the class with tag
+/// `concrete_tag`: 0 for `T`'s own class, the sum of the `parent` field offsets for a class
+/// derived from `T`, and `None` for any other class.
+#[inline]
+fn data_offset<T: ClassDef>(concrete_tag: usize) -> Option<usize> {
+    if concrete_tag == class_tag::<T>() {
+        return Some(0);
+    }
+    let cache = T::inheritance_cache();
+    if let Some(offset) = cache.get(concrete_tag) {
+        return Some(offset);
+    }
+    let offset = ancestor_offset(concrete_tag, class_tag::<T>())?;
+    if concrete_tag != &STARLING_GLOBAL_CLASS as *const JSClass as usize {
+        cache.insert(concrete_tag, offset);
+    }
+    Some(offset)
+}
+
+/// Whether the class with tag `concrete_tag` is `T`'s class or a class derived from it.
+#[inline]
+pub(crate) fn is_derived_from<T: ClassDef>(concrete_tag: usize) -> bool {
+    data_offset::<T>(concrete_tag).is_some()
 }
 
 /// Get the raw private data pointer from slot 0 without type interpretation.
@@ -1274,57 +1335,18 @@ unsafe fn get_borrow_flag<'a>(obj: *mut JSObject) -> Option<&'a Cell<BorrowFlag>
 /// `T`'s class, or the `T` embedded in the data of a class derived from `T`.
 ///
 /// Returns `None` if `obj` is neither, or has no private data (e.g. a prototype
-/// object). `step` maps a pointer to a class's data to a pointer to its
-/// parent's data.
+/// object).
 ///
 /// # Safety
 ///
 /// `obj` must be a valid JS object.
 #[inline]
-unsafe fn private_data_ptr<T: ClassDef>(
-    obj: *mut JSObject,
-    step: fn(&InheritanceInfo, *mut c_void) -> *mut c_void,
-) -> Option<*mut c_void> {
-    let concrete_tag = get_class_tag(obj);
-    let target_tag = class_tag::<T>();
-    if concrete_tag == target_tag {
-        return get_raw_private(obj);
-    }
-    ancestor_data_ptr(obj, concrete_tag, target_tag, step)
-}
-
-/// The non-generic part of [`private_data_ptr`] for an object whose class
-/// is not the target class.
-unsafe fn ancestor_data_ptr(
-    obj: *mut JSObject,
-    concrete_tag: usize,
-    target_tag: usize,
-    step: fn(&InheritanceInfo, *mut c_void) -> *mut c_void,
-) -> Option<*mut c_void> {
-    inheritance_registry(|reg| {
-        let map = reg.borrow();
-        // Only classes defined by a `ClassDef` and the Starling global class are
-        // registered, so this also guarantees the slot layout `get_raw_private` reads.
-        let mut info = map.get(&concrete_tag)?;
-        let mut ptr = get_raw_private(obj)?;
-        loop {
-            ptr = step(info, ptr);
-            if info.parent_tag == target_tag {
-                return Some(ptr);
-            }
-            info = map.get(&info.parent_tag)?;
-        }
-    })
-}
-
-fn step_to_parent(info: &InheritanceInfo, ptr: *mut c_void) -> *mut c_void {
-    // SAFETY: `ptr` points to the private data of `info`'s class.
-    unsafe { (info.accessor)(ptr) as *mut c_void }
-}
-
-fn step_to_parent_mut(info: &InheritanceInfo, ptr: *mut c_void) -> *mut c_void {
-    // SAFETY: as above.
-    unsafe { (info.accessor_mut)(ptr) }
+unsafe fn private_data_ptr<T: ClassDef>(obj: *mut JSObject) -> Option<*mut c_void> {
+    // Only classes defined by a `ClassDef` and the Starling global class have an
+    // offset, so this also guarantees the slot layout `get_raw_private` reads.
+    let offset = data_offset::<T>(get_class_tag(obj))?;
+    // SAFETY: the data of `obj`'s class embeds `T`'s data at `offset`.
+    Some(unsafe { get_raw_private(obj)?.byte_add(offset) })
 }
 
 // ============================================================================
@@ -1381,6 +1403,11 @@ pub trait ClassDef: Sized + Trace + 'static {
     /// Implementors should return a reference to a module-level `static` so
     /// the address is guaranteed to be unique and stable.
     fn class() -> &'static JSClass;
+
+    /// Return the [`InheritanceCache`] of this type.
+    ///
+    /// `#[jsclass]` / `#[webidl_interface]` generate a `static` cache for each type.
+    fn inheritance_cache() -> &'static InheritanceCache;
 
     /// Total number of reserved slots on the JS object.  The system always
     /// enforces a minimum of [`MIN_CLASS_RESERVED_SLOTS`] (slot 0 holds the
@@ -1745,10 +1772,7 @@ struct ConstructorOf<T>(PhantomData<T>);
 /// `constructor` property holds.
 pub fn class_constructor<'s, T: ClassDef>(scope: &'s Scope<'_>) -> Result<Object<'s>, ExnThrown> {
     registered_prototype::<T>(scope)?;
-    let ctor = get_prototype::<ConstructorOf<T>>(scope.global())
-        .expect("a registered class has a constructor");
-    // SAFETY: the registry holds live objects, which the global's trace keeps alive.
-    Ok(unsafe { Object::from_raw(scope, ctor) }.expect("the constructor is non-null"))
+    Ok(realm_object::<ConstructorOf<T>>(scope).expect("a registered class has a constructor"))
 }
 
 /// Register class `T` on the current global without defining its constructor on the global
@@ -2221,9 +2245,7 @@ where
     T::Inner: ClassDef,
 {
     let obj = resolve_webidl_this(scope, args, class_tag::<T::Inner>())?;
-    let concrete_tag = crate::object::get_object_class(obj) as usize;
-    let target_tag = class_tag::<T::Inner>();
-    if !is_derived_from_type(concrete_tag, target_tag) {
+    if !is_derived_from::<T::Inner>(crate::object::get_object_class(obj) as usize) {
         return Err(crate::error::throw_type_error(
             scope,
             T::Inner::NOT_TYPE_ERROR,
@@ -2586,32 +2608,48 @@ pub fn static_property_name(name: &str) -> &'static CStr {
 ///
 /// Panics if `name` is an array index, whose property key is an integer rather than a string, or
 /// isn't UTF-8.
+#[crate::allow_unrooted]
 pub fn get_or_init_property_id<'s>(
     scope: &'s Scope<'_>,
     name: &'static CStr,
 ) -> Result<crate::native::HandleId<'s>, ExnThrown> {
     let key = ptr::from_ref(name).addr();
     // SAFETY: the registry belongs to the current global, which is alive.
-    let cached = unsafe {
-        get_class_registry(scope.global().as_raw())
-            .and_then(|r| r.property_atoms.get(&key).map(|h| h.get()))
-    };
-    let atom = match cached {
-        Some(atom) => atom,
-        None => {
-            let name =
-                crate::string::Str::from_str(scope, name.to_str().expect("names are UTF-8"))?;
-            let id = crate::id::string_to_id(scope, name.handle())?;
-            assert!(id.is_string(), "property name `{name:?}` is an array index");
-            // A string property key's bits are the interned string's address.
-            let atom = id.asBits_ as *mut crate::native::JSString;
-            // SAFETY: as above.
-            let registry = unsafe { get_or_init_class_registry(scope.global().as_raw()) };
-            registry.property_atoms.insert(key, MozHeap::boxed(atom));
-            atom
+    let registry = unsafe { get_class_registry(scope.global_ptr()) };
+    if let Some(registry) = registry {
+        let entry = &registry.id_cache[id_cache_index(key)];
+        let (cached_key, cell) = entry.get();
+        if cached_key == key {
+            // SAFETY: the cell is a traced, boxed slot of the registry, which lives as long as the
+            // global. An address of a `static` isn't 0, the key of an empty entry.
+            return Ok(unsafe { crate::native::HandleId::from_marked_location(cell) });
         }
-    };
-    Ok(scope.root_id(mozjs_sys::jsid::StringId(atom)))
+        if let Some(heap) = registry.property_ids.get(&key) {
+            let cell = heap.get_unsafe() as *const mozjs::jsapi::jsid;
+            entry.set((key, cell));
+            // SAFETY: as above.
+            return Ok(unsafe { crate::native::HandleId::from_marked_location(cell) });
+        }
+    }
+    let text = name.to_str().expect("names are UTF-8");
+    let string = crate::string::Str::from_str(scope, text)?;
+    let id = crate::id::string_to_id(scope, string.handle())?;
+    assert!(id.is_string(), "property name `{text}` is an array index");
+    // SAFETY: the registry belongs to the current global, which is alive.
+    let registry = unsafe { get_or_init_class_registry(scope.global_ptr()) };
+    let slot = registry.property_ids.entry(key).or_insert_with(|| {
+        // The heap is boxed before `id` is stored, so the store's barrier runs at the heap's final
+        // address.
+        let heap = Box::new(MozHeap {
+            ptr: std::cell::UnsafeCell::new(mozjs::jsapi::jsid::default()),
+        });
+        heap.set(id);
+        heap
+    });
+    // SAFETY: as above.
+    Ok(unsafe {
+        crate::native::HandleId::from_marked_location(slot.get_unsafe() as *const mozjs::jsapi::jsid)
+    })
 }
 
 /// Get a per-global shared function, keyed by `key` (typically the native
@@ -2773,7 +2811,7 @@ unsafe extern "C" fn error_stack_getter<T: ClassDef>(
     }
     let obj = this.to_object();
     args.rval().set(value::undefined());
-    if !is_derived_from_type(get_class_tag(obj), class_tag::<T>()) {
+    if !is_derived_from::<T>(get_class_tag(obj)) {
         return true;
     }
     // SAFETY: `obj` is an instance of `T` or a class derived from it, so it has the slot.

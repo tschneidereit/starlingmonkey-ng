@@ -21,7 +21,7 @@ use js::conversion::FromJSVal;
 use js::error::ExnThrown;
 use js::gc::scope::Scope;
 use js::prelude::HandleValue;
-use js::promise::{PromiseFuture, PromiseOutcome};
+use js::promise::PromiseFuture;
 use js::{Promise, Uint8Array};
 use platform::http::{BodySender, IncomingBody, OutgoingBody};
 use web_streams::readable::default_reader::DefaultReader;
@@ -271,7 +271,8 @@ fn spawn_send_error(scope: &Scope<'_>, mut sender: BodySender, message: String) 
     let future = async move {
         sender.send_error(message).await;
         drop(interest);
-        PromiseOutcome::Resolve(Box::new(|_scope: &Scope<'_>| Ok(HandleValue::undefined())))
     };
-    promise.spawn(PromiseFuture::new(future));
+    promise.spawn(PromiseFuture::with_settle(future, |_, ()| {
+        Ok(HandleValue::undefined())
+    }));
 }

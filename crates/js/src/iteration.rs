@@ -174,8 +174,9 @@ impl<'s> AsyncIteratorRecord<'s> {
     /// steps): look up `iterator.return`; when absent, resolve with undefined;
     /// otherwise call it with `reason` and react to the promise-wrapped result
     /// by checking it is an Object and resolving with undefined. A lookup or
-    /// call error becomes a rejected promise. The returned promise is freshly
-    /// derived and safe to expose.
+    /// call error becomes a rejected promise, and a failure without a pending
+    /// exception is returned as `Err`. The returned promise is freshly derived
+    /// and safe to expose.
     pub fn return_promise<'r>(
         &self,
         scope: &'r Scope<'_>,
@@ -183,7 +184,10 @@ impl<'s> AsyncIteratorRecord<'s> {
     ) -> Result<Promise<'r>, ExnThrown> {
         match self.return_promise_sync(scope, reason) {
             Ok(r) => Ok(r),
-            Err(_) => Promise::new_rejected_with_pending_error(scope),
+            Err(_) if crate::exception::is_pending(scope) => {
+                Promise::new_rejected_with_pending_error(scope)
+            }
+            Err(ExnThrown) => Err(ExnThrown),
         }
     }
 }
@@ -506,7 +510,9 @@ pub fn iter_result_object<'r>(
 /// `IteratorComplete(iterResult)`: `Get(iterResult, "done")`, coerced to a
 /// boolean.
 pub fn iter_result_done(scope: &Scope<'_>, result: &Object<'_>) -> Result<bool, ExnThrown> {
-    Ok(result.get_property(scope, c"done")?.get().to_boolean())
+    Ok(crate::conversion::to_boolean(
+        result.get_property(scope, c"done")?,
+    ))
 }
 
 /// `IteratorValue(iterResult)`: `Get(iterResult, "value")`.

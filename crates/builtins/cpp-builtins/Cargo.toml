@@ -11,7 +11,7 @@ edition.workspace = true
 test = false
 
 [features]
-debugmozjs = []
+debugmozjs = ["libstarling/debugmozjs"]
 
 [lints]
 workspace = true
@@ -29,3 +29,6 @@ mozjs_sys = { git = "https://github.com/tschneidereit/mozjs.git", branch = "main
 
 [build-dependencies]
 cc = "1.2.56"
+
+[dev-dependencies]
+libstarling.workspace = true

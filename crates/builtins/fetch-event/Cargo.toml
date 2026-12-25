@@ -12,7 +12,7 @@ test = false
 
 [features]
 # For `cargo test --features debugmozjs`.
-debugmozjs = ["js/debugmozjs"]
+debugmozjs = ["js/debugmozjs", "libstarling/debugmozjs"]
 
 [dependencies]
 core-runtime.workspace = true

@@ -13,6 +13,7 @@ use js::heap::RootedTraceableBox;
 use js::native::Value;
 use js::prelude::{CallbackArgs, HandleObject, HandleValue, ToJSVal};
 use js::{value, Function, Object, Promise};
+use web_globals::signals::algorithms::{add_native_abort_algorithm, remove_native_abort_algorithm};
 use web_globals::signals::{AbortSignal, AbortSignalImpl};
 
 use super::byob_reader::BYOBReader;
@@ -1253,11 +1254,11 @@ fn pipe_setup_propagation_and_start(
         let stored = source.data().stored_error.get(scope);
         pipe_fwd_error(scope, state, stored);
     } else {
-        support::react(
+        reader_closed.react_ignoring_unhandled_rejection(
             scope,
-            &reader_closed,
+            state,
             None,
-            Some((pipe_fwd_error_rejected, state)),
+            Some(pipe_fwd_error_rejected),
         )?;
     }
 
@@ -1267,11 +1268,11 @@ fn pipe_setup_propagation_and_start(
         let stored = dest.data().stored_error.get(scope);
         pipe_bwd_error(scope, state, stored);
     } else {
-        support::react(
+        writer_closed.react_ignoring_unhandled_rejection(
             scope,
-            &writer_closed,
+            state,
             None,
-            Some((pipe_bwd_error_rejected, state)),
+            Some(pipe_bwd_error_rejected),
         )?;
     }
 
@@ -1280,10 +1281,10 @@ fn pipe_setup_propagation_and_start(
     if source.data().state == ReadableStreamState::Closed {
         pipe_fwd_close(scope, state);
     } else {
-        support::react(
+        reader_closed.react_ignoring_unhandled_rejection(
             scope,
-            &reader_closed,
-            Some((pipe_fwd_close_fulfilled, state)),
+            state,
+            Some(pipe_fwd_close_fulfilled),
             None,
         )?;
     }
@@ -1619,11 +1620,11 @@ fn pipe_shutdown_do_proceed(scope: &Scope<'_>, state: PipeState<'_>) {
         return;
     }
     let action_promise = pipe_run_action(scope, state);
-    let result = support::react(
+    let result = action_promise.react_ignoring_unhandled_rejection(
         scope,
-        &action_promise,
-        Some((pipe_action_fulfilled, state)),
-        Some((pipe_action_rejected, state)),
+        state,
+        Some(pipe_action_fulfilled),
+        Some(pipe_action_rejected),
     );
     support::report_failure(scope, result, "pipeTo");
 }
@@ -1713,10 +1714,7 @@ fn pipe_finalize(scope: &Scope<'_>, state: PipeState<'_>, error: Option<HandleVa
     if let Some(signal) = signal {
         // Detach the abort algorithm registered in `PipeState::new`, so the signal
         // no longer keeps the finished pipe reachable.
-        let abort_fn = state.data().abort_algorithm.get(scope);
-        if let Some(abort_fn) = abort_fn {
-            web_globals::signals::algorithms::remove_abort_algorithm(&signal, &abort_fn);
-        }
+        remove_native_abort_algorithm(&signal, pipe_abort_algorithm, state.as_object());
     }
     let promise = pipe_promise(scope, state);
     let result = match error {
@@ -1857,7 +1855,6 @@ pub(crate) struct PipeState {
     ready_fulfilled_fn: Heap<js::function::Function>,
     ready_rejected_fn: Heap<js::function::Function>,
     promise: Heap<js::promise::Promise>,
-    abort_algorithm: Option<Heap<js::function::Function>>,
 }
 
 #[jsmethods]
@@ -1911,14 +1908,12 @@ impl PipeState<'_> {
         //          If _signal_ is `aborted`, perform _abortAlgorithm_ and return _promise_. `Add`
         //          _abortAlgorithm_ to _signal_.
         if let Some(signal) = signal {
-            let abort_fn = Function::new_callback(scope, c"", 0, pipe_abort_algorithm, self)?;
-            self.data_mut().abort_algorithm.set(abort_fn);
             if signal.aborted() {
                 pipe_run_abort_algorithm(scope, *self);
                 return Ok(());
             }
             // `Add` _abortAlgorithm_ to _signal_.
-            web_globals::signals::algorithms::add_abort_algorithm(&signal, &abort_fn);
+            add_native_abort_algorithm(scope, &signal, pipe_abort_algorithm, self)?;
         }
         Ok(())
     }
@@ -1944,10 +1939,9 @@ pub(crate) fn readable_stream_default_tee<'r>(
     //          `DefaultControllerError`(_branch2_.`[[controller]]`, _r_). If
     //          _canceled1_ is false or _canceled2_ is false, `resolve` _cancelPromise_ with
     //          undefined.
-    let on_rejected = Function::new_callback(scope, c"", 1, tee_closed_rejected, state)?;
     reader
         .closed(scope)
-        .add_reactions(scope, None, Some(*on_rejected))?;
+        .react(scope, state, None, Some(tee_closed_rejected))?;
 
     // Step 20: Return « _branch1_, _branch2_ ».
     let branch1 = state.data().branch1_controller.get(scope).stream(scope);
@@ -2235,12 +2229,7 @@ fn byte_tee_forward_reader_error(
 ) -> Result<(), ExnThrown> {
     let closed = this_reader.generic_closed_promise(scope);
     let payload = pair_payload(scope, state, this_reader.as_object())?;
-    support::react(
-        scope,
-        &closed,
-        None,
-        Some((byte_tee_forward_rejected, payload)),
-    )
+    closed.react_ignoring_unhandled_rejection(scope, payload, None, Some(byte_tee_forward_rejected))
 }
 
 fn byte_tee_forward_rejected(
@@ -3713,11 +3702,11 @@ pub(crate) fn set_up_readable_stream_default_controller(
     // Step 12: `Upon rejection` of _startPromise_ with reason _r_, Perform !
     //          `DefaultControllerError`(_controller_, _r_).
     // (Steps 11 and 12 are implemented by `start_promise_fulfilled` / `start_promise_rejected`.)
-    support::react(
+    start_promise.react_ignoring_unhandled_rejection(
         scope,
-        &start_promise,
-        Some((start_promise_fulfilled, controller)),
-        Some((start_promise_rejected, controller)),
+        controller,
+        Some(start_promise_fulfilled),
+        Some(start_promise_rejected),
     )?;
     Ok(())
 }
@@ -5293,11 +5282,11 @@ pub(crate) fn set_up_readable_byte_stream_controller(
     //          `ByteStreamControllerError`(_controller_, _r_).
     // (Steps 16 and 17 are implemented by `byte_start_promise_fulfilled` /
     // `byte_start_promise_rejected`.)
-    support::react(
+    start_promise.react_ignoring_unhandled_rejection(
         scope,
-        &start_promise,
-        Some((byte_start_promise_fulfilled, controller)),
-        Some((byte_start_promise_rejected, controller)),
+        controller,
+        Some(byte_start_promise_fulfilled),
+        Some(byte_start_promise_rejected),
     )?;
     Ok(())
 }

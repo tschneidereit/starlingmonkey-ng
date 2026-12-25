@@ -19,22 +19,21 @@ use js::gc::handle::{Heap, OptionHeapExt};
 use js::gc::scope::Scope;
 use js::native::Value;
 use js::prelude::HandleValue;
-use js::{value, Function, Promise};
+use js::{value, Promise};
+use web_globals::signals::algorithms::{add_native_abort_algorithm, remove_native_abort_algorithm};
 use web_globals::signals::{AbortSignal, AbortSignalImpl};
 
 /// State for the abort algorithm: the fetch promise to reject when the signal
 /// aborts, and (once delivered) the response whose body should be aborted.
 ///
-/// The signal, and the callback registered on it, are kept so the algorithm can
-/// deregister itself once a later abort could no longer do anything — see
-/// [`AbortFetchState::detach`].
+/// The signal is kept so the algorithm can deregister itself once a later abort
+/// could no longer do anything. See [`AbortFetchState::detach`].
 #[jsclass(hidden)]
 pub struct AbortFetchState {
     promise: Heap<js::promise::Promise>,
     signal: Option<Heap<AbortSignalImpl>>,
     request: Option<Heap<crate::request::RequestImpl>>,
     response: Option<Heap<crate::response::ResponseImpl>>,
-    callback: Option<Heap<js::function::Function>>,
 }
 
 #[jsmethods]
@@ -45,7 +44,6 @@ impl AbortFetchState {
             signal: Some(Heap::from(signal)),
             request: Some(Heap::from(request)),
             response: None,
-            callback: None,
         }
     }
 }
@@ -74,9 +72,8 @@ impl AbortFetchState<'_> {
     /// signal from growing without bound.
     pub(crate) fn detach(&self, scope: &Scope<'_>) {
         let signal = self.data_mut().signal.take_rooted(scope);
-        let callback = self.data_mut().callback.take_rooted(scope);
-        if let (Some(signal), Some(callback)) = (signal, callback) {
-            web_globals::signals::algorithms::remove_abort_algorithm(&signal, &callback);
+        if let Some(signal) = signal {
+            remove_native_abort_algorithm(&signal, on_abort, self.as_object());
         }
         self.data_mut().request = None;
         self.data_mut().response = None;
@@ -146,9 +143,7 @@ pub(crate) fn register_fetch_abort<'r>(
     request: Request<'_>,
 ) -> Result<AbortFetchState<'r>, ExnThrown> {
     let state = AbortFetchState::new(scope, promise, request, signal)?;
-    let callback = Function::new_callback(scope, c"", 1, on_abort, state)?;
-    web_globals::signals::algorithms::add_abort_algorithm(&signal, &callback);
-    state.data_mut().callback = Some(Heap::from(callback));
+    add_native_abort_algorithm(scope, &signal, on_abort, state)?;
 
     // The algorithm is detached where the fetch promise settles: by `deliver`, or on each path
     // that rejects it. A reaction on the promise would mark it handled, which suppresses the

@@ -10,6 +10,7 @@ use js::gc::scope::Scope;
 use js::native::Value;
 use js::prelude::{CallbackArgs, HandleValue};
 use js::string::StrChars;
+use js::typedarray::try_zeroed;
 use js::{value, JSString, Uint8Array};
 
 use web_streams::readable::ReadableStream;
@@ -124,7 +125,7 @@ fn encoder_transform_cb(
 /// allocating it fails. Latin-1 characters aren't surrogates, so `pending` is always unpaired.
 fn encode_latin1(pending: Option<u16>, chars: &[u8]) -> Option<Vec<u8>> {
     let head = pending.as_slice();
-    let mut output = zeroed_buffer(head.len() * 3 + chars.len() * 2)?;
+    let mut output = try_zeroed(head.len() * 3 + chars.len() * 2)?;
     let mut written = encoding_rs::mem::convert_utf16_to_utf8(head, &mut output);
     written += encoding_rs::mem::convert_latin1_to_utf8(chars, &mut output[written..]);
     output.truncate(written);
@@ -155,7 +156,7 @@ fn encode_utf16(pending: Option<u16>, chars: &[u16]) -> (Option<Vec<u8>>, Option
             rest = init;
         }
     }
-    let Some(mut output) = zeroed_buffer((head_len + rest.len()) * 3) else {
+    let Some(mut output) = try_zeroed((head_len + rest.len()) * 3) else {
         return (None, new_pending);
     };
     let mut written = encoding_rs::mem::convert_utf16_to_utf8(&head[..head_len], &mut output);
@@ -163,19 +164,6 @@ fn encode_utf16(pending: Option<u16>, chars: &[u16]) -> (Option<Vec<u8>>, Option
     output.truncate(written);
     (Some(output), new_pending)
 }
-/// Returns `len` zero bytes, or `None` if allocating them fails.
-fn zeroed_buffer(len: usize) -> Option<Vec<u8>> {
-    if len == 0 {
-        return Some(Vec::new());
-    }
-    let layout = std::alloc::Layout::array::<u8>(len).ok()?;
-    // SAFETY: `layout` has a non-zero size.
-    let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
-    // SAFETY: `ptr` was allocated by the global allocator with `layout`, and its `len` bytes are
-    // initialized to zero.
-    (!ptr.is_null()).then(|| unsafe { Vec::from_raw_parts(ptr, len, len) })
-}
-
 fn is_leading_surrogate(unit: u16) -> bool {
     (0xD800..=0xDBFF).contains(&unit)
 }

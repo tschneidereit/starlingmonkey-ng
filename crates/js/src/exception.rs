@@ -59,8 +59,9 @@ pub fn take_pending<'r>(scope: &'r Scope<'_>) -> Option<HandleValue<'r>> {
 
 /// Get and clear the pending exception value, or return `undefined` if there is none.
 ///
-/// Can be used in contexts where JS execution failed, but an uncatchable exception
-/// (e.g., OOM) may be pending.
+/// A call into JavaScript that failed without a pending exception failed uncatchably, for example
+/// because it was terminated (see [`Terminate`](crate::context::Terminate)), and its caller returns
+/// `Err(ExnThrown)`. After such a call, use `take_pending(scope).ok_or(ExnThrown)?` instead.
 pub fn take_pending_or_undefined<'r>(scope: &'r Scope<'_>) -> HandleValue<'r> {
     take_pending(scope).unwrap_or(HandleValue::undefined())
 }
@@ -73,6 +74,11 @@ pub fn set_pending(
 ) -> ExnThrown {
     unsafe { wrappers2::JS_SetPendingException(scope.cx_mut(), v, behavior) };
     ExnThrown
+}
+
+/// Throw `value` without capturing a new exception stack.
+pub fn throw_value(scope: &Scope<'_>, value: HandleValue) -> ExnThrown {
+    set_pending(scope, value, ExceptionStackBehavior::DoNotCapture)
 }
 
 /// Clear any pending exception on the context.

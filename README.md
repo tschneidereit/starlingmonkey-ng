@@ -668,15 +668,13 @@ awaits a promise that never settles fails componentization with the reason. A dy
 the component's own filesystem imports and relative to the working directory the host gives it, so
 it fails with `--disable filesystem`.
 
-A snapshot holds memory, not a running event loop, so the top level must leave no asynchronous
-work behind when it finishes: no timer or interval still pending, no `fetch` it did not await.
+A snapshot holds the timers and intervals the top level leaves pending. They run while an instance
+handles an HTTP request or runs `wasi:cli/run`, once the time they had left has passed. The top level
+must leave no other asynchronous work behind when it finishes, such as a `fetch` it did not await.
 Componentization fails otherwise, listing each piece of work with the stack that created it:
 
 ```text
 Error: the application's top level finished evaluating with asynchronous work still pending, [...]
-  - a pending `interval` timer, created at:
-      startPolling@app.js:2:14
-      @app.js:4:1
   - a host operation in flight, created at:
       @app.js:6:20
 ```
@@ -1601,7 +1599,7 @@ wasmtime run -Shttp=y tool.wasm
 
 A snapshot whose main module registers no `fetch` listener and exports no `run` function is
 refused, since it can neither serve nor run. As when [componentizing](#initialization), the top
-level has to settle and leave no work behind, such as a timer or a `fetch` in flight. A host
+level has to settle and leave no work other than timers behind, such as a `fetch` in flight. A host
 resource the script keeps without pending work, such as the body of a `fetch` response it did not
 read, is not detected. Its handle is not valid in an instance resumed from the snapshot.
 
@@ -1700,8 +1698,9 @@ Tests with different expectations have the additional field `"wasm_status"`:
 ```
 
 A test that cannot run on a target *at all* is prefixed in `tests.json` with
-`SKIP-WASM(reason)` or `SKIP-NATIVE(reason)` instead. Prefer `wasm_status`:
-skipping a whole file gives up the subtests that would have passed.
+`SKIP-WASM(reason)`, `SKIP-NATIVE(reason)` or, for wasm32-wasip2 only,
+`SKIP-P2(reason)` instead. Prefer `wasm_status`: skipping a whole file gives up
+the subtests that would have passed.
 
 ---
 

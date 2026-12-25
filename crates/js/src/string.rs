@@ -78,6 +78,21 @@ pub enum StrChars<'a> {
     TwoByte(&'a [u16]),
 }
 
+impl StrChars<'_> {
+    /// Write the characters as UTF-8 into `buffer`, with each lone surrogate as U+FFFD, up to the
+    /// last whole character that fits. Returns the number of bytes written.
+    fn write_utf8(self, buffer: &mut [u8]) -> usize {
+        match self {
+            StrChars::Latin1(bytes) => {
+                encoding_rs::mem::convert_latin1_to_utf8_partial(bytes, buffer).1
+            }
+            StrChars::TwoByte(units) => {
+                encoding_rs::mem::convert_utf16_to_utf8_partial(units, buffer).1
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Str — scope-rooted JS string handle
 // ---------------------------------------------------------------------------
@@ -200,6 +215,42 @@ impl<'s> Str<'s> {
     pub fn to_utf8(&self, scope: &Scope<'_>) -> Result<String, ExnThrown> {
         let nn = NonNull::new(self.as_raw()).expect("a Str is never null");
         Ok(crate::conversion::jsstr_to_string(scope, nn))
+    }
+
+    /// The length of this string in UTF-8, with each lone surrogate counted as the three bytes of
+    /// U+FFFD.
+    pub fn utf8_length(&self, scope: &Scope<'_>) -> Result<usize, ExnThrown> {
+        // SAFETY: counting makes no call into SpiderMonkey.
+        unsafe {
+            self.with_chars(scope, |chars| match chars {
+                StrChars::Latin1(bytes) => {
+                    bytes.len() + bytes.iter().filter(|byte| **byte >= 0x80).count()
+                }
+                StrChars::TwoByte(units) => char::decode_utf16(units.iter().copied())
+                    .map(|c| c.map_or(3, char::len_utf8))
+                    .sum(),
+            })
+        }
+    }
+
+    /// Write this string as UTF-8 into the bytes `range` of `view`, with each lone surrogate as
+    /// U+FFFD, up to the last whole character that fits. Returns the number of bytes written.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `range` doesn't lie within `view`.
+    pub fn write_utf8(
+        &self,
+        scope: &Scope<'_>,
+        view: crate::ArrayBufferView<'_>,
+        range: std::ops::Range<usize>,
+    ) -> Result<usize, ExnThrown> {
+        // SAFETY: the closure makes no call into SpiderMonkey.
+        unsafe {
+            self.with_chars(scope, |chars| {
+                view.with_bytes_mut(|bytes| chars.write_utf8(&mut bytes[range]))
+            })
+        }
     }
 
     /// Get a single character (code unit) at the given index.

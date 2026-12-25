@@ -62,7 +62,13 @@ struct ServeContext {
     limits: ServeLimits,
     /// Whether `--debug` is set.
     debugging: bool,
+    /// The GC heap's size in bytes after the last GC that [`Self::collect_isolated_globals`] ran.
+    heap_bytes_after_gc: Cell<u32>,
 }
+
+/// The growth of the GC heap, in bytes, at which [`ServeContext::collect_isolated_globals`] runs
+/// a GC.
+const ISOLATED_GC_HEAP_GROWTH: u32 = 32 * 1024 * 1024;
 
 impl ServeContext {
     /// Whether a connection may serve more than one request. Isolated mode holds a request's own
@@ -74,11 +80,36 @@ impl ServeContext {
 
     /// The guard a request holds for its realm: an isolated request's own global, rooted and with
     /// its realm entered until the request's last work drops the guard. Only `Some()` in isolated
-    /// mode, otherwise the runtime's default realm is used for all requests.
-    fn enter_request_realm(&self) -> Option<RootScope<'_, EnteredRealm>> {
+    /// mode, otherwise the runtime's default realm is used for all requests. `Err` explains why
+    /// the global could not be set up.
+    fn enter_request_realm(&self) -> Result<Option<RequestRealm<'_>>, String> {
         match &self.request_handling_mode {
-            RequestHandlingMode::Shared => None,
-            RequestHandlingMode::Isolated(_) => Some(self.runtime.new_global()),
+            RequestHandlingMode::Shared => Ok(None),
+            RequestHandlingMode::Isolated(_) => {
+                // The registry holds the module objects of the global they were created in,
+                // including those a classic script loads with `import()`, and doesn't key them on
+                // the global. So a new global per request requires clearing it first. It is cleared
+                // before the GC below, so its module objects don't keep the previous request's
+                // global alive through that GC.
+                self.runtime.clear_module_registry();
+                self.collect_isolated_globals();
+                Ok(Some(RequestRealm(self.runtime.new_global()?)))
+            }
+        }
+    }
+
+    /// Run a full GC if the GC heap has grown by more than [`ISOLATED_GC_HEAP_GROWTH`] since the
+    /// last GC this ran. Each isolated request's global is in a zone of its own, and the engine's
+    /// allocation triggers are per zone, which none of these zones reach. Without this, the
+    /// globals of finished requests are never collected.
+    fn collect_isolated_globals(&self) {
+        // SAFETY: the serve loop holds the default realm entered for the server's life.
+        let scope = unsafe { self.runtime.scope() };
+        let bytes = js::gc::get_parameter(&scope, js::gc::JSGCParamKey::JSGC_BYTES);
+        if bytes.saturating_sub(self.heap_bytes_after_gc.get()) > ISOLATED_GC_HEAP_GROWTH {
+            js::gc::gc(&scope, js::gc::GCReason::API);
+            let bytes = js::gc::get_parameter(&scope, js::gc::JSGCParamKey::JSGC_BYTES);
+            self.heap_bytes_after_gc.set(bytes);
         }
     }
 
@@ -89,6 +120,20 @@ impl ServeContext {
             RequestHandlingMode::Shared => None,
             RequestHandlingMode::Isolated(script) => Some(script),
         }
+    }
+}
+
+/// An isolated request's own global, rooted and with its realm entered.
+///
+/// Dropping it drops the `FinalizationRegistry` cleanups and the jobs queued for the global's
+/// compartment, and the rejections recorded for it, before it leaves the realm. They would
+/// otherwise run or be reported during a later request.
+struct RequestRealm<'a>(RootScope<'a, EnteredRealm>);
+
+impl Drop for RequestRealm<'_> {
+    fn drop(&mut self) {
+        core_runtime::finalization::forget(&self.0);
+        js::jobs::forget(&self.0);
     }
 }
 
@@ -235,6 +280,7 @@ async fn run_server(
         timeouts: ServeTimeouts::from_config(&config),
         limits: config.serve_limits,
         debugging: config.debug.is_some(),
+        heap_bytes_after_gc: Cell::new(0),
     };
     // Connections run concurrently on the single thread, interleaving at their loops' await
     // points. Isolated mode serializes instead, whatever `--max-connections` is set to: each
@@ -539,7 +585,13 @@ async fn serve_request<'a>(
     let clock = context.timeouts.start_clock();
 
     let invocation = RequestLoop::new(&context.runtime);
-    let realm = context.enter_request_realm();
+    let realm = match context.enter_request_realm() {
+        Ok(realm) => realm,
+        Err(message) => {
+            eprintln!("serve: {message}");
+            return Ok(status_response(500));
+        }
+    };
 
     if let Some(script) = context.per_request_script() {
         if let Err(status) =
@@ -632,11 +684,6 @@ async fn evaluate_into_request_global(
     script: &ContentScript,
     clock: &RequestClock,
 ) -> Result<(), u16> {
-    // Module objects are cached per global, so a new global per request requires clearing the
-    // registry first, because for now the registry doesn't key modules on the global.
-    if script.module_mode {
-        context.runtime.clear_module_registry();
-    }
     // SAFETY: the caller holds the request's realm entered, and the module loader was initialized
     // by `Runtime::init`.
     let (raw_cx, evaluated) = unsafe {
@@ -691,7 +738,7 @@ async fn evaluate_into_request_global(
 /// `_realm` is the first parameter so it drops last: the request's realm outlives the release of
 /// its event loop.
 async fn finish_request(
-    _realm: Option<RootScope<'_, EnteredRealm>>,
+    _realm: Option<RequestRealm<'_>>,
     context: &ServeContext,
     invocation: RequestLoop,
     abort_controller: Option<js::gc::handle::RootedHeap<AbortControllerImpl>>,
@@ -904,6 +951,14 @@ impl BodySink {
     }
 }
 
+/// Whether `error`, an error of reading a request body, means that the client sent invalid chunks.
+fn is_invalid_framing(error: &hyper::Error) -> bool {
+    use std::io::ErrorKind::{InvalidData, InvalidInput};
+    std::error::Error::source(error)
+        .and_then(|source| source.downcast_ref::<std::io::Error>())
+        .is_some_and(|error| matches!(error.kind(), InvalidData | InvalidInput))
+}
+
 /// Read chunks from the incoming request body, and either send them on via `sender`, or discard
 /// them.
 ///
@@ -936,7 +991,11 @@ async fn pump_request_body(
             Some(Some(Err(e))) => {
                 sink.fail(
                     &signal_connection_close,
-                    format!("the request body failed mid-stream: {e}"),
+                    if is_invalid_framing(&e) {
+                        format!("the request body is malformed: {e}")
+                    } else {
+                        format!("the request body failed mid-stream: {e}")
+                    },
                 )
                 .await;
                 return;
@@ -1121,6 +1180,13 @@ impl Body for WireBody {
     }
 }
 
+/// The outcome of a body that hyper dropped before its end.
+fn connection_lost() -> BodySendOutcome {
+    BodySendOutcome::ConnectionLost(
+        "the connection was lost while the response body was being written".to_string(),
+    )
+}
+
 impl Drop for WireBody {
     fn drop(&mut self) {
         // hyper stops polling a body of a declared length once it has taken that much, and
@@ -1137,9 +1203,7 @@ impl Drop for WireBody {
                 return;
             }
         }
-        self.report(BodySendOutcome::ConnectionLost(
-            "the connection was lost while the response body was being written".to_string(),
-        ));
+        self.report(connection_lost());
     }
 }
 
@@ -1229,54 +1293,79 @@ async fn send_response_body(
         body,
         mut chunks,
         abort,
-        outcome,
+        mut outcome,
         bound,
         declared_length,
     } = producer;
     let mut remaining = platform::http::Remaining::new(declared_length);
 
     let sending = async {
-        let drained: Result<(), String> = match body {
-            // A stream body's chunks are produced by JS, so the event loop must run while the
-            // body drains. The two are raced. If the drain finishes first, the loop has run for
-            // as long as the body needed it. If the loop finishes first, nothing can produce
-            // another chunk, and waiting on the drain would hang the connection. That happens
-            // once a guest reaches a state in which no more async work is pending, but the body
-            // `ReadableStream` hasn't been fully served. The drain then goes on with the channel's
-            // existing contents, potentially including a chunk it is still handing to hyper.
-            OutgoingBody::Stream(mut receiver) => {
-                let loop_done = Cell::new(false);
-                let mut forwarding = std::pin::pin!(forward_stream(
-                    &mut receiver,
-                    &mut chunks,
-                    &mut remaining,
-                    &loop_done
-                ));
-                let forwarded =
-                    futures_lite::future::or(async { Some((&mut forwarding).await) }, async {
-                        unsafe { run_to_completion(raw_cx, event_loop, tokio::time::sleep).await };
-                        None
-                    })
-                    .await;
-                match forwarded {
-                    Some(result) => result,
-                    None => {
-                        loop_done.set(true);
-                        forwarding.await
+        let drain = async {
+            match body {
+                // A stream body's chunks are produced by JS, so the event loop must run while the
+                // body drains. The two are raced. If the drain finishes first, the loop has run
+                // for as long as the body needed it. If the loop finishes first, nothing can
+                // produce another chunk, and waiting on the drain would hang the connection. That
+                // happens once a guest reaches a state in which no more async work is pending, but
+                // the body `ReadableStream` hasn't been fully served. The drain then goes on with
+                // the channel's existing contents, potentially including a chunk it is still
+                // handing to hyper.
+                OutgoingBody::Stream(mut receiver) => {
+                    let loop_done = Cell::new(false);
+                    let mut forwarding = std::pin::pin!(forward_stream(
+                        &mut receiver,
+                        &mut chunks,
+                        &mut remaining,
+                        &loop_done
+                    ));
+                    let forwarded =
+                        futures_lite::future::or(async { Some((&mut forwarding).await) }, async {
+                            unsafe {
+                                run_to_completion(raw_cx, event_loop, tokio::time::sleep).await
+                            };
+                            None
+                        })
+                        .await;
+                    match forwarded {
+                        Some(result) => result,
+                        None => {
+                            loop_done.set(true);
+                            forwarding.await
+                        }
                     }
                 }
+                // Every other body is read from something other than the event loop, so it drains on
+                // its own.
+                body => forward_body(body, &mut chunks, &mut remaining).await,
             }
-            // Every other body is read from something other than the event loop, so it drains on
-            // its own.
-            body => forward_body(body, &mut chunks, &mut remaining).await,
         };
+        // hyper drops the body once the client disconnects, also while no chunk is sent.
+        let mut sent = false;
+        let lost = async {
+            match (&mut outcome).await {
+                Ok(BodySendOutcome::Sent) => {
+                    sent = true;
+                    std::future::pending().await
+                }
+                Ok(outcome) => outcome,
+                Err(_) => connection_lost(),
+            }
+        };
+        let drained: Result<(), String> =
+            match futures_lite::future::or(async { Ok(drain.await) }, async { Err(lost.await) })
+                .await
+            {
+                Ok(drained) => drained,
+                Err(outcome) => return Ok(outcome),
+            };
         drained?;
         // Ending the channel lets hyper finish the body. The outcome reports how the send ended,
         // and arrives once hyper has taken the body to its end.
         chunks.close_channel();
-        Ok::<BodySendOutcome, String>(outcome.await.unwrap_or(BodySendOutcome::ConnectionLost(
-            "the connection was lost while the response body was being written".to_string(),
-        )))
+        if sent {
+            return Ok::<BodySendOutcome, String>(BodySendOutcome::Sent);
+        }
+        Ok(outcome.await.unwrap_or_else(|_| connection_lost()))
     };
 
     let failure = match with_timeout(&tokio::time::sleep, bound, sending).await {

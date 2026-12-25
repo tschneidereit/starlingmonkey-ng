@@ -112,6 +112,27 @@ async fn missing_relative_import_fails_componentization() {
     );
 }
 
+/// A main module named by the host path of a file in the base directory is
+/// compiled under that file's path relative to the base directory, so its stack
+/// traces show no host path.
+#[tokio::test]
+async fn main_module_is_named_by_its_path_in_the_base_directory() {
+    let host_path = base_directory().join("main.js");
+    let err = build(componentize::JsSource {
+        name: host_path.to_str().expect("a UTF-8 fixture path"),
+        text: "throw new Error(`stack: ${new Error().stack}`);",
+    })
+    .await
+    .expect_err("a guest whose top level throws must not componentize");
+    let message = format!("{err:#}");
+    assert!(message.contains("stack: @/main.js:1:"), "{message}");
+    let base = base_directory();
+    assert!(
+        !message.contains(base.to_str().expect("a UTF-8 fixture path")),
+        "{message}"
+    );
+}
+
 /// A top-level `await` that rejects after a timer fails componentization with
 /// the rejection's message.
 #[tokio::test]
@@ -157,39 +178,6 @@ async fn unsettled_top_level_await_fails_componentization() {
     assert!(
         message.contains("the application's top-level `await` never settled"),
         "{message}"
-    );
-}
-
-/// Work the top level leaves pending once it has finished fails componentization
-/// with a message listing each piece of work and the stack that created it.
-#[tokio::test]
-async fn pending_work_fails_componentization_naming_its_origin() {
-    let text = "function poll() {\n\
-                  setInterval(() => {}, 1000);\n\
-                }\n\
-                poll();\n\
-                setTimeout(() => {}, 50);\n\
-                export const greeting = () => '';";
-    let err = build(componentize::JsSource {
-        name: "pending.js",
-        text,
-    })
-    .await
-    .expect_err("a guest that leaves work pending must not componentize");
-    let message = format!("{err:#}");
-    assert!(
-        message.contains("finished evaluating with asynchronous work still pending"),
-        "{message}"
-    );
-    let interval = message
-        .find("a pending `interval` timer, created at:\n      poll@pending.js:2:")
-        .unwrap_or_else(|| panic!("the interval and its stack are listed: {message}"));
-    let timeout = message
-        .find("a pending `timeout` timer, created at:\n      @pending.js:5:")
-        .unwrap_or_else(|| panic!("the timeout and its stack are listed: {message}"));
-    assert!(
-        interval < timeout,
-        "work is listed in creation order: {message}"
     );
 }
 

@@ -38,7 +38,7 @@ use std::ffi::CStr;
 use std::os::raw::c_uint;
 use std::ptr::NonNull;
 
-use super::error::{report_error_ascii, ExnThrown, ThrowException};
+use super::error::{ExnThrown, ThrowException};
 use crate::builtins::JSType;
 use crate::conversion::ToJSVal;
 use crate::gc::handle::Stack;
@@ -590,6 +590,9 @@ pub fn is_callable(value: HandleValue<'_>) -> bool {
 
 /// Throw the `TypeError` for a call of `value`, which isn't callable: `undefined`, or `value`'s
 /// source as `JS_ValueToSource` gives it, followed by `is not a function`.
+///
+/// Note: SpiderMonkey's own report of a call from native code names an expression it finds in the
+/// calling script's frame, which is an unrelated expression of that script.
 pub fn throw_not_callable(scope: &Scope<'_>, value: HandleValue<'_>) -> ExnThrown {
     let source = if value.is_undefined() {
         "undefined".to_string()
@@ -661,10 +664,7 @@ unsafe extern "C" fn callback_trampoline(
             true
         }
         Err(_) => {
-            // If no exception is already pending, throw a generic one.
-            if !crate::exception::is_pending(&scope) {
-                report_error_ascii(&scope, c"Native callback returned an error");
-            }
+            // A failure without a pending exception is uncatchable, and is returned unchanged.
             false
         }
     }
