@@ -51,6 +51,7 @@ use std::ptr::NonNull;
 
 use crate::builtins::JSType;
 use crate::conversion::{ConversionError, FromJSVal};
+use crate::gc::external_memory::ExternalMemory;
 use crate::gc::handle::Stack;
 use crate::gc::scope::Scope;
 use crate::Object;
@@ -177,21 +178,24 @@ impl<'s> Stack<'s, ArrayBuffer> {
     ///
     /// In either case, when `data` is dropped (either immediately or once the resulting
     /// `ArrayBuffer`'s destructor runs), `data`'s free callback is run to drop `data`.
+    ///
+    /// The bytes count towards [`ExternalMemory`], so this can run a full garbage collection.
     pub fn from_external<D>(scope: &'s Scope<'_>, data: D) -> Result<Self, ExnThrown>
     where
         D: ExternalBytes,
     {
-        // Drops the boxed `D` behind `user_data`.
+        // The data of a buffer, and the registration of its memory.
+        struct Contents<D>(D, #[allow(dead_code)] ExternalMemory);
+
+        // Drops the boxed contents behind `user_data`. This can run on a helper thread.
         unsafe extern "C" fn free_external<D>(_contents: *mut c_void, user_data: *mut c_void) {
-            drop(Box::from_raw(user_data as *mut D));
+            drop(Box::from_raw(user_data as *mut Contents<D>));
         }
 
         // External ArrayBuffer contents must be aligned to the engine's `ARRAY_BUFFER_ALIGNMENT`.
         const ARRAY_BUFFER_ALIGNMENT: usize = 8;
-        let mut boxed = Box::new(data);
-        // The contents pointer is read off the boxed value, never the pre-move one: the free
-        // callback's box owns the boxed address.
-        let slice = boxed.as_mut_slice();
+        let mut data = data;
+        let slice = data.as_mut_slice();
         let len = slice.len();
         // An external buffer needs non-null contents; an empty body is a plain empty buffer.
         if len == 0 {
@@ -201,7 +205,10 @@ impl<'s> Stack<'s, ArrayBuffer> {
         if !(slice.as_ptr() as usize).is_multiple_of(ARRAY_BUFFER_ALIGNMENT) {
             return Self::with_data(scope, slice);
         }
-        let ptr = slice.as_mut_ptr() as *mut c_void;
+        let mut boxed = Box::new(Contents(data, ExternalMemory::new(scope, len)));
+        // The contents pointer is read off the boxed value, never the pre-move one: the free
+        // callback's box owns the boxed address.
+        let ptr = boxed.0.as_mut_slice().as_mut_ptr() as *mut c_void;
         let user_data = Box::into_raw(boxed) as *mut c_void;
         let obj = unsafe {
             wrappers2::NewExternalArrayBuffer(
@@ -217,7 +224,7 @@ impl<'s> Stack<'s, ArrayBuffer> {
             Some(nn) => Ok(unsafe { Self::from_handle_unchecked(scope.root_object(nn)) }),
             None => {
                 // The engine did not take ownership; reclaim and drop the data ourselves.
-                unsafe { drop(Box::from_raw(user_data as *mut D)) };
+                unsafe { drop(Box::from_raw(user_data as *mut Contents<D>)) };
                 Err(ExnThrown)
             }
         }
