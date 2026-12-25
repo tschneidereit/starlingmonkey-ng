@@ -159,7 +159,9 @@ pub fn pause_request_stops_the_next_callback(debuggee: &Debuggee) {
     dap.wait_for_output("tick\n");
     dap.request("pause", json!({ "threadId": 1 }));
     assert_eq!(dap.event("stopped")["reason"], "pause");
-    assert_eq!(dap.top_frame().1, 2);
+    // The request can also arrive while a callback runs, after it wrote the output.
+    let line = dap.top_frame().1;
+    assert!([2, 3].contains(&line), "{line}");
     dap.request("continue", json!({ "threadId": 1 }));
     dap.wait_for_output("tick\n");
     dap.request("disconnect", json!({ "terminateDebuggee": true }));

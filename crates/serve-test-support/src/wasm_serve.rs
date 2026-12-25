@@ -100,7 +100,8 @@ impl Serve {
     /// second, so an instance that idles longer than that between two requests is dropped and the
     /// second request starts a fresh script — indistinguishable, from the test's side, from state
     /// that failed to carry over. `--max-instance-reuse-count` defaults to 1 for a WASIp2
-    /// component, and is raised to the WASIp3 default of 128.
+    /// component, and is raised to the WASIp3 default of 128. With more than one worker thread, the host
+    /// starts another instance for a request that arrives while the first runs guest code.
     pub fn reusing_one_instance(self) -> Self {
         self.wasmtime_flags([
             "--idle-instance-timeout",
@@ -108,6 +109,7 @@ impl Serve {
             "--max-instance-reuse-count",
             "128",
         ])
+        .env("TOKIO_WORKER_THREADS", "1")
     }
 
     /// Serve `source` as the content script, in the classic-script shape most handlers here take.

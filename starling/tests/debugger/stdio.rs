@@ -1459,6 +1459,8 @@ fn a_pending_pause_does_not_stop_in_an_evaluation() {
     dap.start(json!({}));
     dap.request("configurationDone", json!({}));
     dap.wait_for_output("ready\n");
+    // Give the script time to finish. A pause would stop at its end otherwise.
+    std::thread::sleep(std::time::Duration::from_millis(100));
     dap.request("pause", json!({ "threadId": 1 }));
     assert_eq!(dap.evaluate("add(1, 1)")["result"], "2");
     dap.evaluate("setTimeout(late, 0)");
