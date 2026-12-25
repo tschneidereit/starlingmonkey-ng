@@ -1157,3 +1157,105 @@ fn a_user_agent_is_sent_unless_the_request_has_one() {
         assert_eq!(request.matches("user-agent").count(), 1, "{request}");
     }
 }
+
+/// A body with a `Symbol.asyncIterator` method is streamed, whether its chunks are bytes or strings.
+/// Other iterables are converted to strings.
+#[test]
+fn async_iterables_are_streamed_as_bodies() {
+    let out = run_and_get_out(
+        r#"
+        globalThis.__out = "pending";
+        (async () => {
+            const bytes = new TextEncoder().encode("bytes ");
+            async function* chunks() {
+                yield bytes;
+                yield bytes.buffer;
+                yield new DataView(bytes.buffer, 2, 4);
+                yield "string \u00e9";
+            }
+            const named = Object.assign(chunks(), { toString: () => "custom" });
+            const request = new Request("http://x/", { method: "POST", body: chunks(), duplex: "half" });
+            const response = new Response(chunks());
+            const copy = response.clone();
+            const results = [
+                await response.text(),
+                await copy.text(),
+                response.headers.get("content-type"),
+                await request.text(),
+                await new Response(named).text(),
+                await new Response([1, 2]).text(),
+                await new Response(new String("boxed")).text(),
+                await new Response({ [Symbol.asyncIterator]: null }).text(),
+            ];
+            globalThis.__out = results.join("|");
+        })().catch(e => { globalThis.__out = "error:" + e; });
+        "#,
+    );
+    let streamed = "bytes bytes tes string \u{e9}";
+    assert_eq!(
+        out,
+        format!("{streamed}|{streamed}||{streamed}|{streamed}|1,2|boxed|[object Object]")
+    );
+}
+
+/// An error of an async iterable body and a chunk that isn't bytes or a string reject the read, and
+/// the iterator is closed unless it failed itself. So is the iterator of a body that is cancelled.
+#[test]
+fn async_iterable_bodies_report_errors_and_close_the_iterator() {
+    let out = run_and_get_out(
+        r#"
+        globalThis.__out = "pending";
+        (async () => {
+            const log = [];
+            async function* chunks(chunk) {
+                try {
+                    yield "a";
+                    yield chunk;
+                    throw new RangeError("own");
+                } finally {
+                    log.push("closed");
+                }
+            }
+            const attempt = async (f) => {
+                try { log.push(await f()); } catch (e) { log.push(e.name); }
+            };
+            await attempt(() => new Response(chunks(1)).text());
+            await attempt(() => new Response(chunks("b")).text());
+            const reader = new Response(chunks("b")).body.getReader();
+            await reader.read();
+            await reader.cancel();
+            const post = { method: "POST", body: chunks("b") };
+            await attempt(() => new Request("http://x/", post));
+            await attempt(() => new Request("http://x/", { ...post, duplex: "half", keepalive: true }));
+            await attempt(() => new Response({ [Symbol.asyncIterator]: 1 }));
+            globalThis.__out = log.join();
+        })().catch(e => { globalThis.__out = "error:" + e; });
+        "#,
+    );
+    assert_eq!(
+        out,
+        "closed,TypeError,closed,RangeError,closed,TypeError,TypeError,TypeError"
+    );
+}
+
+/// `fetch` sends the chunks of an async iterable body.
+#[test]
+fn fetch_sends_an_async_iterable_body() {
+    let echo = start_echo_server();
+    let out = run_and_get_out(&format!(
+        r#"
+        globalThis.__out = "pending";
+        async function* chunks() {{
+            for (let i = 0; i < 3; i++) {{
+                await null;
+                yield `chunk ${{i}};`;
+            }}
+        }}
+        fetch("{echo}", {{ method: "POST", body: chunks(), duplex: "half" }})
+            .then(r => r.text())
+            .then(text => {{ globalThis.__out = text; }})
+            .catch(e => {{ globalThis.__out = "error:" + e; }});
+        "#
+    ));
+    assert_eq!(out, "chunk 0;chunk 1;chunk 2;");
+}

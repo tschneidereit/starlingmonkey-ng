@@ -160,6 +160,16 @@ pub(crate) fn extract_body<'r>(
             // Step 2: Set _stream_ to _object_.
             stream = Some(rs);
         }
+        // Not in the standard: _stream_ has the bytes of the iterable's values.
+        BodyInitOrBytes::BodyInit(BodyInit::AsyncIterable(iterable)) => {
+            if keepalive {
+                return Err(throw_type_error(
+                    scope,
+                    c"a keepalive request cannot have an async iterable body",
+                ));
+            }
+            stream = Some(ReadableStream::from_iterable_of_bytes(scope, iterable.0)?);
+        }
     }
 
     // Step 11: If _source_ is a `byte sequence`, then set _action_ to a step that returns _source_

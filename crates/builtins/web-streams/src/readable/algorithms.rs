@@ -862,13 +862,17 @@ pub(crate) fn initialize_readable_stream(stream: &ReadableStream<'_>) {
 /// `Function::new_callback`s carrying the state as their payload). For a sync
 /// iterable, `[[NextMethod]]` is the record's native async-from-sync `next`,
 /// so `IteratorNext` uniformly yields a promise of an iterator result.
+///
+/// `chunks` sets which chunks the stream has for the iterable's values.
 pub(crate) fn readable_stream_from_iterable<'r>(
     scope: &'r Scope<'_>,
     async_iterable: HandleValue<'_>,
+    chunks: IterableChunks,
 ) -> Result<ReadableStream<'r>, ExnThrown> {
     // Step 1: Let _stream_ be undefined.
     // Step 2: Let _iteratorRecord_ be ? `GetIterator`(_asyncIterable_, async).
     let state = FromIterableState::new(scope, async_iterable)?;
+    state.data_mut().chunks = chunks;
     // Step 3: Let _startAlgorithm_ be an algorithm that returns undefined.
     // Step 4: Let _pullAlgorithm_ be the following steps: Let _nextResult_ be
     //         `IteratorNext`(_iteratorRecord_). If _nextResult_ is an abrupt completion, return `a
@@ -910,15 +914,31 @@ pub(crate) fn readable_stream_from_iterable<'r>(
     Ok(stream)
 }
 
+/// The chunks of a stream over an iterable's values.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum IterableChunks {
+    /// The values themselves.
+    #[default]
+    Values,
+    /// `Uint8Array`s with the bytes of the values, which are `BufferSource`s, or strings that are
+    /// encoded as UTF-8. Another value closes the iterator and errors the stream with a
+    /// `TypeError`.
+    Bytes,
+}
+
 /// The internal state backing `ReadableStreamFromIterable`'s pull and cancel
 /// algorithms.
 #[jsclass(hidden)]
 pub(crate) struct FromIterableState {
     /// The `GetIterator(asyncIterable, async)` record driving the iteration.
     record: Heap<js::iteration::AsyncIteratorRecordImpl>,
-    /// The pull algorithm's fulfillment callback (payload = the stream's
-    /// controller), created on the first pull and reused for every subsequent
-    /// iteration. `None` until then.
+    #[no_trace]
+    chunks: IterableChunks,
+    /// The stream's controller, set on the first pull.
+    controller: Option<Heap<ReadableStreamDefaultControllerImpl>>,
+    /// The pull algorithm's fulfillment callback (payload = this state),
+    /// created on the first pull and reused for every subsequent iteration.
+    /// `None` until then.
     pull_fulfilled_fn: Option<Heap<js::function::Function>>,
 }
 
@@ -953,11 +973,14 @@ fn from_pull_native(
     // Let _nextPromise_ be a promise resolved with _nextResult_.
     let next_promise = Promise::call_original_resolve(scope, next_result)?;
     // React to _nextPromise_ with the fulfillment steps (`from_pull_fulfilled`).
-    // The callback's payload — the stream's controller — is the same for every
-    // pull, so it is created once and reused for every subsequent iteration.
+    // The callback's payload is the same for every pull, so it is created once
+    // and reused for every subsequent iteration.
     if state.data().pull_fulfilled_fn.is_none() {
-        let cb = Function::new_callback(scope, c"", 1, from_pull_fulfilled, controller)?;
-        state.data_mut().pull_fulfilled_fn.set(cb);
+        let cb = Function::new_callback(scope, c"", 1, from_pull_fulfilled, state)?;
+        let controller = cast_payload::<ReadableStreamDefaultController>(scope, controller);
+        let mut data = state.data_mut();
+        data.controller.set(controller);
+        data.pull_fulfilled_fn.set(cb);
     }
     let cb = state
         .data()
@@ -967,15 +990,20 @@ fn from_pull_native(
     Ok(next_promise.then(scope, Some(*cb), None)?.as_value())
 }
 
-/// The pull algorithm's fulfillment steps (payload = the controller, arg 0 = the
-/// iterator result): close on done, otherwise enqueue the value.
+/// The pull algorithm's fulfillment steps (payload = the state, arg 0 = the
+/// iterator result): close on done, otherwise enqueue the value or its bytes.
 fn from_pull_fulfilled(
     scope: &Scope<'_>,
     args: CallbackArgs<'_>,
     payload: HandleValue<'_>,
 ) -> Result<Value, ExnThrown> {
     let iter_result = args.get(0);
-    let controller = cast_payload::<ReadableStreamDefaultController>(scope, payload);
+    let state = cast_payload::<FromIterableState>(scope, payload);
+    let controller = state
+        .data()
+        .controller
+        .get(scope)
+        .expect("set on the first pull");
     // If _iterResult_ is not an Object, throw a TypeError.
     let result_obj = js::iteration::iter_result_object(scope, iter_result)?;
     // Let _done_ be ? `IteratorComplete`(_iterResult_).
@@ -985,9 +1013,50 @@ fn from_pull_fulfilled(
     } else {
         // Let _value_ be ? `IteratorValue`(_iterResult_).
         let value = js::iteration::iter_result_value(scope, &result_obj)?;
-        readable_stream_default_controller_enqueue(scope, &controller, value)?;
+        let chunks = state.data().chunks;
+        let chunk = match chunks {
+            IterableChunks::Values => value,
+            IterableChunks::Bytes => match bytes_of_chunk(scope, value) {
+                Ok(chunk) => chunk,
+                Err(ExnThrown) => {
+                    let error = take_pending_or_undefined(scope);
+                    let record = state.data().record.get(scope);
+                    if let Some(closed) = record.close_after_throw(scope) {
+                        closed.set_any_is_handled(scope)?;
+                    }
+                    return Err(js::exception::throw_value(scope, error));
+                }
+            },
+        };
+        readable_stream_default_controller_enqueue(scope, &controller, chunk)?;
     }
     Ok(value::undefined())
+}
+
+/// Returns `value` if it is a `Uint8Array`, and otherwise a new `Uint8Array` with the bytes of the
+/// `BufferSource` or the UTF-8 encoding of the string `value`. Throws a `TypeError` for other values.
+fn bytes_of_chunk<'r>(
+    scope: &'r Scope<'_>,
+    value: HandleValue<'r>,
+) -> Result<HandleValue<'r>, ExnThrown> {
+    if js::Uint8Array::from_jsval(scope, value, ()).is_ok() {
+        return Ok(value);
+    }
+    let bytes = if value.is_string() {
+        Some(String::from_jsval_throwing(scope, value, ())?.into_bytes())
+    } else {
+        match Object::from_raw_value(scope, *value) {
+            Ok(object) => js::typedarray::copy_buffer_source_bytes(scope, object)?,
+            Err(_) => None,
+        }
+    };
+    let Some(bytes) = bytes else {
+        return Err(js::error::throw_type_error(
+            scope,
+            c"the chunks of an async iterable body must be strings or BufferSources",
+        ));
+    };
+    js::Uint8Array::with_data(scope, &bytes)?.to_jsval_throwing(scope)
 }
 
 /// `ReadableStreamFromIterable` step 5 cancel algorithm (payload = state, arg 0 =

@@ -10,10 +10,11 @@ use crate::form_data::FormData;
 use crate::headers::Headers;
 use crate::incoming_body::{consume_host_body, materialize_host_body, HostBackedBodyOwner};
 use core_runtime::webidl_union;
+use js::conversion::{ConversionError, FromJSVal};
 use js::error::{throw_type_error, ExnThrown};
 use js::gc::handle::Heap;
 use js::gc::scope::Scope;
-use js::prelude::HandleValue;
+use js::prelude::{HandleValue, ToJSVal};
 use js::{ArrayBuffer, ArrayBufferView, Promise};
 use std::ffi::CStr;
 use web_streams::readable::native_byte_source::NativeByteSourceImpl;
@@ -72,6 +73,36 @@ impl BodyStorage {
     }
 }
 
+/// A body the Fetch standard doesn't have: an object with a `Symbol.asyncIterator` method, such as an
+/// async generator or a Node.js stream. Its values are `BufferSource`s, or strings that are encoded as
+/// UTF-8. Node.js, Deno, Bun and Cloudflare Workers accept these bodies too. See
+/// <https://github.com/whatwg/fetch/issues/1291>.
+pub struct AsyncIterable<'a>(pub(crate) HandleValue<'a>);
+
+impl<'s> FromJSVal<'s, '_> for AsyncIterable<'s> {
+    type Config = ();
+
+    fn from_jsval(
+        scope: &'s Scope<'_>,
+        value: HandleValue,
+        _: (),
+    ) -> Result<Self, ConversionError> {
+        if js::iteration::is_async_iterable(scope, value)? {
+            Ok(AsyncIterable(scope.root_value(value.get())))
+        } else {
+            Err(ConversionError::Failure(
+                c"Value is not async iterable".into(),
+            ))
+        }
+    }
+}
+
+impl<'s> ToJSVal<'s> for AsyncIterable<'_> {
+    fn to_jsval_raw(&self, _scope: &'s Scope<'_>) -> Result<js::native::Value, ConversionError> {
+        Ok(self.0.get())
+    }
+}
+
 #[webidl_union]
 pub enum BodyInit<'a> {
     Stream(ReadableStream<'a>),
@@ -80,6 +111,7 @@ pub enum BodyInit<'a> {
     ArrayBufferView(ArrayBufferView<'a>),
     FormData(FormData<'a>),
     URLSearchParams(URLSearchParams<'a>),
+    AsyncIterable(AsyncIterable<'a>),
     USVString(String),
 }
 

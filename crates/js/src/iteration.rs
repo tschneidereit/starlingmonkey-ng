@@ -169,6 +169,36 @@ impl<'s> AsyncIteratorRecord<'s> {
         return_promise.then(scope, Some(*cb), None)
     }
 
+    /// The start of `AsyncIteratorClose(iteratorRecord, completion)` for a normal completion, as
+    /// a `for await` loop's `break` runs it: call the iterator's `return` method without
+    /// arguments. Returns `None` without a `return` method, and otherwise `PromiseResolve` of its
+    /// result, which the caller awaits and checks with [`iter_result_object`]. An exception the
+    /// lookup or the call throws is left pending as `Err`.
+    pub fn call_return<'r>(&self, scope: &'r Scope<'_>) -> Result<Option<Promise<'r>>, ExnThrown> {
+        let iterator = self.data().iterator.get(scope);
+        let method = ensure_is_method(scope, iterator.get_property(scope, c"return")?)?;
+        let Some(method) = method else {
+            return Ok(None);
+        };
+        let result = Function::call(scope, iterator, method, EmptyArgs)?;
+        Promise::call_original_resolve(scope, result).map(Some)
+    }
+
+    /// The start of `AsyncIteratorClose(iteratorRecord, completion)` for a throw completion, as
+    /// a `for await` loop that throws runs it: call the iterator's `return` method without
+    /// arguments, as [`call_return`](Self::call_return) does. An exception the lookup or the call
+    /// throws is cleared and gives `None`, as the throw completion supersedes it. The caller
+    /// awaits the promise and ignores how it settles.
+    pub fn close_after_throw<'r>(&self, scope: &'r Scope<'_>) -> Option<Promise<'r>> {
+        match self.call_return(scope) {
+            Ok(promise) => promise,
+            Err(ExnThrown) => {
+                crate::exception::clear(scope);
+                None
+            }
+        }
+    }
+
     /// The `return`-method teardown path (the async analogue of
     /// `IteratorClose`, as spelled out in e.g. `ReadableStream.from`'s cancel
     /// steps): look up `iterator.return`; when absent, resolve with undefined;
@@ -202,6 +232,20 @@ fn return_result_check(
 ) -> Result<Value, ExnThrown> {
     iter_result_object(scope, args.get(0))?;
     Ok(value::undefined())
+}
+
+/// Whether `value` is an object with a `Symbol.asyncIterator` method. Throws a `TypeError` if that
+/// property is neither callable nor `null` or `undefined`.
+pub fn is_async_iterable(scope: &Scope<'_>, value: HandleValue<'_>) -> Result<bool, ExnThrown> {
+    let Ok(object) = Object::from_raw_value(scope, *value) else {
+        return Ok(false);
+    };
+    let key = scope.root_id(crate::symbol::get_well_known_key(
+        scope,
+        crate::native::SymbolCode::asyncIterator,
+    ));
+    let method = object.get_property_by_id(scope, key)?;
+    Ok(ensure_is_method(scope, method)?.is_some())
 }
 
 /// `GetMethod`-style check: undefined/null yields `None`; a non-callable

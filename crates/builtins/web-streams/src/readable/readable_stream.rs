@@ -2,6 +2,7 @@
 
 //! <https://streams.spec.whatwg.org/>
 
+use super::algorithms::IterableChunks;
 use super::async_iterator::ReadableStreamAsyncIterator;
 use super::enums::ReadableStreamType;
 use super::options::{
@@ -232,7 +233,18 @@ impl ReadableStream {
         scope: &'r Scope<'_>,
         iterable: HandleValue<'_>,
     ) -> Result<ReadableStream<'r>, ExnThrown> {
-        algorithms::readable_stream_from_iterable(scope, iterable)
+        algorithms::readable_stream_from_iterable(scope, iterable, IterableChunks::Values)
+    }
+
+    /// Create a `ReadableStream` of `Uint8Array` chunks from an async or sync iterable of
+    /// `BufferSource`s and strings, which are encoded as UTF-8. Throws a `TypeError` if `iterable`
+    /// is not iterable. Another value in it closes its iterator and errors the stream with a
+    /// `TypeError`.
+    pub fn from_iterable_of_bytes<'r>(
+        scope: &'r Scope<'_>,
+        iterable: HandleValue<'_>,
+    ) -> Result<ReadableStream<'r>, ExnThrown> {
+        algorithms::readable_stream_from_iterable(scope, iterable, IterableChunks::Bytes)
     }
 
     /// Create a `ReadableStream` that yields `bytes` as a single `Uint8Array` chunk
@@ -495,7 +507,7 @@ impl ReadableStream {
         async_iterable: HandleValue<'_>,
     ) -> Result<ReadableStream<'r>, ExnThrown> {
         // Step 1: Return ? `ReadableStreamFromIterable`(_asyncIterable_).
-        algorithms::readable_stream_from_iterable(scope, async_iterable)
+        algorithms::readable_stream_from_iterable(scope, async_iterable, IterableChunks::Values)
     }
 
     /// Whether the stream has been read from or canceled.
