@@ -4,6 +4,7 @@
 //!
 //! The `Body` interface mixin, which both `Request` and `Response` include.
 
+use crate::abort::AbortFetchState;
 use crate::algorithms::{self, Body, BodySource, ConsumeType};
 use crate::content_coding::{Coding, HostBody};
 use crate::form_data::FormData;
@@ -140,9 +141,10 @@ pub(crate) trait BodyMixin: HostBackedBodyOwner + Sized {
         });
     }
 
-    /// Run once the body has been consumed. `Response` overrides it to detach
-    /// its `fetch` abort algorithm, which can no longer act on a read body.
-    fn on_body_consumed(&self, _scope: &Scope<'_>) {}
+    /// The state of the `fetch` call that received the body, while its signal can abort the body.
+    fn fetch_state<'r>(&self, _scope: &'r Scope<'_>) -> Option<AbortFetchState<'r>> {
+        None
+    }
 
     /// <https://fetch.spec.whatwg.org/#body-unusable>
     /// An object including the Body interface mixin is unusable if its body is
@@ -229,13 +231,12 @@ pub(crate) trait BodyMixin: HostBackedBodyOwner + Sized {
         scope: &'r Scope<'_>,
         conversion: ConsumeType,
     ) -> Result<Promise<'r>, ExnThrown> {
+        let fetch = self.fetch_state(scope);
         if let Some(host_body) = self.take_host_body() {
             self.set_source_disturbed();
-            self.on_body_consumed(scope);
-            return consume_host_body(scope, host_body, conversion);
+            return consume_host_body(scope, host_body, conversion, fetch);
         }
-        self.on_body_consumed(scope);
-        algorithms::consume_body(scope, self, conversion)
+        algorithms::consume_body(scope, self, conversion, fetch)
     }
 
     /// <https://fetch.spec.whatwg.org/#dom-body-arraybuffer>

@@ -340,7 +340,7 @@
   "NET fetch/api/basic/accept-header.any.js",
   "NET fetch/api/basic/request-upload.any.js",
   "SKIP(in-flight fetch abort + cache not implemented) fetch/api/abort/cache.https.any.js",
-  "SKIP(server-side abort coordination via stash + infinite-slow-response; core abort incl. body-read abort is covered by an integration test) fetch/api/abort/general.any.js",
+  "NET fetch/api/abort/general.any.js",
   "NET fetch/api/abort/request.any.js",
   "SKIP(HTTP cache/conditional requests not implemented) fetch/api/basic/conditional-get.any.js",
   "SKIP(both HTTP stacks reject the test's .asis raw responses: hyper \"connection closed before message completed\", wasi:http HttpProtocolError) fetch/api/basic/header-value-combining.any.js",

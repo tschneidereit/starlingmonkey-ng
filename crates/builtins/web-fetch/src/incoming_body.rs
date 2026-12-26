@@ -5,11 +5,12 @@
 //! Read by the [`NativeByteSource`] of a `body` [`ReadableStream`], or directly in
 //! [`consume_host_body`] for `text`/`json`/`arrayBuffer`/`bytes`.
 
+use crate::abort::AbortFetchState;
 use crate::algorithms::{convert_owned_bytes_to_js_value, Body, BodySource, ConsumeType};
 use crate::body_mixin::BodyStorage;
 use crate::content_coding::{DecodingReader, HostBody};
-use js::error::ExnThrown;
-use js::gc::handle::{Heap, OptionHeapExt};
+use js::error::{ExnThrown, ThrowException, TypeError};
+use js::gc::handle::{Heap, OptionHeapExt, RootedHeap};
 use js::gc::scope::Scope;
 use js::promise::{PromiseFuture, PromiseOutcome};
 use js::Promise;
@@ -42,26 +43,36 @@ pub fn array_buffer_from_body_bytes<'r>(
 }
 
 /// `consume body` for a host-backed body: read the whole body from the host and
-/// settle the returned promise with the converted value, bypassing `ReadableStream`.
+/// settle the returned promise with the converted value, bypassing `ReadableStream`. If the signal
+/// of `fetch`, the call that received the body, aborts before that, the promise is rejected.
 pub(crate) fn consume_host_body<'r>(
     scope: &'r Scope<'_>,
     host_body: HostBody,
     conversion: ConsumeType,
+    fetch: Option<AbortFetchState<'_>>,
 ) -> Result<Promise<'r>, ExnThrown> {
     let promise = Promise::new_pending(scope)?;
     // Only an active event loop drives the host read.
     if core_runtime::event_loop::reject_without_event_loop(scope, &promise, "reading a body")? {
         return Ok(promise);
     }
+    if let Some(fetch) = &fetch {
+        fetch.set_body_promise(promise);
+    }
+    let fetch = fetch.map(RootedHeap::new);
     let future = async move {
-        match host_body.read_all().await {
-            Ok(bytes) => PromiseOutcome::Resolve(Box::new(move |scope: &Scope<'_>| {
+        let result = host_body.read_all().await;
+        PromiseOutcome::Resolve(Box::new(move |scope: &Scope<'_>| {
+            if let Some(fetch) = fetch {
+                fetch.get(scope).detach(scope);
+            }
+            match result {
                 // The whole body is owned here, so arrayBuffer()/bytes() back the result with
                 // it directly (no copy when aligned).
-                convert_owned_bytes_to_js_value(scope, bytes, conversion)
-            })),
-            Err(message) => PromiseOutcome::Reject(message),
-        }
+                Ok(bytes) => convert_owned_bytes_to_js_value(scope, bytes, conversion),
+                Err(message) => Err(TypeError(message).throw(scope)),
+            }
+        }))
     };
     promise.spawn(PromiseFuture::new(future));
     Ok(promise)

@@ -467,6 +467,42 @@ fn fetch_abort_during_body_read_rejects_and_closes() {
     assert_eq!(out, "AbortError");
 }
 
+/// An abort also rejects a method that reads the whole body, whether it was called before or after
+/// the abort, and whether `body` was read before.
+#[test]
+fn abort_rejects_methods_that_read_the_whole_body() {
+    // Each server accepts one connection.
+    let urls: Vec<String> = (0..5).map(|_| start_streaming_server()).collect();
+    let urls = urls.join(" ");
+    let out = run_and_get_out(&format!(
+        r#"
+        globalThis.__out = "pending";
+        (async () => {{
+            const names = [];
+            const urls = "{urls}".split(" ");
+            for (const touched of [false, true]) {{
+                for (const during of [false, true]) {{
+                    const controller = new AbortController();
+                    const response = await fetch(urls.pop(), {{ signal: controller.signal }});
+                    if (touched) response.body;
+                    const read = during ? response.text() : null;
+                    if (during) await new Promise(r => setTimeout(r, 5));
+                    controller.abort();
+                    names.push(await (read ?? response.text()).then(() => "resolved", e => e.name));
+                }}
+            }}
+            const response = await fetch(urls.pop(), {{ signal: AbortSignal.timeout(20) }});
+            names.push(await response.arrayBuffer().then(() => "resolved", e => e.name));
+            globalThis.__out = names.join();
+        }})().catch(e => {{ globalThis.__out = "outer:" + e; }});
+        "#
+    ));
+    assert_eq!(
+        out,
+        "AbortError,AbortError,AbortError,AbortError,TimeoutError"
+    );
+}
+
 #[test]
 fn aborting_a_parked_body_read_rejects_rather_than_hanging() {
     // Aborting while a pull sits parked behind an identity transform must still tear the body

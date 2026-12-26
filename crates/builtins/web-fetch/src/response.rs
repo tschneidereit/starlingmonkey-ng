@@ -7,7 +7,9 @@ use super::body_mixin::{BodyInit, BodyMixin, BodyStorage};
 use super::headers::{Guard, HeaderList, Headers, HeadersImpl, HeadersInit};
 use super::incoming_body::HostBackedBodyOwner;
 use super::request::RequestRedirect;
+use crate::abort::AbortFetchState;
 use crate::content_coding::{DecodingReader, HostBody};
+use crate::incoming_body::materialize_host_body;
 use core_runtime::webidl_methods;
 use core_runtime::{webidl_dictionary, webidl_interface};
 use js::class::Ref;
@@ -473,12 +475,14 @@ impl Response<'_> {
                 .is_some_and(|stream| stream.is_readable())
     }
 
-    /// Abort this response's body: error its `.body` stream with `reason` (so pending reads
-    /// reject) and stop the host read, cancelling an in-flight chunk read and dropping any unread
-    /// host body, which closes the connection. Called by the `fetch` abort algorithm.
+    /// Abort this response's body: error its `.body` stream with `reason`, so pending and later
+    /// reads reject, and stop the host read, which closes the connection. Called by the `fetch`
+    /// abort algorithm.
     pub(crate) fn abort_body(&self, scope: &Scope<'_>, reason: HandleValue<'_>) {
-        // Drop an unread host body (the `.body`/consume path never ran): closes the connection.
-        self.data_mut().body.host = None;
+        // An unread host body gets its stream here, which holds the error for later reads.
+        if materialize_host_body(scope, self).is_err() {
+            js::exception::clear(scope);
+        }
         // Stop an in-flight host read driving the `.body` stream.
         let source = self.data().body.source.get(scope);
         if let Some(source) = source {
@@ -666,11 +670,8 @@ impl BodyMixin for Response<'_> {
 
     /// The body is being read to completion, so an abort can no longer error it:
     /// drop the `fetch` abort algorithm that was keeping this response alive.
-    fn on_body_consumed(&self, scope: &Scope<'_>) {
-        let state = self.data_mut().abort_state.take_rooted(scope);
-        if let Some(state) = state {
-            state.detach(scope);
-        }
+    fn fetch_state<'r>(&self, scope: &'r Scope<'_>) -> Option<AbortFetchState<'r>> {
+        self.data().abort_state.get(scope)
     }
 }
 

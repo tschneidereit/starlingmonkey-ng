@@ -26,12 +26,13 @@ use js::prelude::{CallbackArgs, HandleValue, OptionHeapExt};
 use js::value;
 use js::{Function, Promise, Uint8Array};
 
-/// The completion of a read-all-bytes drain (the caller's `successSteps`):
+/// The completion of a read-all-bytes drain (the caller's `successSteps` and `failureSteps`):
 /// receives the assembled bytes, and returns the value the result promise
-/// resolves with (or throws to reject it). It isn't traced, so it must not hold
-/// GC things.
+/// resolves with (or throws to reject it). If the stream errored, it receives `None`, and the
+/// promise is rejected with the stream's error whatever it returns. It isn't traced, so it must
+/// not hold GC things that aren't rooted.
 pub type ReadAllBytesComplete =
-    Box<dyn for<'r> FnOnce(&'r Scope<'r>, Vec<u8>) -> Result<HandleValue<'r>, ExnThrown>>;
+    Box<dyn for<'r> FnOnce(&'r Scope<'r>, Option<Vec<u8>>) -> Result<HandleValue<'r>, ExnThrown>>;
 
 /// State threaded through the read loop: the reader being drained, the bytes
 /// accumulated so far, the promise to settle, and the native success callback to
@@ -169,7 +170,7 @@ pub(crate) fn read_all_bytes_close_steps(
         .on_complete
         .take()
         .expect("the stream closes once");
-    match on_complete(scope, bytes) {
+    match on_complete(scope, Some(bytes)) {
         Ok(value) => promise.resolve(scope, value),
         Err(_) => promise.reject_with_pending(scope),
     }
@@ -182,6 +183,10 @@ pub(crate) fn read_all_bytes_error_steps(
     state: ReadAllBytesState<'_>,
     e: HandleValue<'_>,
 ) -> Result<(), ExnThrown> {
+    let on_complete = state.data_mut().on_complete.take();
+    if let Some(Err(ExnThrown)) = on_complete.map(|on_complete| on_complete(scope, None)) {
+        js::exception::clear(scope);
+    }
     let promise = state.data().promise.get(scope);
     promise.reject(scope, e)
 }

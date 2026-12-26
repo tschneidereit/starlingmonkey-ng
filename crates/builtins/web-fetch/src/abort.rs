@@ -34,6 +34,9 @@ pub struct AbortFetchState {
     signal: Option<Heap<AbortSignalImpl>>,
     request: Option<Heap<crate::request::RequestImpl>>,
     response: Option<Heap<crate::response::ResponseImpl>>,
+    /// The promise of `text()` or another method that reads the response's body from the host,
+    /// without a stream.
+    body_promise: Option<Heap<js::promise::Promise>>,
 }
 
 #[jsmethods]
@@ -44,15 +47,21 @@ impl AbortFetchState {
             signal: Some(Heap::from(signal)),
             request: Some(Heap::from(request)),
             response: None,
+            body_promise: None,
         }
     }
 }
 
 impl AbortFetchState<'_> {
+    /// Record that `promise` settles once the response's body was read, so an abort rejects it.
+    pub(crate) fn set_body_promise(&self, promise: Promise<'_>) {
+        self.data_mut().body_promise = Some(Heap::from(promise));
+    }
+
     /// Record the delivered response, so a later abort can also abort its body. A
     /// response with nothing an abort could act on detaches the algorithm instead.
-    /// One with a body detaches it once that body has been read (see
-    /// `Response::consume`), since aborting mid-read must still error the stream.
+    /// One with a body detaches it once a method such as `text()` has read that body, since
+    /// aborting mid-read must still reject its promise.
     pub(crate) fn deliver(&self, scope: &Scope<'_>, response: &Response<'_>) {
         if response.body_is_abortable(scope) {
             debug_assert!(self.data().response.is_none());
@@ -76,7 +85,11 @@ impl AbortFetchState<'_> {
             remove_native_abort_algorithm(&signal, on_abort, self.as_object());
         }
         self.data_mut().request = None;
-        self.data_mut().response = None;
+        self.data_mut().body_promise = None;
+        let response = self.data_mut().response.take_rooted(scope);
+        if let Some(response) = response {
+            response.data_mut().abort_state = None;
+        }
     }
 }
 
@@ -178,6 +191,12 @@ fn on_abort(
     let response = state.data().response.get(scope);
     if let Some(request) = request {
         abort_fetch(scope, &promise, &request, response.as_ref(), reason)?;
+    }
+    let body_promise = state.data().body_promise.get(scope);
+    if let Some(promise) = body_promise {
+        // This drops the future that reads the body, which closes the connection.
+        js::promise::cancel_pending_future(promise);
+        promise.reject(scope, reason)?;
     }
     state.detach(scope);
 

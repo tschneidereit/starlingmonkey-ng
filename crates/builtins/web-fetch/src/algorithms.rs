@@ -4,6 +4,7 @@
 
 use std::borrow::Cow;
 
+use crate::abort::AbortFetchState;
 use crate::body_mixin::{BodyInit, BodyMixin};
 use crate::content_coding::Coding;
 use crate::form_data::FormData;
@@ -1203,6 +1204,7 @@ pub(crate) fn consume_body<'r>(
     scope: &'r Scope<'_>,
     object: &impl BodyMixin,
     conversion: ConsumeType,
+    fetch: Option<AbortFetchState<'_>>,
 ) -> Result<Promise<'r>, ExnThrown> {
     // Step 1: If _object_ is `unusable`, then return `a promise rejected with` a ``TypeError``.
     if object.is_unusable(scope) {
@@ -1226,7 +1228,9 @@ pub(crate) fn consume_body<'r>(
         Some(body) => {
             object.set_source_disturbed();
             if let Some(stream) = object.body_stream(scope) {
-                return crate::consume::fully_read_stream_to_value(scope, stream, conversion);
+                return crate::consume::fully_read_stream_to_value(
+                    scope, stream, conversion, fetch,
+                );
             }
             match &body.source {
                 // No stream materialized: read the byte source directly (the
@@ -1237,6 +1241,9 @@ pub(crate) fn consume_body<'r>(
             }
         }
     };
+    if let Some(fetch) = fetch {
+        fetch.detach(scope);
+    }
     match convert_bytes_to_js_value(scope, &bytes, conversion) {
         Ok(value) => Promise::new_resolved_with_value(scope, value),
         Err(_) => Promise::new_rejected_with_pending_error(scope),
