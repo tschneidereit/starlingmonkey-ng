@@ -30,6 +30,28 @@ pub use mozjs::jsapi::SetGCZeal;
 
 pub fn init(cx: &mut JSContext) {
     pool::init_pool(cx);
+    #[cfg(target_family = "wasm")]
+    limit_garbage(cx);
+}
+
+/// Collect garbage earlier than with the engine's defaults, which let the nursery grow to 64 MiB
+/// and the heap to at least 27 MiB before the first full collection.
+///
+/// A wasm instance can't return memory to the host, so it keeps the most memory it ever used. With
+/// these values, a long-lived instance uses about half as much, at the same throughput. A nursery
+/// smaller than 16 MiB makes requests that allocate several megabytes slower.
+#[cfg(target_family = "wasm")]
+fn limit_garbage(cx: &mut JSContext) {
+    const LIMITS: [(JSGCParamKey, u32); 3] = [
+        (JSGCParamKey::JSGC_MAX_NURSERY_BYTES, 16 * 1024 * 1024),
+        // These two are in MiB.
+        (JSGCParamKey::JSGC_ALLOCATION_THRESHOLD, 8),
+        (JSGCParamKey::JSGC_MALLOC_THRESHOLD_BASE, 8),
+    ];
+    for (key, value) in LIMITS {
+        // SAFETY: the values are valid for their parameters.
+        unsafe { wrappers2::JS_SetGCParameter(cx, key, value) };
+    }
 }
 
 pub fn shutdown(_cx: &JSContext) {

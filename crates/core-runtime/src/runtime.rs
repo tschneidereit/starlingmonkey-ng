@@ -120,7 +120,18 @@ pub fn register_resume_fixup(fixup: ResumeFixupFn) {
 
 /// Run every fixup registered with [`register_resume_fixup`]. Called once by a resumed instance,
 /// before it does any work that would observe the state being repaired.
+///
+/// `Math.random` gets a new seed. Otherwise, all instances resumed from a snapshot whose top level
+/// called it would return the same values. The time zone is read again from the instance's own `TZ`
+/// environment variable.
 pub fn run_resume_fixups() {
+    #[cfg(target_arch = "wasm32")]
+    platform::clock::reload_time_zone_variable();
+    if let Some(runtime) = current() {
+        let scope = &runtime.default_global();
+        js::context::reset_math_random(scope);
+        js::context::reset_time_zone(scope);
+    }
     let fixups = RESUME_FIXUPS.with(HookList::snapshot);
     for fixup in fixups {
         fixup();

@@ -12,6 +12,7 @@ use {
     },
     tokio::sync::OnceCell,
     wasmtime::{component::Component, Engine, Store},
+    wasmtime_wasi::WasiCtxBuilder,
 };
 
 wasmtime::component::bindgen!({
@@ -73,9 +74,16 @@ async fn build(js: impl Into<componentize::JsSource<'_>>) -> anyhow::Result<Vec<
 
 /// An instance of `component` in a fresh store.
 async fn instantiate(component: &[u8]) -> anyhow::Result<(Store<shared::Ctx>, TopLevel)> {
+    instantiate_in(shared::store(&ENGINE), component).await
+}
+
+/// Like [`instantiate`], but in `store`.
+async fn instantiate_in(
+    mut store: Store<shared::Ctx>,
+    component: &[u8],
+) -> anyhow::Result<(Store<shared::Ctx>, TopLevel)> {
     let component = Component::new(&ENGINE, component)?;
     let linker = shared::linker(&ENGINE, &component, &[], |_| Ok(()));
-    let mut store = shared::store(&ENGINE);
     let instance = TopLevelPre::new(linker.instantiate_pre(&component)?)?
         .instantiate_async(&mut store)
         .await?;
@@ -232,6 +240,40 @@ async fn init_output_is_returned_location_throws_and_the_clock_continues() -> an
         "the clock went back past the snapshot: {first}"
     );
     assert!(second - first >= 40.0, "{first} then {second}");
+    Ok(())
+}
+
+/// Instances of a component whose top level called `Math.random` get different values from it.
+#[tokio::test]
+async fn math_random_differs_between_instances() -> anyhow::Result<()> {
+    let component =
+        build("Math.random();\nexport const greeting = () => String(Math.random());").await?;
+    let (mut store, instance) = instantiate(&component).await?;
+    let first = instance.call_greeting(&mut store).await?;
+    let (mut store, instance) = instantiate(&component).await?;
+    assert_ne!(first, instance.call_greeting(&mut store).await?);
+    Ok(())
+}
+
+/// An instance uses the time zone of its own `TZ` environment variable, even if the top level of the
+/// application used a `Date`.
+#[tokio::test]
+async fn the_time_zone_is_that_of_the_instance() -> anyhow::Result<()> {
+    let component = build(
+        "const hour = () => new Date(1.7e12).getHours();\nhour();\n\
+         export const greeting = () =>\n\
+           `${hour()} ${new Intl.DateTimeFormat('en').resolvedOptions().timeZone}`;",
+    )
+    .await?;
+    for (zone, expected) in [
+        ("Asia/Tokyo", "7 Asia/Tokyo"),
+        ("America/New_York", "17 America/New_York"),
+    ] {
+        let wasi = shared::Wasi::from_builder(WasiCtxBuilder::new().env("TZ", zone));
+        let store = Store::new(&ENGINE, shared::Ctx { wasi });
+        let (mut store, instance) = instantiate_in(store, &component).await?;
+        assert_eq!(instance.call_greeting(&mut store).await?, expected);
+    }
     Ok(())
 }
 

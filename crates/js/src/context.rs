@@ -148,6 +148,20 @@ impl ThrowException for Terminate {
     }
 }
 
+/// Make the next `Math.random` call in the current realm seed the realm's generator with new random
+/// bytes. Code compiled by a JIT keeps using the old state.
+pub fn reset_math_random(scope: &Scope<'_>) {
+    // SAFETY: a realm is entered while `scope` exists.
+    unsafe { wrappers2::ResetMathRandomSeed(scope.cx_mut()) };
+}
+
+/// Read the time zone from the `TZ` environment variable and the system again, and use it for the
+/// `Date`s and `Intl` formatters used from now on.
+pub fn reset_time_zone(_scope: &Scope<'_>) {
+    // SAFETY: the engine is initialized while `_scope` exists.
+    unsafe { mozjs::jsapi::JS::ResetTimeZone() };
+}
+
 /// Allocate memory tracked by the GC.
 ///
 /// # Safety

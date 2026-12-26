@@ -11,6 +11,21 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// Copy the host's `TZ` environment variable to libc's environment, from which the engine reads the
+/// time zone. In an instance resumed from a snapshot, libc's environment is that of the instance the
+/// snapshot was taken of.
+#[cfg(target_arch = "wasm32")]
+pub fn reload_time_zone_variable() {
+    #[cfg(target_env = "p2")]
+    let variables = wasip2::cli::environment::get_environment();
+    #[cfg(target_env = "p3")]
+    let variables = wasip3::cli::environment::get_environment();
+    match variables.into_iter().find(|(name, _)| name == "TZ") {
+        Some((_, zone)) => std::env::set_var("TZ", zone),
+        None => std::env::remove_var("TZ"),
+    }
+}
+
 /// Added to every reading returned by [`monotonic_ns`].
 static OFFSET_NS: AtomicU64 = AtomicU64::new(0);
 

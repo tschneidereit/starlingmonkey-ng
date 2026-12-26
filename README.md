@@ -689,6 +689,12 @@ linked while the snapshot is taken, and fails componentization unless the applic
 An `async` import returns a promise rejected with that error instead, which fails
 componentization when the top level awaits it.
 
+Every instance starts with the memory in the snapshot, so a random value the top level creates, such
+as an ID or a key, is the same in all instances. That includes the random bytes that libraries such as
+`nanoid` generate in advance when they are first used. Create such values while handling a request.
+`Math.random` gets a new seed when an instance starts, and the time zone is the one that the instance's
+`TZ` environment variable names.
+
 ### Refused worlds
 
 Componentizing these worlds fails with an error naming the function or export:
