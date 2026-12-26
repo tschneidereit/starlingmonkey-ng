@@ -5,14 +5,18 @@ pub mod diagnostics;
 pub mod event_loop;
 pub mod finalization;
 pub mod invocation;
+pub mod lifecycle;
 pub mod module;
+mod module_fs;
+mod module_prefetch;
+pub mod precompile;
 pub mod runtime;
 
 pub mod test_util;
 
 pub use js::macros::{
-    jsclass, jsglobals, jsmethods, jsmodule, jsnamespace, webidl_dictionary, webidl_interface,
-    webidl_methods, webidl_namespace, webidl_union, Traceable,
+    jsclass, jsfunction_class, jsglobals, jsmethods, jsmodule, jsnamespace, webidl_dictionary,
+    webidl_interface, webidl_methods, webidl_namespace, webidl_union, Traceable,
 };
 use js::{error::ExnThrown, exception};
 
@@ -55,9 +59,14 @@ pub fn run(
         return Ok(());
     };
     drive_event_loop(std::rc::Rc::clone(&runtime), invocation, &evaluation)?;
-    let settled = evaluation.settled(&runtime.default_global(), "Script evaluation failed");
+    // The hooks run with a separate event loop, whose tasks never run.
+    let invocation = invocation::InvocationState::new();
+    // SAFETY: `invocation` stays at this address until it is unregistered below.
+    unsafe { runtime.register_invocation(&invocation) };
+    let finished = evaluation.finish(&runtime.default_global(), invocation.event_loop());
     drop(evaluation);
-    settled
+    runtime.unregister_invocation(&invocation);
+    finished
 }
 
 /// The content script's source and the filename to report it under: the `-e` string when there is
@@ -67,7 +76,7 @@ pub fn run(
 /// fresh global, which needs the script run in it to register a handler.
 pub fn content_script(config: &config::RuntimeConfig) -> Result<(String, String), String> {
     if let Some(ref eval) = config.eval_script {
-        return Ok((eval.clone(), "<eval>".to_string()));
+        return Ok((eval.clone(), module::EVAL_FILENAME.to_string()));
     }
     let path = &config.script_path;
     let source = module::read_source_file(std::path::Path::new(path))
@@ -108,25 +117,44 @@ pub unsafe fn evaluate_content_script(
         }
     });
 
-    let Ok(value) = eval_result else {
-        let exn = ExnThrown::capture(scope);
-        return Err(format!("Script evaluation failed with error {exn}"));
+    let value = match eval_result {
+        Ok(value) if !exception::is_pending(scope) => value,
+        _ => {
+            if let Some(error) = exception::take_pending(scope) {
+                if event_loop::with_event_loop(event_loop, |_| {
+                    let origin = lifecycle::UncaughtOrigin::Exception;
+                    let handled = lifecycle::uncaught(scope, error, origin);
+                    // The jobs the `uncaught` hook queued run now, as they would after the script.
+                    if handled {
+                        event_loop::run_microtasks(scope);
+                    }
+                    handled
+                }) {
+                    return Ok(ScriptEvaluation::new(None));
+                }
+                js::exception::throw_value(scope, error);
+            }
+            let exn = ExnThrown::capture(scope);
+            return Err(format!("Script evaluation failed with error {exn}"));
+        }
     };
-    if exception::is_pending(scope) {
-        let exn = ExnThrown::capture(scope);
-        return Err(format!("Script evaluation failed with error {exn}"));
-    }
 
     event_loop::with_event_loop(event_loop, |_| {
         event_loop::run_microtasks(scope);
     });
 
-    let pending = if module_mode {
-        module::settled_module_evaluation(scope, value, "Script evaluation failed")?
-    } else {
-        None
-    };
-    Ok(ScriptEvaluation::new(pending))
+    if !module_mode {
+        return Ok(ScriptEvaluation::new(None));
+    }
+    let promise = js::Object::from_raw_value(scope, value.get())
+        .ok()
+        .and_then(|object| object.cast::<js::Promise>().ok());
+    let evaluation = ScriptEvaluation::new(
+        promise.filter(|promise| promise.is_pending() || promise.is_rejected()),
+    );
+    event_loop::with_event_loop(event_loop, |_| evaluation.report_rejection(scope));
+    evaluation.rejection(scope, "Script evaluation failed")?;
+    Ok(evaluation)
 }
 
 /// What a content script left running: its evaluation promise, if a top-level `await` means it is
@@ -134,6 +162,8 @@ pub unsafe fn evaluate_content_script(
 /// the script's own work, and not the timers it may have started along the way.
 pub struct ScriptEvaluation {
     pending: Option<js::gc::handle::RootedHeap<js::promise::Promise>>,
+    /// Set once the `uncaught` lifecycle hook handled the rejection of `pending`.
+    rejection_handled: std::cell::Cell<bool>,
 }
 
 impl ScriptEvaluation {
@@ -142,6 +172,31 @@ impl ScriptEvaluation {
     pub fn new(pending: Option<js::Promise<'_>>) -> Self {
         Self {
             pending: pending.map(js::gc::handle::RootedHeap::new),
+            rejection_handled: std::cell::Cell::new(false),
+        }
+    }
+
+    /// If the script's top-level `await` rejected, pass the reason to the `uncaught` lifecycle
+    /// hook, once, and run the jobs it queued. A rejection the hook handled counts as a
+    /// fulfillment from then on. Must be called with an event loop active.
+    pub(crate) fn report_rejection(&self, scope: &js::gc::scope::Scope<'_>) {
+        let Some(promise) = &self.pending else {
+            return;
+        };
+        let promise = promise.get(scope);
+        if !promise.is_rejected() || self.rejection_handled.get() || !lifecycle::has_hooks() {
+            return;
+        }
+        let Some(reason) = promise.result(scope) else {
+            return;
+        };
+        let handled = lifecycle::uncaught(scope, reason, lifecycle::UncaughtOrigin::Evaluation);
+        self.rejection_handled.set(handled);
+        // The promise jobs the hook queued run before its ticks, as in Node.js, where the hook runs
+        // during a microtask checkpoint.
+        if handled {
+            js::jobs::run_microtasks(scope);
+            event_loop::run_microtasks(scope);
         }
     }
 
@@ -156,7 +211,7 @@ impl ScriptEvaluation {
     /// evaluation was created, and `Ok` otherwise, including while it is still pending.
     pub fn rejection(&self, scope: &js::gc::scope::Scope<'_>, context: &str) -> Result<(), String> {
         match &self.pending {
-            Some(promise) => {
+            Some(promise) if !self.rejection_handled.get() => {
                 let promise = promise.get(scope);
                 if promise.is_rejected() {
                     Err(module::rejection_message(scope, &promise, context))
@@ -164,20 +219,30 @@ impl ScriptEvaluation {
                     Ok(())
                 }
             }
-            None => Ok(()),
+            _ => Ok(()),
         }
     }
 
-    /// Whether the script's top-level `await` rejected.
+    /// Whether the script's top-level `await` rejected, and the `uncaught` lifecycle hook didn't
+    /// handle the rejection.
     pub fn is_rejected(&self, scope: &js::gc::scope::Scope<'_>) -> bool {
-        self.pending
-            .as_ref()
-            .is_some_and(|promise| promise.get(scope).is_rejected())
+        !self.rejection_handled.get()
+            && self
+                .pending
+                .as_ref()
+                .is_some_and(|promise| promise.get(scope).is_rejected())
     }
 
     /// Run `event_loop` until it has nothing left, or until the script's top-level `await`
-    /// rejects. A rejection ends the run once the current step finishes, leaving the loop's
-    /// remaining tasks unrun, and cancels its pending futures.
+    /// rejects. A rejection is passed to the `uncaught` lifecycle hook. If the hook doesn't
+    /// handle it, the rejection ends the run once the current step finishes, leaving the loop's
+    /// remaining tasks unrun, and cancels its pending futures. Each time the loop has nothing
+    /// left, the `before_exit` lifecycle hook is called, and the run continues while the work it
+    /// queued keeps the loop alive. The run ends without calling a hook if the loop was stopped by
+    /// [`event_loop::request_stop`] or [`event_loop::terminate`].
+    ///
+    /// If the last drain was stopped (see [`js::jobs::drain_stopped`]), the jobs it left queued are
+    /// dropped with [`js::jobs::forget`] when the run ends.
     ///
     /// # Safety
     ///
@@ -193,19 +258,78 @@ impl ScriptEvaluation {
         F: std::future::Future<Output = ()>,
     {
         // SAFETY: guaranteed by this function's caller.
-        unsafe {
-            event_loop::run_until(raw_cx, event_loop, sleep, |scope| self.is_rejected(scope)).await;
-        }
-        // SAFETY: guaranteed by this function's caller.
-        let scope = unsafe { js::gc::scope::RootScope::from_current_realm(raw_cx) };
-        if self.is_rejected(&scope) {
-            event_loop.cancel_pending_futures();
+        unsafe { self.run(raw_cx, event_loop, sleep).await };
+        if js::jobs::drain_stopped() {
+            // SAFETY: as above.
+            let scope = unsafe { js::gc::scope::RootScope::from_current_realm(raw_cx) };
+            js::jobs::forget(&scope);
         }
     }
 
-    /// `Err` with `context: reason` if the script's top-level `await` rejected, `Err` with a
-    /// message that the top-level `await` never settled if it did not, and `Ok` if it fulfilled. Called once the event loop
-    /// has run out of work.
+    /// Like [`run_to_completion`](Self::run_to_completion), but keeps the jobs left queued.
+    ///
+    /// # Safety
+    ///
+    /// As for [`run_to_completion`](Self::run_to_completion).
+    async unsafe fn run<S, F>(
+        &self,
+        raw_cx: *mut js::native::RawJSContext,
+        event_loop: &event_loop::EventLoop,
+        sleep: S,
+    ) where
+        S: Fn(std::time::Duration) -> F,
+        F: std::future::Future<Output = ()>,
+    {
+        loop {
+            // SAFETY: guaranteed by this function's caller.
+            unsafe {
+                event_loop::run_until(raw_cx, event_loop, &sleep, |scope| self.is_rejected(scope))
+                    .await;
+            }
+            if event_loop.is_stopped() {
+                return;
+            }
+            // SAFETY: guaranteed by this function's caller.
+            let scope = unsafe { js::gc::scope::RootScope::from_current_realm(raw_cx) };
+            event_loop::with_event_loop(event_loop, |_| self.report_rejection(&scope));
+            if self.is_rejected(&scope) {
+                event_loop.cancel_pending_futures();
+                return;
+            }
+            if self.rejection_handled.get() && event_loop.is_alive() {
+                continue;
+            }
+            // The `before_exit` hook may queue more work, which runs before it is called again.
+            let hooked =
+                event_loop::with_event_loop(event_loop, |_| lifecycle::before_exit(&scope));
+            if !hooked || !event_loop.is_alive() {
+                return;
+            }
+        }
+    }
+
+    /// End a run whose event loop has no work left, with `event_loop` active: call the `exit`
+    /// lifecycle hook if [`settled`](Self::settled) returns `Ok`, and the `unsettled` hook if the
+    /// script's top-level `await` is still pending. Returns what `settled` returned.
+    pub fn finish(
+        &self,
+        scope: &js::gc::scope::Scope<'_>,
+        event_loop: &event_loop::EventLoop,
+    ) -> Result<(), String> {
+        let settled = self.settled(scope, "Script evaluation failed");
+        event_loop::with_event_loop(event_loop, |_| {
+            if settled.is_ok() {
+                lifecycle::exit(scope);
+            } else if !self.is_finished(scope) {
+                lifecycle::unsettled(scope);
+            }
+        });
+        settled
+    }
+
+    /// Returns `Err` with `context: reason` if the script's top-level `await` rejected, `Err` with a
+    /// message that it never settled if it is still pending, and `Ok` if it fulfilled. Called once
+    /// the event loop has run out of work.
     pub fn settled(&self, scope: &js::gc::scope::Scope<'_>, context: &str) -> Result<(), String> {
         self.rejection(scope, context)?;
         if !self.is_finished(scope) {
@@ -279,15 +403,18 @@ pub fn setup_for_serve(
 /// any asynchronous work remains.
 ///
 /// Returns:
-/// - `Ok(Some((runtime, invocation, evaluation)))` if the script left work in
-///   the event loop. The caller must call [`Runtime::register_invocation`] once
-///   the invocation reaches its final (stable) location, drive
-///   [`ScriptEvaluation::run_to_completion`] to completion, then call
-///   [`Runtime::unregister_invocation`] and check
-///   [`ScriptEvaluation::settled`] before dropping the runtime.
-/// - `Ok(None)` if the script completed without scheduling any async work.
+/// - `Ok(Some((runtime, invocation, evaluation)))` if the script, or the
+///   `before_exit` lifecycle hook, left work in the event loop. The caller must
+///   call [`Runtime::register_invocation`] once the invocation reaches its final
+///   (stable) location, drive [`ScriptEvaluation::run_to_completion`] to
+///   completion, then call [`ScriptEvaluation::finish`] and
+///   [`Runtime::unregister_invocation`] before dropping the runtime.
+/// - `Ok(None)` if the script completed without scheduling any async work. The
+///   `before_exit` and `exit` lifecycle hooks were called, and the `exit` hook
+///   may have ended the process.
 /// - `Err(_)` if the script failed to parse, threw during top-level
-///   evaluation, or awaits a promise that nothing can settle.
+///   evaluation, or awaits a promise that nothing can settle. In the last case
+///   the `before_exit` and `unsettled` lifecycle hooks were called.
 ///
 /// Splitting this out lets the wasm32 cdylib driver hold an async event-loop
 /// future on its own stack instead of bridging through a sync callback.
@@ -302,12 +429,27 @@ pub fn setup(
     String,
 > {
     let (runtime, invocation, evaluation) = setup_for_serve(config)?;
-    if !invocation.event_loop().is_alive() {
-        let settled = evaluation.settled(&runtime.default_global(), "Script evaluation failed");
-        drop(evaluation);
-        return settled.map(|()| None);
+    if invocation.event_loop().is_alive() {
+        return Ok(Some((runtime, invocation, evaluation)));
     }
-    Ok(Some((runtime, invocation, evaluation)))
+    // SAFETY: `invocation` stays at this address until it is unregistered below, before it is
+    // moved.
+    unsafe { runtime.register_invocation(&invocation) };
+    let scope = runtime.default_global();
+    if !evaluation.is_rejected(&scope) {
+        // The `before_exit` hook may queue work, which the caller then runs.
+        event_loop::with_event_loop(invocation.event_loop(), |_| lifecycle::before_exit(&scope));
+    }
+    if invocation.event_loop().is_alive() {
+        drop(scope);
+        runtime.unregister_invocation(&invocation);
+        return Ok(Some((runtime, invocation, evaluation)));
+    }
+    let finished = evaluation.finish(&scope, invocation.event_loop());
+    drop(evaluation);
+    drop(scope);
+    runtime.unregister_invocation(&invocation);
+    finished.map(|()| None)
 }
 
 #[cfg(test)]

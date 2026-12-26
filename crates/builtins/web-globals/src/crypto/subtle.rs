@@ -32,7 +32,7 @@ use super::digest::{constant_time_eq, hasher, hkdf, hmac, pbkdf2};
 use super::ec::Curve;
 use super::key::{
     usages_array, AesMode, CryptoKey, EcScheme, Hash, JsonWebKey, KeyAlgorithm, KeyFormat,
-    KeyUsage, RsaScheme, ED25519, HKDF, HMAC, PBKDF2, X25519,
+    KeyMaterial, KeyUsage, RsaScheme, ED25519, HKDF, HMAC, PBKDF2, X25519,
 };
 use crate::dom_exception::DOMExceptionError;
 
@@ -1220,6 +1220,52 @@ fn decrypt(
     match params {
         CipherParams::Aes(params) => aes::decrypt(scope, params, key, data),
         CipherParams::RsaOaep { label } => rsa::decrypt(scope, label, key, &data),
+    }
+}
+
+/// Import the key `material` as `importKey` does, for the JS values of its other arguments, and return
+/// the new `CryptoKey`. A secret key is imported in the format `raw`.
+pub fn import_key_material<'s>(
+    scope: &'s Scope<'_>,
+    material: KeyMaterial,
+    algorithm: HandleValue<'_>,
+    extractable: bool,
+    usages: HandleValue<'_>,
+) -> Result<CryptoKey<'s>, ExnThrown> {
+    let algorithm = AlgorithmIdentifier::from_jsval_throwing(scope, algorithm, ())?;
+    let params = normalize_key_algorithm(scope, Operation::ImportKey, &algorithm)?;
+    let usages = Vec::<KeyUsage>::from_jsval_throwing(scope, usages, Default::default())?;
+    let algorithm = match &params {
+        KeyParams::Rsa { scheme, hash, .. } => Some(KeyAlgorithm::Rsa {
+            scheme: *scheme,
+            hash: *hash,
+        }),
+        KeyParams::Ec { scheme, curve } => Some(KeyAlgorithm::Ec {
+            scheme: *scheme,
+            curve: curve.ok_or_else(|| ec::unrecognized_curve(scope))?,
+        }),
+        KeyParams::Ed25519 => Some(KeyAlgorithm::Ed25519),
+        KeyParams::X25519 => Some(KeyAlgorithm::X25519),
+        KeyParams::Aes { .. } | KeyParams::Hmac { .. } | KeyParams::Hkdf | KeyParams::Pbkdf2 => {
+            None
+        }
+    };
+    match (algorithm, material) {
+        (None, KeyMaterial::Secret(bytes)) => {
+            let key_data = ImportData::Bytes(bytes);
+            import_key(scope, params, KeyFormat::Raw, key_data, extractable, usages)
+        }
+        (Some(algorithm), material @ (KeyMaterial::Public(_) | KeyMaterial::Private(_))) => {
+            let private = matches!(material, KeyMaterial::Private(_));
+            key_pair::check_usages(scope, algorithm, private, &usages)?;
+            let usages_empty = usages.is_empty();
+            let key = key_pair::create_imported(scope, algorithm, material, extractable, usages)?;
+            if private && usages_empty {
+                return Err(empty_import_usages(scope, true));
+            }
+            Ok(key)
+        }
+        _ => Err(unrecognized(scope)),
     }
 }
 

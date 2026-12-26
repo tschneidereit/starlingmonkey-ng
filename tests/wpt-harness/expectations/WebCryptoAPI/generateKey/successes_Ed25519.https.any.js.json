@@ -1,0 +1,110 @@
+{
+  "Success: generateKey(ED25519, false, [sign])": {
+    "status": "PASS"
+  },
+  "Success: generateKey(ED25519, true, [sign])": {
+    "status": "PASS"
+  },
+  "Success: generateKey(ED25519, false, [verify, sign])": {
+    "status": "PASS"
+  },
+  "Success: generateKey(ED25519, true, [verify, sign])": {
+    "status": "PASS"
+  },
+  "Success: generateKey(ED25519, false, [sign, verify, sign, sign, verify])": {
+    "status": "PASS"
+  },
+  "Success: generateKey(ED25519, true, [sign, verify, sign, sign, verify])": {
+    "status": "PASS"
+  },
+  "Success: generateKey({name: ED25519}, false, [sign])": {
+    "status": "PASS"
+  },
+  "Success: generateKey({name: ED25519}, true, [sign])": {
+    "status": "PASS"
+  },
+  "Success: generateKey({name: ED25519}, false, [verify, sign])": {
+    "status": "PASS"
+  },
+  "Success: generateKey({name: ED25519}, true, [verify, sign])": {
+    "status": "PASS"
+  },
+  "Success: generateKey({name: ED25519}, false, [sign, verify, sign, sign, verify])": {
+    "status": "PASS"
+  },
+  "Success: generateKey({name: ED25519}, true, [sign, verify, sign, sign, verify])": {
+    "status": "PASS"
+  },
+  "Success: generateKey(ed25519, false, [sign])": {
+    "status": "PASS"
+  },
+  "Success: generateKey(ed25519, true, [sign])": {
+    "status": "PASS"
+  },
+  "Success: generateKey(ed25519, false, [verify, sign])": {
+    "status": "PASS"
+  },
+  "Success: generateKey(ed25519, true, [verify, sign])": {
+    "status": "PASS"
+  },
+  "Success: generateKey(ed25519, false, [sign, verify, sign, sign, verify])": {
+    "status": "PASS"
+  },
+  "Success: generateKey(ed25519, true, [sign, verify, sign, sign, verify])": {
+    "status": "PASS"
+  },
+  "Success: generateKey({name: ed25519}, false, [sign])": {
+    "status": "PASS"
+  },
+  "Success: generateKey({name: ed25519}, true, [sign])": {
+    "status": "PASS"
+  },
+  "Success: generateKey({name: ed25519}, false, [verify, sign])": {
+    "status": "PASS"
+  },
+  "Success: generateKey({name: ed25519}, true, [verify, sign])": {
+    "status": "PASS"
+  },
+  "Success: generateKey({name: ed25519}, false, [sign, verify, sign, sign, verify])": {
+    "status": "PASS"
+  },
+  "Success: generateKey({name: ed25519}, true, [sign, verify, sign, sign, verify])": {
+    "status": "PASS"
+  },
+  "Success: generateKey(Ed25519, false, [sign])": {
+    "status": "PASS"
+  },
+  "Success: generateKey(Ed25519, true, [sign])": {
+    "status": "PASS"
+  },
+  "Success: generateKey(Ed25519, false, [verify, sign])": {
+    "status": "PASS"
+  },
+  "Success: generateKey(Ed25519, true, [verify, sign])": {
+    "status": "PASS"
+  },
+  "Success: generateKey(Ed25519, false, [sign, verify, sign, sign, verify])": {
+    "status": "PASS"
+  },
+  "Success: generateKey(Ed25519, true, [sign, verify, sign, sign, verify])": {
+    "status": "PASS"
+  },
+  "Success: generateKey({name: Ed25519}, false, [sign])": {
+    "status": "PASS"
+  },
+  "Success: generateKey({name: Ed25519}, true, [sign])": {
+    "status": "PASS"
+  },
+  "Success: generateKey({name: Ed25519}, false, [verify, sign])": {
+    "status": "PASS"
+  },
+  "Success: generateKey({name: Ed25519}, true, [verify, sign])": {
+    "status": "PASS"
+  },
+  "Success: generateKey({name: Ed25519}, false, [sign, verify, sign, sign, verify])": {
+    "status": "PASS"
+  },
+  "Success: generateKey({name: Ed25519}, true, [sign, verify, sign, sign, verify])": {
+    "status": "PASS"
+  }
+}

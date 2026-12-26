@@ -17,7 +17,7 @@ set -euo pipefail
 file=starling/wit/init.wit
 p2_file=starling/wit/p2/init.wit
 # The parameters of `init` for what a wasm32-wasip2 runtime doesn't support.
-p3_params=(debug filesystem)
+p3_params=(debug filesystem node-compat allow-blocking-host-io)
 
 # Print the declarations of `$file` as `$p2_file` must have them.
 expected_p2() {

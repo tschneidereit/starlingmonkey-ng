@@ -60,7 +60,7 @@ pub fn take_pending<'r>(scope: &'r Scope<'_>) -> Option<HandleValue<'r>> {
 /// Get and clear the pending exception value, or return `undefined` if there is none.
 ///
 /// A call into JavaScript that failed without a pending exception failed uncatchably, for example
-/// because it was terminated (see [`Terminate`](crate::context::Terminate)), and its caller returns
+/// because a time limit terminated it (see [`crate::watchdog`]), and its caller returns
 /// `Err(ExnThrown)`. After such a call, use `take_pending(scope).ok_or(ExnThrown)?` instead.
 pub fn take_pending_or_undefined<'r>(scope: &'r Scope<'_>) -> HandleValue<'r> {
     take_pending(scope).unwrap_or(HandleValue::undefined())
@@ -150,6 +150,60 @@ pub fn error_from_exception<'a>(
     })
 }
 
+/// Whether the pending exception is a `SyntaxError` with an engine error report, such as a compile
+/// error. Leaves it pending.
+pub fn is_syntax_error_pending(scope: &Scope<'_>) -> bool {
+    let Some(error) = get_pending(scope) else {
+        return false;
+    };
+    let Some(object) = std::ptr::NonNull::new(error.to_object_or_null()) else {
+        return false;
+    };
+    let object = scope.root_object(object);
+    error_from_exception(scope, object)
+        .is_some_and(|report| report.exnType == mozjs::jsapi::JSExnType::JSEXN_SYNTAXERR as i16)
+}
+
+/// Where a compile error is, from [`compile_error_location`].
+pub struct CompileErrorLocation {
+    /// The name the source was compiled with.
+    pub filename: String,
+    /// The line number, from the first line's number in the compile options.
+    pub line: u32,
+    /// The source line, or a part around the error of a long one.
+    pub source_line: String,
+    /// The offset of the error in `source_line` in UTF-16 code units.
+    pub offset: usize,
+}
+
+/// The location of `error` if it is an error the engine threw because a source didn't compile, or
+/// `None` for any other value.
+pub fn compile_error_location(
+    scope: &Scope<'_>,
+    error: HandleValue<'_>,
+) -> Option<CompileErrorLocation> {
+    let object = std::ptr::NonNull::new(error.to_object_or_null())?;
+    let object = scope.root_object(object);
+    let report = error_from_exception(scope, object)?;
+    if report.linebuf_.is_null() || report._base.filename.data_.is_null() {
+        return None;
+    }
+    // SAFETY: `linebuf_` points to `linebufLength_` code units and `filename` is a C string. Both
+    // live as long as the rooted error object.
+    let (source_line, filename) = unsafe {
+        (
+            std::slice::from_raw_parts(report.linebuf_, report.linebufLength_),
+            std::ffi::CStr::from_ptr(report._base.filename.data_),
+        )
+    };
+    Some(CompileErrorLocation {
+        filename: filename.to_string_lossy().into_owned(),
+        line: report._base.lineno,
+        source_line: String::from_utf16_lossy(source_line),
+        offset: report.tokenOffset_,
+    })
+}
+
 /// Report an uncatchable exception (e.g., OOM or stack overflow).
 pub fn report_uncatchable(scope: &Scope<'_>) {
     unsafe { wrappers2::ReportUncatchableException(scope.cx()) }
@@ -166,15 +220,13 @@ pub fn is_error_object(scope: &Scope<'_>, value: HandleValue<'_>) -> bool {
     if !value.is_object() {
         return false;
     }
-    let obj = scope.root_object(
-        std::ptr::NonNull::new(value.to_object()).expect("an object value is non-null"),
-    );
-    let mut class = mozjs::jsapi::ESClass::Other;
-    // SAFETY: `obj` is rooted on `scope`, and `GetBuiltinClass` only writes `class`.
-    let ok = unsafe { wrappers2::GetBuiltinClass(scope.cx_mut(), obj, &mut class) };
+    let obj = crate::Object::from_value(scope, value).expect("the value is an object");
     // A failed check counts as not an `Error` object, with its exception cleared.
-    if !ok {
-        clear(scope);
+    match obj.builtin_class(scope) {
+        Ok(class) => class == crate::object::ESClass::Error,
+        Err(ExnThrown) => {
+            clear(scope);
+            false
+        }
     }
-    ok && class == mozjs::jsapi::ESClass::Error
 }

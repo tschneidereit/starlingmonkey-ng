@@ -2,30 +2,6 @@
   "setup": {
     "status": "PASS"
   },
-  "generate wrong key step: HMAC with SHA-1 signing with wrong algorithm name": {
-    "status": "FAIL"
-  },
-  "generate wrong key step: HMAC with SHA-256 signing with wrong algorithm name": {
-    "status": "FAIL"
-  },
-  "generate wrong key step: HMAC with SHA-384 signing with wrong algorithm name": {
-    "status": "FAIL"
-  },
-  "generate wrong key step: HMAC with SHA-512 signing with wrong algorithm name": {
-    "status": "FAIL"
-  },
-  "generate wrong key step: HMAC with SHA-1 verifying with wrong algorithm name": {
-    "status": "FAIL"
-  },
-  "generate wrong key step: HMAC with SHA-256 verifying with wrong algorithm name": {
-    "status": "FAIL"
-  },
-  "generate wrong key step: HMAC with SHA-384 verifying with wrong algorithm name": {
-    "status": "FAIL"
-  },
-  "generate wrong key step: HMAC with SHA-512 verifying with wrong algorithm name": {
-    "status": "FAIL"
-  },
   "HMAC with SHA-1 verification": {
     "status": "PASS"
   },
@@ -156,6 +132,30 @@
     "status": "PASS"
   },
   "HMAC with SHA-512 round trip": {
+    "status": "PASS"
+  },
+  "HMAC with SHA-1 signing with wrong algorithm name": {
+    "status": "PASS"
+  },
+  "HMAC with SHA-256 signing with wrong algorithm name": {
+    "status": "PASS"
+  },
+  "HMAC with SHA-384 signing with wrong algorithm name": {
+    "status": "PASS"
+  },
+  "HMAC with SHA-512 signing with wrong algorithm name": {
+    "status": "PASS"
+  },
+  "HMAC with SHA-1 verifying with wrong algorithm name": {
+    "status": "PASS"
+  },
+  "HMAC with SHA-256 verifying with wrong algorithm name": {
+    "status": "PASS"
+  },
+  "HMAC with SHA-384 verifying with wrong algorithm name": {
+    "status": "PASS"
+  },
+  "HMAC with SHA-512 verifying with wrong algorithm name": {
     "status": "PASS"
   },
   "HMAC with SHA-1 verification failure due to wrong plaintext": {

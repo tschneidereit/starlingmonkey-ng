@@ -45,8 +45,10 @@ crate::http_wasm::wasi_http_conversions!(
     method: Method,
     scheme: Scheme,
     fields: Fields,
+    entries: entries,
     request: OutgoingRequest,
     response: OutgoingResponse,
+    error: ErrorCode,
 );
 
 /// Send `request` with the `wasi:http` client, returning once the response status and headers
@@ -60,31 +62,27 @@ pub async fn send(request: Request) -> Result<Response, Error> {
         .expect("a new request's body is taken only here");
 
     let future = wasip2::http::outgoing_handler::handle(wasi_request, None)
-        .map_err(|e| Error(format!("fetch failed: {e:?}")))?;
+        .map_err(|code| transport_error("fetch failed", &code))?;
     // No timeout: the serve timeouts bound responses, not an outgoing request's body.
     drop(spawn_body_writer(wasi_body, request.body, None, None));
 
     crate::task::wait_for(future.subscribe()).await;
     let response = match future.get() {
         Some(Ok(Ok(response))) => response,
-        Some(Ok(Err(e))) => return Err(Error(format!("fetch failed: {e:?}"))),
+        Some(Ok(Err(e))) => return Err(transport_error("fetch failed", &e)),
         Some(Err(())) | None => {
-            return Err(Error(
+            return Err(Error::new(
                 "fetch failed: the host did not provide the response".to_string(),
             ))
         }
     };
     let status = response.status();
-    let headers = response
-        .headers()
-        .entries()
-        .into_iter()
-        .map(|(name, value)| (name, crate::http::isomorphic_decode(&value)))
-        .collect();
+    let headers = crate::http_wasm::decoded_fields(response.headers().entries());
     let body = IncomingBody::from_parent(BodyParent::Response(response))
-        .map_err(|message| Error(format!("fetch failed: {message}")))?;
+        .map_err(|message| Error::new(format!("fetch failed: {message}")))?;
     Ok(Response {
         status,
+        reason: crate::http::standard_reason(status),
         headers,
         body,
     })
@@ -286,13 +284,17 @@ impl HostBodyWriter for BodyWriter {
                     self.trailers = trailers;
                     return crate::http_wasm::outcome_at_end(remaining);
                 }
-                Err(e) => return BodySendOutcome::Failed(e.0),
+                Err(e) => return BodySendOutcome::Failed(e.message),
             }
         }
     }
 
     async fn is_open(&mut self) -> bool {
         self.stream.check_write().is_ok()
+    }
+
+    fn set_trailers(&mut self, trailers: crate::http::Trailers) {
+        self.trailers = fields_of_trailers(&trailers);
     }
 }
 
@@ -317,6 +319,8 @@ pub struct IncomingBody {
     stream: Option<InputStream>,
     body: Option<WasiIncomingBody>,
     _parent: BodyParent,
+    /// The trailers received, once [`IncomingBody::read_into`] reported the end of the body.
+    received_trailers: crate::http::Trailers,
 }
 
 impl IncomingBody {
@@ -334,7 +338,14 @@ impl IncomingBody {
             stream: Some(stream),
             body: Some(body),
             _parent: parent,
+            received_trailers: Vec::new(),
         })
+    }
+
+    /// Take the body's trailers. They are known once [`IncomingBody::read_into`]
+    /// reported the end of the body.
+    pub fn take_trailers(&mut self) -> crate::http::Trailers {
+        std::mem::take(&mut self.received_trailers)
     }
 
     /// Read the entire body to a byte sequence.
@@ -353,7 +364,10 @@ impl IncomingBody {
         let max = u64::try_from(buf.capacity()).unwrap_or(u64::MAX);
         match self.next_part(max).await? {
             BodyPart::Chunk(chunk) => Ok(Some(chunk)),
-            BodyPart::End(_) => Ok(None),
+            BodyPart::End(trailers) => {
+                self.received_trailers = trailers_of_fields(trailers);
+                Ok(None)
+            }
         }
     }
 
@@ -370,13 +384,15 @@ impl IncomingBody {
                 Ok(_) => crate::task::wait_for(stream.subscribe()).await,
                 Err(StreamError::Closed) => return self.end_of_body().await.map(BodyPart::End),
                 Err(StreamError::LastOperationFailed(e)) => {
-                    let message = match wasip2::http::types::http_error_code(&e) {
-                        Some(code) => format!("the body was aborted: {code:?}"),
-                        None => format!("the body was aborted: {}", e.to_debug_string()),
+                    let error = match wasip2::http::types::http_error_code(&e) {
+                        Some(code) => transport_error("the body was aborted", &code),
+                        None => {
+                            Error::new(format!("the body was aborted: {}", e.to_debug_string()))
+                        }
                     };
                     self.stream = None;
                     self.body = None;
-                    return Err(Error(message));
+                    return Err(error);
                 }
             }
         }
@@ -393,8 +409,8 @@ impl IncomingBody {
         crate::task::wait_for(trailers.subscribe()).await;
         match trailers.get() {
             Some(Ok(Ok(trailers))) => Ok(trailers),
-            Some(Ok(Err(code))) => Err(Error(format!("the body was aborted: {code:?}"))),
-            Some(Err(())) | None => Err(Error(
+            Some(Ok(Err(code))) => Err(transport_error("the body was aborted", &code)),
+            Some(Err(())) | None => Err(Error::new(
                 "the host did not provide the body's trailers".to_string(),
             )),
         }

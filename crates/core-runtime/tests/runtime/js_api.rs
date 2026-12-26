@@ -578,22 +578,33 @@ fn test_js_api_with_runtime() {
     }
 }
 
-/// `js::jobs::queue_microtask` runs a Rust callback as a microtask.
+/// `js::jobs::queue_microtask` runs a Rust callback as a microtask, with the engine's job queue and
+/// with `js::async_context`'s.
 ///
 /// The job is enqueued as a promise reaction, so it is called with the source
 /// promise's `undefined` result, and a job that throws must not stop the jobs
 /// queued behind it.
 #[test]
 fn test_queue_microtask() {
+    for install in [false, true] {
+        queue_microtask_with(install);
+    }
+}
+
+fn queue_microtask_with(install: bool) {
     use std::cell::Cell;
 
     thread_local! {
         static RAN: Cell<u32> = const { Cell::new(0) };
         static FIRST_ARG_WAS_UNDEFINED: Cell<bool> = const { Cell::new(false) };
     }
+    RAN.with(|n| n.set(0));
 
     let rt = Runtime::init(&RuntimeConfig::default()).expect("runtime init");
     let scope = rt.default_global();
+    if install {
+        js::async_context::install_job_queue(&scope).unwrap();
+    }
 
     let record = js::Function::new_callback(
         &scope,
@@ -651,11 +662,21 @@ fn test_queue_microtask() {
 }
 
 /// Jobs queued while `hold_jobs_queued_during` runs its closure are held until a `run_jobs` after
-/// it, which runs them behind the jobs queued since.
+/// it, which runs them behind the jobs queued since, with the engine's job queue and with
+/// `js::async_context`'s.
 #[test]
 fn held_jobs_run_on_the_next_drain_after_the_hold() {
+    for install in [false, true] {
+        held_jobs_with(install);
+    }
+}
+
+fn held_jobs_with(install: bool) {
     let rt = Runtime::init(&RuntimeConfig::default()).expect("runtime init");
     let scope = rt.default_global();
+    if install {
+        js::async_context::install_job_queue(&scope).unwrap();
+    }
     let order = |tag: char| {
         let src = format!("() => globalThis.__order.push('{tag}')");
         let f = js::compile::evaluate(&scope, &src).unwrap();
@@ -684,6 +705,134 @@ fn held_jobs_run_on_the_next_drain_after_the_hold() {
     assert_eq!(joined, "lh");
 }
 
+/// A function `record` that pushes the `name` property of the current async context to the array
+/// `names`, or `undefined` without a context, defined on the global of `scope`.
+fn define_record(scope: &js::gc::scope::Scope<'_>) {
+    let record = js::Function::new_callback(
+        scope,
+        c"record",
+        0,
+        |scope, _args, _| {
+            let name = match js::async_context::current(scope) {
+                Some(context) => context.get_property(scope, c"name")?,
+                None => scope.root_value(value::undefined()),
+            };
+            let names = scope.global().get_property(scope, c"names")?;
+            let names = Object::from_value(scope, names).expect("`names` is an array");
+            let push = names.get_property(scope, c"push")?;
+            js::Function::call(scope, names, push, &[name])?;
+            Ok(value::undefined())
+        },
+        (),
+    )
+    .unwrap();
+    let global = scope.global();
+    global.set_property(scope, c"record", record).unwrap();
+    js::compile::evaluate(scope, "globalThis.names = []; 0").unwrap();
+}
+
+/// Evaluate `source` with an async context whose `name` is `name` current.
+fn evaluate_in_context(scope: &js::gc::scope::Scope<'_>, name: &str, source: &str) {
+    let context = Object::new_plain(scope).unwrap();
+    context.set_property(scope, c"name", name).unwrap();
+    let previous = js::async_context::Snapshot::of(Some(context)).enter();
+    let result = js::compile::evaluate(scope, source);
+    previous.enter();
+    assert!(result.is_ok(), "{:?}", ExnThrown::capture(scope));
+}
+
+fn recorded_names(scope: &js::gc::scope::Scope<'_>) -> String {
+    let names = js::compile::evaluate(scope, "names.join()").unwrap();
+    String::from_jsval(scope, names, ()).unwrap()
+}
+
+/// Reactions to settled promises run with the async context they were queued with after
+/// `hold_jobs_queued_during` held them.
+#[test]
+fn held_jobs_keep_their_async_context() {
+    let rt = Runtime::init(&RuntimeConfig::default()).expect("runtime init");
+    let scope = rt.default_global();
+    js::async_context::install_job_queue(&scope).unwrap();
+    define_record(&scope);
+    js::jobs::hold_jobs_queued_during(&scope, || {
+        evaluate_in_context(&scope, "held", "Promise.resolve().then(record); 0");
+    });
+    evaluate_in_context(&scope, "queued", "Promise.resolve().then(record); 0");
+    js::jobs::run_jobs(&scope);
+    assert_eq!(recorded_names(&scope), "queued,held");
+}
+
+/// Queued reactions to settled promises keep their async context when a `Debugger` hook runs
+/// before they do, whether or not the hook holds jobs that it queues.
+#[test]
+fn queued_jobs_keep_their_async_context_across_debugger_hooks() {
+    let rt = Runtime::init(&RuntimeConfig::default()).expect("runtime init");
+    let content = rt.default_global();
+    js::async_context::install_job_queue(&content).unwrap();
+    let mut options = js::engine::RealmOptions::default();
+    js::class::install_global_private_trace(&mut options);
+    let debuggee = {
+        let scope = js::gc::scope::RootScope::new_global(
+            content.cx_mut(),
+            &js::class::STARLING_GLOBAL_CLASS,
+            js::gc::scope::OnNewGlobalHookOption::DontFireOnNewGlobalHook,
+            options,
+        );
+        js::gc::handle::RootedHeap::new(scope.global())
+    };
+
+    js::debug::define_debugger_object(&content, content.global().handle()).unwrap();
+    let hold = js::Function::new_callback(
+        &content,
+        c"hold",
+        1,
+        |scope, args, _| {
+            let no_args: &[HandleValue<'_>] = &[];
+            js::jobs::hold_jobs_queued_during(scope, || {
+                js::Function::call(scope, HandleValue::undefined(), args.get(0), no_args)
+            })?;
+            Ok(value::undefined())
+        },
+        (),
+    )
+    .unwrap();
+    content
+        .global()
+        .set_property(&content, c"hold", hold)
+        .unwrap();
+    js::compile::evaluate(
+        &content,
+        "globalThis.hits = 0; \
+         globalThis.dbg = new Debugger(); \
+         dbg.addAllGlobalsAsDebuggees(); \
+         dbg.onDebuggerStatement = (frame) => { \
+           hits++; \
+           if (frame.eval('holds').return) hold(() => frame.eval('Promise.resolve().then(record)')); \
+         }; 0",
+    )
+    .unwrap();
+
+    {
+        let global = debuggee.get(&content).as_non_null().unwrap();
+        let scope = js::gc::scope::RootScope::new_with_realm(content.cx_mut(), global);
+        define_record(&scope);
+        js::compile::evaluate(&scope, "globalThis.holds = false; 0").unwrap();
+        for name in ["a", "b"] {
+            evaluate_in_context(&scope, name, "Promise.resolve().then(record); 0");
+        }
+        js::compile::evaluate(&scope, "debugger; 0").unwrap();
+        evaluate_in_context(&scope, "paused", "holds = true; debugger; 0");
+        evaluate_in_context(&scope, "c", "Promise.resolve().then(record); 0");
+    }
+    js::jobs::run_jobs(&content);
+
+    let hits = js::compile::evaluate(&content, "hits").unwrap();
+    assert_eq!(hits.to_int32(), 2);
+    let global = debuggee.get(&content).as_non_null().unwrap();
+    let scope = js::gc::scope::RootScope::new_with_realm(content.cx_mut(), global);
+    assert_eq!(recorded_names(&scope), "a,b,c,paused");
+}
+
 /// Promises that get a handler before `take_unhandled_rejections` is called aren't returned by it,
 /// in whichever order they get one.
 #[test]
@@ -699,7 +848,11 @@ fn handled_rejections_are_not_reported() {
     let unhandled = js::jobs::take_unhandled_rejections(&scope);
     let rejected = js::compile::evaluate(&scope, "rejected[2]").unwrap();
     assert_eq!(unhandled.len(), 1);
-    assert!(unhandled[0].as_value() == rejected.get());
+    assert!(unhandled[0].promise.as_value() == rejected.get());
+    assert!(js::jobs::take_handled_rejections(&scope).is_empty());
+
+    js::compile::evaluate(&scope, "rejected[2].catch(() => {}); 0").unwrap();
+    assert_eq!(js::jobs::take_handled_rejections(&scope).len(), 1);
 }
 
 /// Rejected promises are only returned to a scope of their own compartment, and
@@ -718,7 +871,68 @@ fn rejections_are_taken_and_forgotten_per_compartment() {
         js::jobs::forget(&other);
         assert!(js::jobs::take_unhandled_rejections(&other).is_empty());
     }
-    assert_eq!(js::jobs::take_unhandled_rejections(&scope).len(), 2);
+    let ids: Vec<_> = js::jobs::take_unhandled_rejections(&scope)
+        .iter()
+        .map(|rejection| rejection.id)
+        .collect();
+    assert_eq!(ids.len(), 2);
+    assert_eq!(ids[1], ids[0] + 1);
+
+    js::compile::evaluate(&scope, "rejected[0].catch(() => {}); 0").unwrap();
+    {
+        let other = rt.new_global().expect("a new global");
+        assert!(js::jobs::take_handled_rejections(&other).is_empty());
+        js::jobs::forget(&other);
+    }
+    assert_eq!(js::jobs::take_handled_rejections(&scope).len(), 1);
+
+    js::compile::evaluate(&scope, "rejected[1].catch(() => {}); 0").unwrap();
+    js::jobs::forget(&scope);
+    assert!(js::jobs::take_handled_rejections(&scope).is_empty());
+}
+
+/// The parameters of `compile_function` can contain characters of every length in UTF-8.
+#[test]
+fn compiled_functions_have_non_ascii_parameters() {
+    let rt = Runtime::init(&RuntimeConfig::default()).expect("runtime init");
+    let scope = rt.default_global();
+    let params = [
+        c"\u{e9}",
+        c"\u{540d}",
+        c"\u{1d4b3}",
+        c"d = '\u{e9}\u{20ac}'",
+    ];
+    let body = "return [\u{e9}, \u{540d}, \u{1d4b3}, d].join()";
+    let function =
+        js::compile::compile_function(&scope, c"", &params, body, "params.js", 0).unwrap();
+    scope
+        .global()
+        .set_property(&scope, c"compiled", function)
+        .unwrap();
+    let result = js::compile::evaluate(&scope, "compiled(1, 2, 3)").unwrap();
+    let result = String::from_jsval(&scope, result, ()).unwrap();
+    assert_eq!(result, "1,2,3,\u{e9}\u{20ac}");
+}
+
+/// A contextified global forwards to its sandbox after a script replaced the global's prototype.
+#[test]
+fn contextified_globals_keep_their_sandbox_without_their_prototype() {
+    let rt = Runtime::init(&RuntimeConfig::default()).expect("runtime init");
+    let scope = rt.default_global();
+    let global = js::realm::new_global(&scope, core_runtime::runtime::realm_options()).unwrap();
+    let sandbox = Object::new_plain(&scope).unwrap();
+    js::realm::contextify(&scope, global, sandbox).unwrap();
+    {
+        let realm =
+            js::gc::scope::RootScope::new_with_realm(scope.cx_mut(), global.as_non_null().unwrap());
+        js::compile::evaluate(&realm, "Object.setPrototypeOf(globalThis, null); b = 2; 0").unwrap();
+        assert!(js::realm::sandbox_environment(&realm, global).is_some());
+    }
+    let forwarded = js::realm::sandbox(&scope, global).expect("the global has a sandbox");
+    assert!(forwarded.as_value() == sandbox.as_value());
+    let b = sandbox.get_property(&scope, c"b").unwrap();
+    assert_eq!(b.to_int32(), 2);
+    assert!(js::realm::sandbox(&scope, scope.global()).is_none());
 }
 
 /// A growable `SharedArrayBuffer` casts to `js::SharedArrayBuffer`, whose bytes have the buffer's
@@ -739,7 +953,7 @@ fn growable_shared_array_buffers_are_shared_array_buffers() {
     .unwrap();
     let buffer = Object::from_value(&scope, buffer).unwrap();
     let buffer = buffer.cast::<js::SharedArrayBuffer>().unwrap();
-    assert!(buffer.with_bytes(|bytes| bytes == [0, 0, 0, 7]));
+    assert_eq!(buffer.copy_bytes(&scope).unwrap(), [0, 0, 0, 7]);
 }
 
 /// Serializing with a detached `ArrayBuffer` in the transfer list fails before the objects ahead of
@@ -870,9 +1084,10 @@ fn array_buffer_transfer_moves_the_contents() {
 }
 
 /// A `FinalizationRegistry` cleanup stays queued while a global in another compartment drains the
-/// queue, and runs when its registry's compartment drains it.
+/// queue. It runs when another realm of its registry's compartment drains it, in its registry's
+/// realm.
 #[test]
-fn finalization_cleanups_run_in_their_registrys_compartment() {
+fn finalization_cleanups_run_in_their_registrys_compartment_and_realm() {
     let rt = Runtime::init(&RuntimeConfig::default()).expect("runtime init");
     let scope = rt.default_global();
     js::compile::evaluate(
@@ -888,7 +1103,15 @@ fn finalization_cleanups_run_in_their_registrys_compartment() {
         core_runtime::finalization::run_pending(&other);
         assert!(core_runtime::finalization::has_pending());
     }
-    core_runtime::finalization::run_pending(&scope);
+    let global = js::realm::new_global(&scope, rt.realm_options()).unwrap();
+    {
+        let realm = js::gc::scope::RootScope::new_with_realm(
+            scope.cx_mut(),
+            std::ptr::NonNull::new(global.as_raw()).unwrap(),
+        );
+        core_runtime::finalization::run_pending(&realm);
+        assert!(!js::exception::is_pending(&realm));
+    }
     assert!(!core_runtime::finalization::has_pending());
     let cleaned = js::compile::evaluate(&scope, "globalThis.cleaned").unwrap();
     assert_eq!(String::from_jsval(&scope, cleaned, ()).unwrap(), "held");
@@ -1080,9 +1303,41 @@ fn strings_convert_to_utf8_from_either_representation() {
         let value = js::compile::evaluate(&scope, source).unwrap();
         let s = js::string::Str::from_value(&scope, value).unwrap();
         assert_eq!(s.to_utf8(&scope).unwrap(), *expected, "{source}");
+        let bytes = s.to_utf8_bytes(&scope).unwrap();
+        assert_eq!(bytes, expected.as_bytes(), "{source}");
+        assert_eq!(bytes.capacity(), expected.len(), "{source}");
         let array = js::Uint8Array::from_utf8_of(&scope, s).unwrap();
         let equal = array.with_slice(|bytes| bytes == expected.as_bytes());
         assert!(equal, "{source}");
+    }
+}
+
+/// `to_utf8_bytes` encodes every sequence of up to five characters of each UTF-8 length and of
+/// surrogates as `String::from_utf16_lossy` decodes it, also after a run of ASCII.
+#[test]
+fn to_utf8_bytes_encodes_all_short_sequences() {
+    let rt = Runtime::init(&RuntimeConfig::default()).expect("runtime init");
+    let scope = rt.default_global();
+
+    const UNITS: [u16; 5] = [0x61, 0xe9, 0x65e5, 0xd83e, 0xdd80];
+    for length in 0..=5u32 {
+        for index in 0..UNITS.len().pow(length) {
+            let sequence =
+                (0..length).map(|digit| UNITS[index / UNITS.len().pow(digit) % UNITS.len()]);
+            for prefix in [0, 33] {
+                let units: Vec<u16> = std::iter::repeat_n(0x62, prefix)
+                    .chain(sequence.clone())
+                    .collect();
+                let scope = scope.inner_scope();
+                let string = js::JSString::from_utf16(&scope, &units).unwrap();
+                let expected = String::from_utf16_lossy(&units);
+                assert_eq!(
+                    string.to_utf8_bytes(&scope).unwrap(),
+                    expected.as_bytes(),
+                    "{units:x?}"
+                );
+            }
+        }
     }
 }
 
@@ -1173,6 +1428,319 @@ fn strings_from_lossy_utf8_replace_each_invalid_subsequence() {
         let s = js::string::Str::from_utf8_lossy(&scope, bytes).unwrap();
         assert_eq!(s.to_utf8(&scope).unwrap(), expected, "{bytes:?}");
     }
+}
+
+/// `push_utf8` appends a string's UTF-8 after the text already in the `String`, for Latin-1 and
+/// two-byte strings and for ropes, with unpaired surrogates replaced by U+FFFD.
+#[test]
+fn strings_append_their_utf8_to_a_string() {
+    let rt = Runtime::init(&RuntimeConfig::default()).expect("runtime init");
+    let scope = rt.default_global();
+
+    let cases = [
+        ("''", String::new()),
+        ("'abc'", "abc".to_string()),
+        ("'ab ÿé'", "ab ÿé".to_string()),
+        ("'日本 \\uD800'", "日本 \u{FFFD}".to_string()),
+        (
+            "let r = 'x'.repeat(40); r + 'é' + r",
+            format!("{0}é{0}", "x".repeat(40)),
+        ),
+    ];
+    for (source, expected) in cases {
+        let value = js::compile::evaluate(&scope, source).unwrap();
+        let s = js::string::Str::from_value(&scope, value).unwrap();
+        let mut text = String::from("Name: ");
+        s.push_utf8(&scope, &mut text).unwrap();
+        assert_eq!(text, format!("Name: {expected}"), "{source}");
+    }
+}
+
+/// Strings created from a range of a view's bytes as Latin-1 or as lossy UTF-8 hold the same text
+/// as strings created from a copy of the bytes, for views whose bytes are stored in the object,
+/// in the nursery, in memory of their own and in an `ArrayBuffer`, for `DataView`s, and for views
+/// of a `SharedArrayBuffer`.
+#[test]
+fn strings_from_view_bytes_match_strings_from_copies() {
+    let config = RuntimeConfig {
+        shared_memory: true,
+        ..RuntimeConfig::default()
+    };
+    let rt = Runtime::init(&config).expect("runtime init");
+    let scope = rt.default_global();
+
+    let views = [
+        "new Uint8Array([104, 233, 0xe6, 0x97, 0xa5, 0xff, 33])",
+        "Uint8Array.from({ length: 600 }, (_, i) => 32 + i % 200)",
+        "Uint8Array.from({ length: 5000 }, (_, i) => 32 + i % 90)",
+        "new DataView(Uint8Array.from({ length: 3000 }, (_, i) => i % 256).buffer, 7)",
+        "new Uint8Array(new SharedArrayBuffer(2048)).fill(0xc3)",
+    ];
+    for source in views {
+        let value = js::compile::evaluate(&scope, source).unwrap();
+        let object = Object::from_value(&scope, value).unwrap();
+        let view = js::ArrayBufferView::from_object(object).unwrap();
+        let length = view.byte_length();
+        for range in [0..length, 1..length - 1, 3..3] {
+            let bytes = view.with_bytes(|bytes| bytes[range.clone()].to_vec());
+            let latin1 = js::string::Str::from_latin1_view(&scope, view, range.clone()).unwrap();
+            let expected = js::string::Str::from_latin1(&scope, &bytes).unwrap();
+            assert_eq!(latin1.compare(&scope, expected).unwrap(), 0, "{source}");
+            let utf8 = js::string::Str::from_utf8_lossy_view(&scope, view, range.clone()).unwrap();
+            let expected = js::string::Str::from_utf8_lossy(&scope, &bytes).unwrap();
+            assert_eq!(utf8.compare(&scope, expected).unwrap(), 0, "{source}");
+        }
+    }
+}
+
+/// A class with one reserved slot and no hooks.
+static SLOTTED_CLASS: js::class_spec::JSClass = js::class_spec::JSClass {
+    name: c"Slotted".as_ptr(),
+    flags: (1 & js::class_spec::JSCLASS_RESERVED_SLOTS_MASK)
+        << js::class_spec::JSCLASS_RESERVED_SLOTS_SHIFT,
+    cOps: std::ptr::null(),
+    spec: std::ptr::null(),
+    ext: std::ptr::null(),
+    oOps: std::ptr::null(),
+};
+
+/// Objects created with room for their properties get them in one call, in order, as enumerable,
+/// writable and configurable data properties, without calling the prototype's setters and without
+/// changing the class's reserved slots. Plain objects with unique names get them the same way.
+#[test]
+fn objects_get_their_properties_in_one_call() {
+    let rt = Runtime::init(&RuntimeConfig::default()).expect("runtime init");
+    let scope = rt.default_global();
+
+    static SYMBOL: js::symbol::CachedSymbol = js::symbol::CachedSymbol::new(c"s");
+    let keys = [
+        js::class::get_or_init_property_id(&scope, c"a")
+            .unwrap()
+            .get(),
+        js::class::get_or_init_property_id(&scope, c"b")
+            .unwrap()
+            .get(),
+        SYMBOL.id(&scope).unwrap().get(),
+    ];
+    let check = |object: Object<'_>| {
+        let global = scope.global();
+        global.set_property(&scope, c"object", object).unwrap();
+        global
+            .set_property(&scope, c"symbol", SYMBOL.value(&scope).unwrap())
+            .unwrap();
+        let script = "Reflect.ownKeys(object).map((key) => { \
+                        const d = Object.getOwnPropertyDescriptor(object, key); \
+                        return [String(key), d.value, d.enumerable, d.writable, d.configurable]; \
+                      }).join(';') + '|' + (object[symbol] === 3)";
+        let value = js::compile::evaluate(&scope, script).unwrap();
+        assert_eq!(
+            String::from_jsval(&scope, value, ()).unwrap(),
+            "a,1,true,true,true;b,2,true,true,true;Symbol(s),3,true,true,true|true"
+        );
+    };
+
+    let proto =
+        js::compile::evaluate(&scope, "({ set a(v) { throw new Error('setter'); } })").unwrap();
+    let proto = Object::from_value(&scope, proto).unwrap();
+    for clasp in [Some(&SLOTTED_CLASS), None] {
+        let object =
+            Object::new_with_property_capacity(&scope, clasp, Some(proto), keys.len()).unwrap();
+        if clasp.is_some() {
+            // SAFETY: the object is rooted, and its class has one reserved slot.
+            unsafe { js::object::set_reserved_slot(object.handle().get(), 0, &value::from_i32(7)) };
+        }
+        // SAFETY: the object was just created with a class without hooks, and the keys are
+        // distinct, interned keys.
+        unsafe { object.add_new_data_properties(&scope, &keys, &[1, 2, 3]) }.unwrap();
+        assert!(
+            object
+                .get_prototype(&scope)
+                .unwrap()
+                .unwrap()
+                .handle()
+                .get()
+                == proto.handle().get()
+        );
+        check(object);
+        if clasp.is_some() {
+            // SAFETY: as above.
+            let slot = unsafe { js::object::get_reserved_slot(object.handle().get(), 0) };
+            assert_eq!(slot.to_int32(), 7);
+        }
+    }
+
+    let null_proto = Object::new_with_property_capacity(&scope, None, None, 0).unwrap();
+    assert!(null_proto.get_prototype(&scope).unwrap().is_none());
+
+    for _ in 0..2 {
+        // SAFETY: the keys are distinct, interned names and a cached symbol.
+        let object = unsafe { Object::new_plain_with_unique_names(&scope, &keys, &[1, 2, 3]) };
+        check(object.unwrap());
+    }
+}
+
+/// A `PropertyWriter` with `PropertyInit::Define` collects the properties of its templates and
+/// adds them in order when it finishes, without calling the prototype's setters. Its `get` reads
+/// collected values and data properties of the prototype chain without adding the properties, and
+/// a read through an accessor adds them first and defines the later ones one by one. With
+/// `PropertyInit::Assign`, the prototype's setters are called.
+#[test]
+fn property_writer_creates_template_properties_in_order() {
+    use js::object::{PropertyInit, PropertyTemplate, TemplateKey};
+
+    static SYMBOL: js::symbol::CachedSymbol = js::symbol::CachedSymbol::new(c"s");
+    static FIRST: PropertyTemplate =
+        PropertyTemplate::new(&[TemplateKey::Name(c"a"), TemplateKey::Name(c"b")]);
+    static SECOND: PropertyTemplate =
+        PropertyTemplate::new(&[TemplateKey::Name(c"c"), TemplateKey::Symbol(&SYMBOL)]);
+
+    let rt = Runtime::init(&RuntimeConfig::default()).expect("runtime init");
+    let scope = rt.default_global();
+    FIRST.register(&scope).unwrap();
+    SECOND.register(&scope).unwrap();
+    let proto = js::compile::evaluate(
+        &scope,
+        "globalThis.calls = []; ({ \
+           set a(v) { calls.push('set a'); }, \
+           inherited: 'from proto', \
+           get probe() { calls.push(Object.keys(this).join()); \
+                         Object.defineProperty(this, 'c', { value: 42, enumerable: true, \
+                                                            writable: true, configurable: true }); \
+                         return 'probed'; } \
+         })",
+    )
+    .unwrap();
+    let proto = Object::from_value(&scope, proto).unwrap();
+    let describe = |object: Object<'_>| -> String {
+        let global = scope.global();
+        global.set_property(&scope, c"object", object).unwrap();
+        let script = "Reflect.ownKeys(object).map((key) => { \
+                        const d = Object.getOwnPropertyDescriptor(object, key); \
+                        return [String(key), d.value, d.enumerable, d.writable, d.configurable]; \
+                      }).join(';') + '|' + calls.join(';')";
+        let value = js::compile::evaluate(&scope, script).unwrap();
+        String::from_jsval(&scope, value, ()).unwrap()
+    };
+
+    let object = Object::new_with_property_capacity(&scope, None, Some(proto), 4).unwrap();
+    // SAFETY: the object was just created, and the JavaScript that runs before the writer
+    // finishes adds no properties to it, apart from what the writer's reads run.
+    let mut properties =
+        unsafe { object.property_writer(&scope, &FIRST, PropertyInit::Define) }.unwrap();
+    properties.write(&scope, c"a", 1).unwrap();
+    properties.write(&scope, c"b", 2).unwrap();
+    let b = properties.get(&scope, c"b").unwrap();
+    assert_eq!(b.to_int32(), 2);
+    let inherited = properties.get(&scope, c"inherited").unwrap();
+    assert_eq!(
+        String::from_jsval(&scope, inherited, ()).unwrap(),
+        "from proto"
+    );
+    properties.continue_with(&scope, &SECOND).unwrap();
+    properties.write(&scope, c"c", 3).unwrap();
+    properties.write(&scope, &SYMBOL, 4).unwrap();
+    assert_eq!(describe(object), "|");
+    properties.finish(&scope).unwrap();
+    assert_eq!(
+        describe(object),
+        "a,1,true,true,true;b,2,true,true,true;c,3,true,true,true;Symbol(s),4,true,true,true|"
+    );
+
+    let object = Object::new_with_property_capacity(&scope, None, Some(proto), 4).unwrap();
+    // SAFETY: as above.
+    let mut properties =
+        unsafe { object.property_writer(&scope, &FIRST, PropertyInit::Define) }.unwrap();
+    properties.write(&scope, c"a", 1).unwrap();
+    properties.write(&scope, c"b", 2).unwrap();
+    let probed = properties.get(&scope, c"probe").unwrap();
+    assert_eq!(String::from_jsval(&scope, probed, ()).unwrap(), "probed");
+    properties.continue_with(&scope, &SECOND).unwrap();
+    properties.write(&scope, c"c", 3).unwrap();
+    properties.skip(&SYMBOL);
+    properties.finish(&scope).unwrap();
+    assert_eq!(
+        describe(object),
+        "a,1,true,true,true;b,2,true,true,true;c,3,true,true,true|a,b"
+    );
+
+    js::compile::evaluate(&scope, "calls.length = 0").unwrap();
+    let object = Object::new_with_property_capacity(&scope, None, Some(proto), 2).unwrap();
+    // SAFETY: `Assign` has no requirements.
+    let mut properties =
+        unsafe { object.property_writer(&scope, &FIRST, PropertyInit::Assign) }.unwrap();
+    properties.write(&scope, c"a", 1).unwrap();
+    properties.write(&scope, c"b", 2).unwrap();
+    properties.finish(&scope).unwrap();
+    assert_eq!(describe(object), "b,2,true,true,true|set a");
+}
+
+/// `PropertyWriter::write_accessor` keeps the templates' order between properties the writer
+/// collects, and defines an accessor on an object whose prototype has a setter for the key.
+#[test]
+fn property_writer_creates_accessors_in_order() {
+    use js::object::{PropertyInit, PropertyTemplate, TemplateKey};
+
+    static KEYS: PropertyTemplate = PropertyTemplate::new(&[
+        TemplateKey::Name(c"a"),
+        TemplateKey::Name(c"b"),
+        TemplateKey::Name(c"c"),
+    ]);
+
+    let rt = Runtime::init(&RuntimeConfig::default()).expect("runtime init");
+    let scope = rt.default_global();
+    KEYS.register(&scope).unwrap();
+    let evaluate = |script: &str| {
+        let value = js::compile::evaluate(&scope, script).unwrap();
+        Object::from_value(&scope, value).unwrap()
+    };
+    let proto = evaluate("({ set b(value) { throw new Error('called'); } })");
+    let getter = evaluate("(function () { return 'got'; })");
+    let setter = evaluate("(function () {})");
+    for init in [PropertyInit::Define, PropertyInit::Assign] {
+        let object = Object::new_with_property_capacity(&scope, None, Some(proto), 3).unwrap();
+        // SAFETY: the object was just created, and no JavaScript runs before the writer finishes.
+        let mut properties = unsafe { object.property_writer(&scope, &KEYS, init) }.unwrap();
+        properties.write(&scope, c"a", 1).unwrap();
+        properties
+            .write_accessor(&scope, c"b", getter, setter)
+            .unwrap();
+        properties.write(&scope, c"c", 3).unwrap();
+        properties.finish(&scope).unwrap();
+        let global = scope.global();
+        global.set_property(&scope, c"object", object).unwrap();
+        let script = "const { configurable, set } = Object.getOwnPropertyDescriptor(object, 'b'); \
+                      Object.entries(object).join(';') + `;${configurable};${typeof set}`";
+        let value = js::compile::evaluate(&scope, &format!("{{ {script} }}")).unwrap();
+        let text = String::from_jsval(&scope, value, ()).unwrap();
+        assert_eq!(text, "a,1;b,got;c,3;true;function");
+    }
+}
+
+/// `own_keys`, `own_enumerable_keys` and `for_in_keys` return integer keys as strings, as
+/// `Reflect.ownKeys`, `Object.keys` and `for...in` do.
+#[test]
+fn key_lists_hold_integer_keys_as_strings() {
+    let rt = Runtime::init(&RuntimeConfig::default()).expect("runtime init");
+    let scope = rt.default_global();
+
+    let value = js::compile::evaluate(&scope, "({ 1: 'a', b: 'c', [Symbol('s')]: 'd' })").unwrap();
+    let object = Object::from_raw_value(&scope, *value).unwrap();
+    let describe = |keys: Vec<js::prelude::HandleValue<'_>>| {
+        keys.iter()
+            .map(|key| {
+                if key.is_string() {
+                    String::from_jsval(&scope, *key, ()).unwrap()
+                } else {
+                    assert!(key.is_symbol(), "a key is a string or a symbol");
+                    "symbol".to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    assert_eq!(describe(object.own_keys(&scope).unwrap()), "1,b,symbol");
+    assert_eq!(describe(object.own_enumerable_keys(&scope).unwrap()), "1,b");
+    assert_eq!(describe(object.for_in_keys(&scope).unwrap()), "1,b");
 }
 
 /// Calling a value that isn't callable from native code throws a `TypeError` naming the method or
@@ -1341,4 +1909,77 @@ fn external_buffers_trigger_collections() {
         let first = buffer.get(&scope).with_bytes(|bytes| bytes[0]);
         assert_eq!(first as usize, index);
     }
+}
+
+/// Source nested as deeply as the validators that Ajv generates for enums of up to 199 values
+/// compiles. Unbounded nesting throws instead of exhausting the native stack.
+#[test]
+fn nested_source_compiles_until_the_recursion_limit() {
+    let rt = Runtime::init(&RuntimeConfig::default()).expect("runtime init");
+    let scope = rt.default_global();
+    let out = core_runtime::test_util::eval_and_read_out(
+        &scope,
+        r#"
+        const nested = (depth, open, close) => open.repeat(depth) + "1" + close.repeat(depth);
+        const compile = (source) => {
+            try {
+                Function("x", `return ${source}`);
+                return "compiled";
+            } catch (error) {
+                return `${error.name}: ${error.message}`;
+            }
+        };
+        const depth = 100000;
+        globalThis.__out = JSON.stringify({
+            enum: compile("(".repeat(199) + "x === 0" + ") || x === 1".repeat(199)),
+            parentheses: compile(nested(depth, "(", ")")),
+            arrays: compile(nested(depth, "[", "]")),
+            arrows: compile(nested(depth, "() => ", "")),
+            functions: compile(nested(depth, "function () { return ", "}")),
+            classes: compile(nested(depth, "class { x = ", "}")),
+            templates: compile(nested(depth, "`${", "}`")),
+            unary: compile(nested(depth, "!", "")),
+        }, null, 1);
+        "#,
+    );
+    let error = "InternalError: too much recursion";
+    let expected = [
+        "parentheses",
+        "arrays",
+        "arrows",
+        "functions",
+        "classes",
+        "templates",
+        "unary",
+    ]
+    .map(|kind| format!(",\n \"{kind}\": \"{error}\""))
+    .concat();
+    assert_eq!(out, format!("{{\n \"enum\": \"compiled\"{expected}\n}}"));
+}
+
+/// Calls through `call`, `apply`, bound functions and spread arguments nest as deeply as direct calls,
+/// and unbounded recursion through them throws.
+#[test]
+fn forwarded_calls_nest_like_direct_calls() {
+    let rt = Runtime::init(&RuntimeConfig::default()).expect("runtime init");
+    let scope = rt.default_global();
+    let out = core_runtime::test_util::eval_and_read_out(
+        &scope,
+        r#"
+        const viaCall = function (depth) { return depth && viaCall.call(this, depth - 1) + 1; };
+        const viaApply = function (depth) { return depth && viaApply.apply(this, [depth - 1]) + 1; };
+        const viaSpread = (...args) => args[0] && viaSpread(...[args[0] - 1]) + 1;
+        const target = (depth) => depth && viaBound(depth - 1) + 1;
+        const viaBound = target.bind(null);
+        const results = [viaCall, viaApply, viaSpread, viaBound].map((recurse) => {
+            try {
+                recurse(Infinity);
+            } catch (error) {
+                return `${error.message}, ${recurse(2000)}`;
+            }
+        });
+        globalThis.__out = results.join("; ");
+        "#,
+    );
+    assert_eq!(out, ["too much recursion, 2000"; 4].join("; "));
 }

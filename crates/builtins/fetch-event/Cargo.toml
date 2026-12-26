@@ -16,7 +16,9 @@ debugmozjs = ["js/debugmozjs", "libstarling/debugmozjs"]
 
 [dependencies]
 core-runtime.workspace = true
+http.workspace = true
 js.workspace = true
+platform.workspace = true
 web-fetch.workspace = true
 web-globals.workspace = true
 

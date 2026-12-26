@@ -10,9 +10,11 @@ members = [
     "starling",
     "crates/wit-bridge",
     "crates/wit-name-mapping",
+    "crates/commonjs-lexer",
     "crates/compression",
     "crates/dap-relay",
     "crates/debugger",
+    "crates/getrandom-0_2",
     "crates/platform",
     "crates/builtins/*",
 ]
@@ -28,16 +30,21 @@ bitflags = "2"
 brotli = { version = "8", default-features = false, features = ["std"] }
 bytes = "1"
 cbc = "0.2"
+chacha20 = "0.10"
 cipher = "0.5"
 clap = { version = "4.5.60", features = ["derive"] }
+commonjs-lexer = { path = "crates/commonjs-lexer" }
+crypto-bigint = { version = "0.7", default-features = false, features = ["alloc", "rand_core"] }
+crypto-primes = { version = "0.7", default-features = false }
 compression = { path = "crates/compression" }
 core-runtime = { path = "crates/core-runtime" }
 ctr = "0.10"
 dap-framing = { path = "crates/dap-framing" }
 data-url = "0.3"
+des = "0.9"
 digest = { version = "0.11", features = ["alloc"] }
-debugger = { path = "crates/debugger" }
 ed25519-dalek = { version = "3", default-features = false, features = ["fast", "zeroize"] }
+debugger = { path = "crates/debugger" }
 encoding_rs = "0.8"
 event-listener = "5"
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
@@ -58,6 +65,7 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 js = { path = "crates/js" }
 k256 = { version = "0.14", default-features = false, features = ["alloc", "ecdh", "ecdsa", "precomputed-tables"] }
 libstarling = { path = "crates/libstarling" }
+md-5 = "0.11"
 memchr = "2.7"
 oxc_resolver = "11"
 p256 = { version = "0.14", default-features = false, features = ["alloc", "ecdh", "ecdsa", "precomputed-tables"] }
@@ -69,20 +77,25 @@ percent-encoding = "2"
 pkcs1 = { version = "0.8", default-features = false, features = ["alloc"] }
 pkcs8 = { version = "0.11", default-features = false, features = ["alloc"] }
 platform = { path = "crates/platform" }
+poly1305 = "0.9"
 # The `precomputed-tables` of the curve crates need `std`. Their own `std` features would also add
 # `getrandom`, which doesn't support wasm32-wasip3.
 primeorder = { version = "0.14", default-features = false, features = ["std"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
+ripemd = "0.2"
 rsa = { version = "0.10", default-features = false, features = ["hazmat", "pkcs1v15"] }
 ruzstd = "0.9"
-# Native TLS uses aws-lc-rs, the provider reqwest already builds. See `platform::tls`.
+# TLS uses aws-lc-rs natively, the provider reqwest already builds, and ring on wasm. See
+# `platform::tls`.
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
+rustls-webpki = { version = "0.103", default-features = false, features = ["alloc", "std"] }
 sec1 = { version = "0.8", default-features = false, features = ["alloc", "der"] }
 semver = "1.0.28"
 serde_json = "1.0.151"
 serve-test-support = { path = "crates/serve-test-support" }
 sha1 = "0.11"
 sha2 = "0.11"
+sha3 = "0.11"
 slab = "0.4.12"
 smallvec = "1.16"
 starling-macro = { path = "crates/starling-macro" }
@@ -93,7 +106,7 @@ urlpattern = "0.6"
 wasip2 = "2.0.2"
 wasip3 = { version = "0.12.0", features = ["http-compat"] }
 wasmparser = { version = "0.264", default-features = false, features = ["validate", "component-model"] }
-webpki-roots = "1"
+webpki-root-certs = "1"
 # Must equal the `wit-bindgen` version `wasip2`, `wasip3` and `wit-dylib-ffi` depend on, which
 # `scripts/check-wit-bindgen-version.sh` checks.
 wit-bindgen = { version = "0.64.0", default-features = false, features = ["macros", "realloc", "std", "bitflags", "macro-string"] }
@@ -101,6 +114,7 @@ wit-bridge = { path = "crates/wit-bridge" }
 wit-name-mapping = { path = "crates/wit-name-mapping" }
 wpt-support = { path = "crates/wpt-support" }
 x25519-dalek = { version = "3", default-features = false, features = ["zeroize"] }
+x509-cert = { version = "0.3", default-features = false, features = ["hazmat"] }
 
 # Builtins
 fetch-event = { path = "crates/builtins/fetch-event" }
@@ -113,6 +127,31 @@ web-url = { path = "crates/builtins/web-url" }
 web-websocket = { path = "crates/builtins/web-websocket" }
 cpp-builtins = { path = "crates/builtins/cpp-builtins" }
 web-encoding = { path = "crates/builtins/web-encoding" }
+
+# ring gets its random numbers from getrandom 0.2, whose WASI backend makes a component import WASIp2
+# interfaces. The replacement uses `platform::random` on wasm.
+[patch.crates-io]
+getrandom-0_2 = { package = "getrandom", path = "crates/getrandom-0_2" }
+
+# The mozjs fork's `starling-glue` branch: private name symbols, objects created with their
+# properties' slot capacity, and a settable WASI recursion depth limit. The prebuilt engine
+# archives don't contain these yet, so `.cargo/config.toml` builds SpiderMonkey from source.
+# Replace the paths with the git dependency once the branch is merged and its archives are
+# published.
+[patch."https://github.com/tschneidereit/mozjs.git"]
+mozjs = { path = "../../mozjs/mozjs" }
+mozjs_sys = { path = "../../mozjs/mozjs-sys" }
+mozjs_collator_glue = { path = "../../mozjs/mozjs-extracted-crates/collator_glue" }
+mozjs_icu_collator = { path = "../../mozjs/mozjs-extracted-crates/icu_collator" }
+mozjs_icu_collections = { path = "../../mozjs/mozjs-extracted-crates/icu_collections" }
+mozjs_icu_normalizer = { path = "../../mozjs/mozjs-extracted-crates/icu_normalizer" }
+mozjs_icu_provider_glue = { path = "../../mozjs/mozjs-extracted-crates/icu_provider_glue" }
+mozjs_locale_glue = { path = "../../mozjs/mozjs-extracted-crates/locale_glue" }
+mozjs_normalizer_glue = { path = "../../mozjs/mozjs-extracted-crates/normalizer_glue" }
+mozjs_properties_glue = { path = "../../mozjs/mozjs-extracted-crates/properties_glue" }
+mozjs_unicode_bidi_ffi = { path = "../../mozjs/mozjs-extracted-crates/unicode_bidi_ffi" }
+mozjs_utf16_iter = { path = "../../mozjs/mozjs-extracted-crates/utf16_iter" }
+mozjs_utf8_iter = { path = "../../mozjs/mozjs-extracted-crates/utf8_iter" }
 
 [profile.release]
 lto = "thin"
@@ -143,6 +182,13 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.polyval]
+opt-level = 3
+
+# ChaCha20-Poly1305 runs these for every block of a message.
+[profile.dev.package.chacha20]
+opt-level = 3
+
+[profile.dev.package.poly1305]
 opt-level = 3
 
 # The arithmetic of RSA and of the elliptic curves.
@@ -187,7 +233,7 @@ opt-level = 3
 overflow-checks = false
 
 [workspace.lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(crown)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(crown)', 'cfg(fuzzing)'] }
 
 [workspace.lints.clippy]
 too_many_arguments = "allow"

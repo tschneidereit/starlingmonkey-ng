@@ -17,11 +17,13 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use crate::serve_common::{
-    drain_lifetime_work, prepare_wire_response, signal_body_outcome, with_timeout, BodySendOutcome,
-    RequestClock, ServeTimeouts, WireResponse,
+    drain_lifetime_work, header_list, prepare_wire_response, signal_body_outcome, wire_trailers,
+    with_timeout, BodySendOutcome, RequestClock, ServeTimeouts, WireResponse,
 };
 use core_runtime::config::{RuntimeConfig, ServeLimits};
-use core_runtime::event_loop::{run_to_completion, run_until_evaluated, EventLoop};
+use core_runtime::event_loop::{
+    run_to_completion, run_until_empty, run_until_evaluated, EventLoop,
+};
 use core_runtime::invocation::{InvocationState, OwnedInvocation};
 use core_runtime::runtime::Runtime;
 use futures_channel::mpsc::UnboundedSender;
@@ -78,6 +80,13 @@ impl ServeContext {
         matches!(self.request_handling_mode, RequestHandlingMode::Shared)
     }
 
+    /// Whether all work a request started is finished after its response, instead of only its
+    /// `waitUntil` promises: with Node.js compatibility, unless the request has its own global,
+    /// which ends with it.
+    fn finishes_all_work(&self) -> bool {
+        self.runtime.node_compat() && self.per_request_script().is_none()
+    }
+
     /// The guard a request holds for its realm: an isolated request's own global, rooted and with
     /// its realm entered until the request's last work drops the guard. Only `Some()` in isolated
     /// mode, otherwise the runtime's default realm is used for all requests. `Err` explains why
@@ -87,7 +96,7 @@ impl ServeContext {
             RequestHandlingMode::Shared => Ok(None),
             RequestHandlingMode::Isolated(_) => {
                 // The registry holds the module objects of the global they were created in,
-                // including those a classic script loads with `import()`, and doesn't key them on
+                // including the builtin modules a classic script loads, and doesn't key them on
                 // the global. So a new global per request requires clearing it first. It is cleared
                 // before the GC below, so its module objects don't keep the previous request's
                 // global alive through that GC.
@@ -258,6 +267,7 @@ async fn run_server(
         if !fetch_event::fetch_event::FetchEvent::has_listener(&server_realm) {
             return Err(crate::serve_common::NO_FETCH_LISTENER.to_string());
         }
+        core_runtime::event_loop::let_startup_finish(invocation.state().event_loop());
     }
     // The background loop is borrowed for the rest of the function. `background` is not touched
     // again, only released and dropped on the way out. Isolated mode has none of this: with a
@@ -378,7 +388,7 @@ async fn run_server(
                                     // SAFETY: `raw_cx` is valid, with the serve loop's realm
                                     // entered, for the server's life.
                                     unsafe {
-                                        run_to_completion(raw_cx, event_loop, tokio::time::sleep)
+                                        run_until_empty(raw_cx, event_loop, tokio::time::sleep)
                                             .await
                                     };
                                 }
@@ -488,6 +498,8 @@ struct RequestContext<'a> {
     /// Channel to signal when the connection must be closed instead of accepting additional
     /// incoming requests.
     signal_close: UnboundedSender<()>,
+    /// The address of the connection's client.
+    client_address: Option<std::net::SocketAddr>,
 }
 
 /// Serve one connection: hand it to hyper, which reads its requests in sequence and dispatches
@@ -504,6 +516,7 @@ async fn serve_connection<'a>(
         context,
         background_work_sender,
         signal_close,
+        client_address: stream.peer_addr().ok(),
     };
 
     let limits = context.limits;
@@ -589,11 +602,21 @@ async fn serve_request<'a>(
         debugger::before_request(&context.runtime);
     }
 
+    // Isolated mode serves one request at a time, and evaluates the script for each one.
+    if matches!(context.request_handling_mode, RequestHandlingMode::Shared) {
+        core_runtime::event_loop::set_serving_requests();
+    }
+
     // Everything from here on (isolated mode's startup, the dispatch, the response) is this
     // request's own work, so its end-to-end deadline starts here.
     let clock = context.timeouts.start_clock();
 
     let invocation = RequestLoop::new(&context.runtime);
+    let mut request = DispatchedRequest {
+        request_context,
+        state: Some((invocation, clock)),
+    };
+    let (invocation, clock) = request.state.as_ref().expect("just set");
     let realm = match context.enter_request_realm() {
         Ok(realm) => realm,
         Err(message) => {
@@ -603,8 +626,7 @@ async fn serve_request<'a>(
     };
 
     if let Some(script) = context.per_request_script() {
-        if let Err(status) =
-            evaluate_into_request_global(context, &invocation, script, &clock).await
+        if let Err(status) = evaluate_into_request_global(context, invocation, script, clock).await
         {
             return Ok(status_response(status));
         }
@@ -633,8 +655,9 @@ async fn serve_request<'a>(
             std::mem::take(&mut head.headers),
             incoming_body,
             content_length,
+            request_context.client_address,
             tokio::time::sleep,
-            &clock,
+            clock,
         );
         // The pump side never completes: `alongside` parks forever once the body is read.
         let dispatched =
@@ -669,6 +692,7 @@ async fn serve_request<'a>(
 
     // Everything past the response head (streaming the bodies, the `waitUntil` drain) runs as
     // work registered with the serve loop.
+    let (invocation, clock) = request.state.take().expect("only taken here");
     let work: BackgroundWork<'a> = Box::pin(finish_request(
         realm,
         context,
@@ -683,6 +707,42 @@ async fn serve_request<'a>(
     let _ = request_context.background_work_sender.unbounded_send(work);
 
     Ok(response)
+}
+
+/// A request being dispatched.
+struct DispatchedRequest<'r, 'a> {
+    request_context: &'r RequestContext<'a>,
+    /// `None` once the response is known.
+    state: Option<(RequestLoop, RequestClock)>,
+}
+
+impl Drop for DispatchedRequest<'_, '_> {
+    /// hyper drops the dispatch if the client disconnects before the response. The work the request
+    /// started is then finished as it is after a response.
+    fn drop(&mut self) {
+        let context = self.request_context.context;
+        let Some((invocation, clock)) = self.state.take() else {
+            return;
+        };
+        if !context.finishes_all_work() {
+            return;
+        }
+        let work = Box::pin(finish_request(
+            None,
+            context,
+            invocation,
+            None,
+            None,
+            BodyPump(None),
+            clock,
+            self.request_context.signal_close.clone(),
+        ));
+        // This fails during server shutdown, which cancels the work.
+        let _ = self
+            .request_context
+            .background_work_sender
+            .unbounded_send(work);
+    }
 }
 
 /// Evaluate the content script into a request's own global, so the handler it registers is in
@@ -796,8 +856,15 @@ async fn finish_request(
     }
 
     // SAFETY: as above.
-    let lifetime =
-        unsafe { drain_lifetime_work(raw_cx, invocation.event_loop(), tokio::time::sleep, &clock) };
+    let lifetime = unsafe {
+        drain_lifetime_work(
+            raw_cx,
+            invocation.event_loop(),
+            tokio::time::sleep,
+            clock,
+            context.finishes_all_work(),
+        )
+    };
     // After the response body, keep the event loop running for as long as interest in it is
     // signaled, and finish reading the incoming body. `zip` waits for both.
     futures_lite::future::zip(lifetime, incoming_pump.drain()).await;
@@ -1025,9 +1092,12 @@ async fn pump_request_body(
             }
             Some(Some(Ok(frame))) => match frame.into_data() {
                 Ok(chunk) => chunk,
-                // We're ignoring trailers for the time being.
                 Err(frame) => {
-                    debug_assert!(frame.is_trailers());
+                    if let (BodySink::Reading(sender), Ok(trailers)) =
+                        (&sink, frame.into_trailers())
+                    {
+                        sender.set_trailers(header_list(&trailers));
+                    }
                     continue;
                 }
             },
@@ -1102,7 +1172,7 @@ enum WireBody {
     Complete(bytes::Bytes),
     /// Chunks the connection's background work feeds in as the handler's body produces them.
     Streamed {
-        chunks: futures_channel::mpsc::Receiver<Result<bytes::Bytes, BodyError>>,
+        chunks: futures_channel::mpsc::Receiver<Result<Frame<bytes::Bytes>, BodyError>>,
         /// The length the body is known to have. When present, the response is framed by
         /// `Content-Length` rather than chunked.
         length: Option<u64>,
@@ -1152,14 +1222,20 @@ impl Body for WireBody {
             } => {
                 let declared = *length;
                 match chunks.poll_next_unpin(cx) {
-                    Poll::Ready(Some(Ok(chunk))) => {
-                        // hyper writes at most the declared length, so content past it never
-                        // reaches the client and must not count towards what was delivered.
-                        *delivered = delivered.saturating_add(chunk.len() as u64);
-                        if let Some(declared) = declared {
-                            *delivered = (*delivered).min(declared);
+                    Poll::Ready(Some(Ok(frame))) => {
+                        match frame.data_ref() {
+                            // hyper writes at most the declared length, so content past it never
+                            // reaches the client and must not count towards what was delivered.
+                            Some(chunk) => {
+                                *delivered = delivered.saturating_add(chunk.len() as u64);
+                                if let Some(declared) = declared {
+                                    *delivered = (*delivered).min(declared);
+                                }
+                            }
+                            // Trailers end the body.
+                            None => self.report(BodySendOutcome::Sent),
                         }
-                        Poll::Ready(Some(Ok(Frame::data(chunk))))
+                        Poll::Ready(Some(Ok(frame)))
                     }
                     Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(e))),
                     Poll::Ready(None) => {
@@ -1234,7 +1310,7 @@ impl Drop for WireBody {
 /// are sent on.
 struct BodyProducer {
     body: OutgoingBody,
-    chunks: futures_channel::mpsc::Sender<Result<bytes::Bytes, BodyError>>,
+    chunks: futures_channel::mpsc::Sender<Result<Frame<bytes::Bytes>, BodyError>>,
     abort: BodyAbort,
     outcome: futures_channel::oneshot::Receiver<BodySendOutcome>,
     /// How long the body has to reach the client.
@@ -1413,7 +1489,7 @@ async fn send_response_body(
 /// dropped it.
 async fn forward_body(
     body: OutgoingBody,
-    chunks: &mut futures_channel::mpsc::Sender<Result<bytes::Bytes, BodyError>>,
+    chunks: &mut futures_channel::mpsc::Sender<Result<Frame<bytes::Bytes>, BodyError>>,
     remaining: &mut platform::http::Remaining,
 ) -> Result<(), String> {
     match body {
@@ -1452,7 +1528,7 @@ async fn forward_body(
 /// Once `loop_done` is set, the stream ends with an error when the channel has nothing ready.
 async fn forward_stream(
     receiver: &mut platform::http::OutgoingBodyReceiver,
-    chunks: &mut futures_channel::mpsc::Sender<Result<bytes::Bytes, BodyError>>,
+    chunks: &mut futures_channel::mpsc::Sender<Result<Frame<bytes::Bytes>, BodyError>>,
     remaining: &mut platform::http::Remaining,
     loop_done: &Cell<bool>,
 ) -> Result<(), String> {
@@ -1468,7 +1544,7 @@ async fn forward_stream(
         let mut chunk = match next {
             Some(Some(Ok(chunk))) => chunk,
             Some(Some(Err(e))) => break e,
-            Some(None) => return Ok(()),
+            Some(None) => return send_trailers(chunks, receiver.trailers(), remaining).await,
             None => {
                 return Err(
                     "the event loop finished while the response body was still open, so \
@@ -1491,7 +1567,7 @@ async fn forward_stream(
 /// Wait until hyper has taken the last chunk sent to `chunks`, so it is written out before the
 /// body fails with `error`, and return the failure's message.
 async fn fail_after_sent_chunks(
-    chunks: &mut futures_channel::mpsc::Sender<Result<bytes::Bytes, BodyError>>,
+    chunks: &mut futures_channel::mpsc::Sender<Result<Frame<bytes::Bytes>, BodyError>>,
     error: &platform::http::Error,
 ) -> String {
     let _ = futures_lite::future::poll_fn(|cx| chunks.poll_ready(cx)).await;
@@ -1505,7 +1581,7 @@ async fn fail_after_sent_chunks(
 /// `Ok(false)` means the declared length was exceeded, so the handler has produced more content
 /// than it declared and nothing further will be sent.
 async fn send_chunk(
-    chunks: &mut futures_channel::mpsc::Sender<Result<bytes::Bytes, BodyError>>,
+    chunks: &mut futures_channel::mpsc::Sender<Result<Frame<bytes::Bytes>, BodyError>>,
     chunk: bytes::Bytes,
     remaining: &mut platform::http::Remaining,
 ) -> Result<bool, String> {
@@ -1515,14 +1591,36 @@ async fn send_chunk(
     if chunk.is_empty() {
         return Ok(true);
     }
+    send_frame(chunks, Frame::data(chunk)).await?;
+    Ok(true)
+}
+
+/// Hand the trailers of a chunked body to hyper, which sends those listed in the response's
+/// `Trailer` header if the client accepts trailers. A body of a declared length has no trailers.
+async fn send_trailers(
+    chunks: &mut futures_channel::mpsc::Sender<Result<Frame<bytes::Bytes>, BodyError>>,
+    trailers: platform::http::Trailers,
+    remaining: &platform::http::Remaining,
+) -> Result<(), String> {
+    if trailers.is_empty() || remaining.is_limited() {
+        return Ok(());
+    }
+    send_frame(chunks, Frame::trailers(wire_trailers(trailers))).await
+}
+
+/// Hand one frame to hyper, waiting for room.
+async fn send_frame(
+    chunks: &mut futures_channel::mpsc::Sender<Result<Frame<bytes::Bytes>, BodyError>>,
+    frame: Frame<bytes::Bytes>,
+) -> Result<(), String> {
     if futures_lite::future::poll_fn(|cx| chunks.poll_ready(cx))
         .await
         .is_err()
-        || chunks.start_send(Ok(chunk)).is_err()
+        || chunks.start_send(Ok(frame)).is_err()
     {
         return Err(
             "the connection was lost while the response body was being written".to_string(),
         );
     }
-    Ok(true)
+    Ok(())
 }

@@ -84,6 +84,9 @@ pub struct ReadableStream {
     /// [`ReadableStream::deferred_demand`]. `None` otherwise.
     pub(crate) piped_to_identity_transform:
         Option<Heap<crate::transform::transform_stream::TransformStreamImpl>>,
+    /// The pending promise returned by [`ReadableStream::closed_promise`]. `None` until its first
+    /// call, and once the stream has closed or errored.
+    pub(crate) closed_promise: Option<Heap<js::promise::Promise>>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -119,16 +122,35 @@ impl ReadableStream {
                 // The WebIDL `object underlyingSource` argument is non-nullable, so `null` (and any
                 // non-object such as a number or string) throws a `TypeError`.
                 if !v.is_object() {
-                    return Err(js::error::throw_type_error(
+                    return Err(js::error::throw_binding_error(
                         scope,
-                        c"ReadableStream constructor: underlyingSource must be an object",
+                        &js::class::constructor_site::<ReadableStreamImpl>(),
+                        js::error::BindingError::InvalidArgument {
+                            index: 0,
+                            value: v,
+                            message:
+                                c"ReadableStream constructor: underlyingSource must be an object",
+                        },
                     ));
                 }
                 v
             }
         };
         let underlying_source_dict =
-            UnderlyingSource::from_jsval_throwing(scope, underlying_source_value, ())?;
+            UnderlyingSource::from_jsval(scope, underlying_source_value, ()).map_err(|error| {
+                match error {
+                    js::conversion::ConversionError::ExnPending => js::error::ExnThrown,
+                    js::conversion::ConversionError::Failure(message) => {
+                        let error = js::error::BindingError::InvalidArgument {
+                            index: 0,
+                            value: underlying_source_value,
+                            message: &message,
+                        };
+                        let site = js::class::constructor_site::<ReadableStreamImpl>();
+                        js::error::throw_binding_error(scope, &site, error)
+                    }
+                }
+            })?;
         // Step 3: Perform ! `InitializeReadableStream`(`this`).
         algorithms::initialize_readable_stream(self);
         // Step 4: If _underlyingSourceDict_["``type``"] is "``bytes``": ...
@@ -326,7 +348,7 @@ impl ReadableStream {
 
     /// <https://streams.spec.whatwg.org/#readablestream-cancel>
     #[method]
-    fn cancel<'r>(
+    pub fn cancel<'r>(
         &self,
         scope: &'r Scope<'_>,
         reason: Option<HandleValue<'r>>,
@@ -334,8 +356,9 @@ impl ReadableStream {
         // Step 1: If ! `IsReadableStreamLocked`(`this`) is true, return `a promise rejected with` a
         //         ``TypeError`` exception.
         if self.is_locked() {
-            return Err(js::error::throw_type_error(
+            return Err(crate::algorithms::throw_invalid_state(
                 scope,
+                "ReadableStream",
                 c"Cannot cancel a stream that already has a reader",
             ));
         }
@@ -374,16 +397,18 @@ impl ReadableStream {
     ) -> Result<ReadableStream<'r>, ExnThrown> {
         // Step 1: If ! `IsReadableStreamLocked`(`this`) is true, throw a ``TypeError`` exception.
         if self.is_locked() {
-            return Err(js::error::throw_type_error(
+            return Err(crate::algorithms::throw_invalid_state(
                 scope,
+                "ReadableStream",
                 c"cannot pipe from a locked ReadableStream",
             ));
         }
         // Step 2: If ! `IsWritableStreamLocked`(_transform_["``writable``"]) is true, throw a
         //         ``TypeError`` exception.
         if crate::writable::algorithms::is_writable_stream_locked(&transform.writable) {
-            return Err(js::error::throw_type_error(
+            return Err(crate::algorithms::throw_invalid_state(
                 scope,
+                "ReadableStream",
                 c"cannot pipe to a locked WritableStream",
             ));
         }
@@ -418,16 +443,18 @@ impl ReadableStream {
         // Step 1: If ! `IsReadableStreamLocked`(`this`) is true, return `a promise rejected with` a
         //         ``TypeError`` exception.
         if self.is_locked() {
-            return Err(js::error::throw_type_error(
+            return Err(crate::algorithms::throw_invalid_state(
                 scope,
+                "ReadableStream",
                 c"cannot pipe from a locked ReadableStream",
             ));
         }
         // Step 2: If ! `IsWritableStreamLocked`(_destination_) is true, return `a promise rejected
         //         with` a ``TypeError`` exception.
         if crate::writable::algorithms::is_writable_stream_locked(&destination) {
-            return Err(js::error::throw_type_error(
+            return Err(crate::algorithms::throw_invalid_state(
                 scope,
+                "ReadableStream",
                 c"cannot pipe to a locked WritableStream",
             ));
         }
@@ -518,6 +545,38 @@ impl ReadableStream {
     /// Whether the stream is still readable: neither closed nor errored.
     pub fn is_readable(&self) -> bool {
         self.data().state == ReadableStreamState::Readable
+    }
+
+    /// Whether the stream is errored.
+    pub fn is_errored(&self) -> bool {
+        self.data().state == ReadableStreamState::Errored
+    }
+
+    /// Returns a promise that is fulfilled with undefined once the stream closes, and rejected with
+    /// its stored error once it errors. The rejection isn't reported as unhandled. Unlike a
+    /// reader's `closed`, the promise doesn't require locking the stream.
+    pub fn closed_promise<'r>(&self, scope: &'r Scope<'_>) -> Result<Promise<'r>, ExnThrown> {
+        let pending = self.data().closed_promise.get(scope);
+        if let Some(promise) = pending {
+            return Ok(promise);
+        }
+        let state = self.data().state;
+        match state {
+            ReadableStreamState::Readable => {
+                let promise = Promise::new_pending(scope)?;
+                self.data_mut().closed_promise.set(promise);
+                Ok(promise)
+            }
+            ReadableStreamState::Closed => {
+                Promise::new_resolved_with_value(scope, HandleValue::undefined())
+            }
+            ReadableStreamState::Errored => {
+                let error = self.data().stored_error.get(scope);
+                let promise = Promise::new_rejected_with_error(scope, error)?;
+                promise.set_settled_is_handled(scope)?;
+                Ok(promise)
+            }
+        }
     }
 
     /// <https://streams.spec.whatwg.org/#readable-stream-cancel>

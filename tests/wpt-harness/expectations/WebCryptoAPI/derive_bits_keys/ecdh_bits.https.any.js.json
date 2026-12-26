@@ -1,0 +1,122 @@
+{
+  "setup - define tests": {
+    "status": "PASS"
+  },
+  "P-521 good parameters": {
+    "status": "PASS"
+  },
+  "P-521 mixed case parameters": {
+    "status": "PASS"
+  },
+  "P-521 short result": {
+    "status": "PASS"
+  },
+  "P-521 non-multiple of 8 bits": {
+    "status": "PASS"
+  },
+  "P-521 missing public curve": {
+    "status": "PASS"
+  },
+  "P-521 public property of algorithm is not a CryptoKey": {
+    "status": "PASS"
+  },
+  "P-521 mismatched curves": {
+    "status": "PASS"
+  },
+  "P-521 public property of algorithm is not an ECDSA public key": {
+    "status": "PASS"
+  },
+  "P-521 no deriveBits usage for base key": {
+    "status": "PASS"
+  },
+  "P-521 base key is not a private key": {
+    "status": "PASS"
+  },
+  "P-521 public property value is a private key": {
+    "status": "PASS"
+  },
+  "P-521 public property value is a secret key": {
+    "status": "PASS"
+  },
+  "P-521 asking for too many bits": {
+    "status": "PASS"
+  },
+  "P-256 good parameters": {
+    "status": "PASS"
+  },
+  "P-256 mixed case parameters": {
+    "status": "PASS"
+  },
+  "P-256 short result": {
+    "status": "PASS"
+  },
+  "P-256 non-multiple of 8 bits": {
+    "status": "PASS"
+  },
+  "P-256 missing public curve": {
+    "status": "PASS"
+  },
+  "P-256 public property of algorithm is not a CryptoKey": {
+    "status": "PASS"
+  },
+  "P-256 mismatched curves": {
+    "status": "PASS"
+  },
+  "P-256 public property of algorithm is not an ECDSA public key": {
+    "status": "PASS"
+  },
+  "P-256 no deriveBits usage for base key": {
+    "status": "PASS"
+  },
+  "P-256 base key is not a private key": {
+    "status": "PASS"
+  },
+  "P-256 public property value is a private key": {
+    "status": "PASS"
+  },
+  "P-256 public property value is a secret key": {
+    "status": "PASS"
+  },
+  "P-256 asking for too many bits": {
+    "status": "PASS"
+  },
+  "P-384 good parameters": {
+    "status": "PASS"
+  },
+  "P-384 mixed case parameters": {
+    "status": "PASS"
+  },
+  "P-384 short result": {
+    "status": "PASS"
+  },
+  "P-384 non-multiple of 8 bits": {
+    "status": "PASS"
+  },
+  "P-384 missing public curve": {
+    "status": "PASS"
+  },
+  "P-384 public property of algorithm is not a CryptoKey": {
+    "status": "PASS"
+  },
+  "P-384 mismatched curves": {
+    "status": "PASS"
+  },
+  "P-384 public property of algorithm is not an ECDSA public key": {
+    "status": "PASS"
+  },
+  "P-384 no deriveBits usage for base key": {
+    "status": "PASS"
+  },
+  "P-384 base key is not a private key": {
+    "status": "PASS"
+  },
+  "P-384 public property value is a private key": {
+    "status": "PASS"
+  },
+  "P-384 public property value is a secret key": {
+    "status": "PASS"
+  },
+  "P-384 asking for too many bits": {
+    "status": "PASS"
+  }
+}

@@ -44,12 +44,20 @@ pub fn register_builtins() {
     // clock catches up. Registered alongside the builtin itself, so the snapshot machinery does not
     // have to know which builtins keep state that cannot cross one.
     runtime::register_resume_fixup(web_globals::performance::reset_time_origin);
+
+    // The certificates that TLS connections trust depend on `NODE_EXTRA_CA_CERTS`.
+    #[cfg(any(not(target_arch = "wasm32"), target_env = "p3"))]
+    {
+        platform::tls::reload_default_certificates();
+        runtime::register_resume_fixup(platform::tls::reload_default_certificates);
+    }
 }
 
 /// Apply CLI options that take effect before the runtime is initialized: the worker location URL
-/// from `--init-location`, and the WPT test globals from `--wpt-mode`. Shared between the native
-/// and wasm32 entry points, and between the CLI and HTTP ones: a WPT run under `--serve` needs
-/// the same globals a command-mode run does.
+/// from `--init-location`, the WPT test globals from `--wpt-mode`, and Node.js compatibility from
+/// `--node-compat`, with the Node.js runtime flags `--allow-node-runtime-flags` accepted. Shared
+/// between the native and wasm32 entry points, and between the CLI and HTTP ones: a WPT run under
+/// `--serve` needs the same globals a command-mode run does.
 pub fn apply_pre_init_config(config: &config::RuntimeConfig) -> Result<(), String> {
     if let Some(location) = config.init_location.as_deref() {
         let url = url::Url::parse(location)
@@ -85,8 +93,8 @@ fn canonicalize_script_path(config: &mut config::RuntimeConfig) {
 /// client terminated succeeds.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run(mut config: config::RuntimeConfig) -> Result<(), String> {
-    apply_pre_init_config(&config)?;
     register_builtins();
+    apply_pre_init_config(&config)?;
     let debug = config.debug.clone();
     if debug.is_some() {
         canonicalize_script_path(&mut config);
@@ -96,7 +104,10 @@ pub fn run(mut config: config::RuntimeConfig) -> Result<(), String> {
     }
     let result = match config.serve {
         Some(port) => serve_native::serve(config, port),
-        None => core_runtime::run(config, drive_event_loop_native),
+        None => {
+            core_runtime::event_loop::set_running_as_command();
+            core_runtime::run(config, drive_event_loop_native)
+        }
     };
     let Some(debug) = debug else {
         return result;
@@ -119,8 +130,8 @@ pub fn run(mut config: config::RuntimeConfig) -> Result<(), String> {
 pub async fn run(
     #[cfg_attr(target_env = "p2", allow(unused_mut))] mut config: config::RuntimeConfig,
 ) -> Result<(), String> {
-    apply_pre_init_config(&config)?;
     register_builtins();
+    apply_pre_init_config(&config)?;
     #[cfg(target_env = "p3")]
     let debug = config.debug.clone();
     #[cfg(target_env = "p3")]
@@ -160,6 +171,7 @@ async fn run_wasm(config: config::RuntimeConfig) -> Result<(), String> {
         );
     }
 
+    core_runtime::event_loop::set_running_as_command();
     let Some((runtime, invocation, evaluation)) = core_runtime::setup(config)? else {
         return Ok(());
     };
@@ -211,10 +223,10 @@ async fn run_wasm(config: config::RuntimeConfig) -> Result<(), String> {
     // abandons the loop.
     el.cancel_pending_futures();
 
-    let settled = evaluation.settled(&scope, "Script evaluation failed");
+    let finished = evaluation.finish(&scope, el);
     drop(evaluation);
     drop(scope);
-    settled
+    finished
 }
 
 /// Drive the event loop on native targets using a tokio current-thread

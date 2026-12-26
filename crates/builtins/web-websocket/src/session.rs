@@ -15,12 +15,13 @@ use std::io::{self, Read, Write};
 
 use tungstenite::handshake::client::{generate_key, ClientHandshake, Request, Response};
 use tungstenite::handshake::{HandshakeError, MidHandshake};
+use tungstenite::http::header::{HeaderName, HeaderValue};
 use tungstenite::protocol::frame::coding::CloseCode;
 use tungstenite::protocol::frame::{CloseFrame, Utf8Bytes};
 use tungstenite::protocol::{WebSocket, WebSocketConfig};
 use tungstenite::{Bytes, Error, Message};
 
-use platform::tls::TlsClient;
+use platform::tls::Session as TlsSession;
 
 /// The largest message and the largest frame a session receives, in bytes.
 pub const MAX_MESSAGE_SIZE: usize = 64 << 20;
@@ -98,7 +99,7 @@ pub enum Event {
 /// The WebSocket protocol of one client connection.
 pub struct Session {
     /// The TLS session of a `wss:` connection.
-    tls: Option<TlsClient>,
+    tls: Option<TlsSession>,
     /// The state of the protocol, which is `None` only while it changes.
     protocol: Option<Protocol>,
     /// Whether a close frame was received.
@@ -117,9 +118,19 @@ pub struct Opening<'a> {
     pub protocols: &'a [String],
     /// `Origin`'s value, if there is one.
     pub origin: Option<String>,
-    /// `Authorization`'s value, if there is one.
-    pub authorization: Option<String>,
+    /// Further headers, as names and values. Those named like one of [`HANDSHAKE_HEADERS`] are
+    /// left out, since the handshake sets its own.
+    pub headers: &'a [(String, String)],
 }
+
+/// The headers whose values every opening handshake sets itself.
+const HANDSHAKE_HEADERS: [&str; 5] = [
+    "Host",
+    "Connection",
+    "Upgrade",
+    "Sec-WebSocket-Version",
+    "Sec-WebSocket-Key",
+];
 
 impl Session {
     /// A session that starts the opening handshake for `opening`, and the TLS handshake first
@@ -133,7 +144,7 @@ impl Session {
                     Some(host) => host.to_string(),
                     None => String::new(),
                 };
-                Some(TlsClient::new(&host).map_err(|error| error.to_string()))
+                Some(TlsSession::connect_to(&host).map_err(|error| error.to_string()))
             }
             _ => None,
         };
@@ -161,8 +172,16 @@ impl Session {
         if let Some(origin) = opening.origin {
             request = request.header("Origin", origin);
         }
-        if let Some(authorization) = opening.authorization {
-            request = request.header("Authorization", authorization);
+        let further = opening.headers.iter().filter(|(name, _)| {
+            !HANDSHAKE_HEADERS
+                .iter()
+                .any(|own| own.eq_ignore_ascii_case(name))
+        });
+        for (name, value) in further {
+            let name = HeaderName::from_bytes(name.as_bytes()).map_err(|e| e.to_string())?;
+            let value = HeaderValue::from_bytes(&platform::http::isomorphic_encode(value))
+                .map_err(|e| e.to_string())?;
+            request = request.header(name, value);
         }
         let request = request.body(()).map_err(|error| error.to_string())?;
         let config = WebSocketConfig::default()

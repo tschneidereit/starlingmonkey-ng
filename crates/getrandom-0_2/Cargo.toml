@@ -1,0 +1,25 @@
+[package]
+name = "getrandom"
+# Newer than any 0.2 release, so that Cargo prefers it.
+version = "0.2.999"
+description = "getrandom 0.2's API over the runtime's random source"
+repository.workspace = true
+license.workspace = true
+authors.workspace = true
+edition.workspace = true
+publish = false
+
+[lib]
+test = false
+doctest = false
+
+[features]
+# Features of getrandom 0.2 that its dependents enable. They have no effect.
+js = []
+std = []
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+getrandom_os = { package = "getrandom", version = "0.4" }
+
+[lints]
+workspace = true

@@ -48,6 +48,7 @@ JavaScript application and a WIT world.
 - [Extending with Custom Builtins](#extending-with-custom-builtins)
   - [`#[jsclass]` / `#[jsmethods]`](#jsclass--jsmethods)
   - [`#[jsmodule]`](#jsmodule)
+  - [`#[jsfunction_class]`](#jsfunction_class)
   - [`#[jsglobals]`](#jsglobals)
   - [`#[jsnamespace]` / `#[webidl_namespace]`](#jsnamespace--webidl_namespace)
   - [`#[webidl_interface]`](#webidl_interface)
@@ -399,21 +400,49 @@ Builtins are tested against the
 [Web Platform Tests](https://github.com/web-platform-tests/wpt) suite running
 on both native and wasm targets.
 
+### Node.js compatibility
+
+With `--node-compat` (or `starling-componentize --node-compat`), scripts can use
+Node.js builtin modules and CommonJS:
+
+```bash
+starlingmonkey --node-compat app.mjs
+```
+
+```js
+import path from "node:path";
+import { createRequire } from "node:module";
+const require = createRequire(import.meta.url);
+const { version } = require("./package.json");
+console.log(process.platform, path.join("a", "b"), version);
+```
+
+Every Node.js builtin module can be imported or `require`d, and the parts that aren't
+implemented throw `ERR_METHOD_NOT_IMPLEMENTED` when used.
+[docs/node-compat.md](docs/node-compat.md) describes what is implemented and how it differs from
+Node.js.
+
 ---
 
 ## CLI Reference
 
 ```
-starlingmonkey [OPTIONS] [SCRIPT_PATH]
+starlingmonkey [OPTIONS] [SCRIPT_PATH] [SCRIPT_ARGS]...
 
 Arguments:
   [SCRIPT_PATH]     Path to the entry JS/MJS file (default: ./index.js)
+  [SCRIPT_ARGS]...  Arguments for the script, in `process.argv` with `--node-compat`
 
 Options:
   -e, --eval <SCRIPT>                  Evaluate inline script instead of a file
+  -p, --print [<SCRIPT>]               As -e, and with --node-compat print the result at exit. Without a script, print the result of the -e script
   -i, --initializer-script <PATH>      Run an init script (classic, synchronous) before the content script
       --async-stacks                   Show async parent frames in Error.stack (always on under a debugger)
       --legacy-script                  Run as a classic script instead of an ES module
+      --node-compat                    Enable Node.js compatibility (node: modules, process, CommonJS)
+      --allow-node-runtime-flags       Accept Node.js runtime flags, such as --expose-gc, before the script path
+      --allow-blocking-host-io         Let synchronous APIs block on host I/O while serving requests
+      --node-http-listen               With --node-compat, let http.Server.listen() accept connections itself
       --wpt-mode                       Enable WPT (Web Platform Tests) mode
       --web-security-restrictions[=<BOOL>]  Enforce the browser-security Fetch constraints and coarsen performance.now() and Event.timeStamp (default: only with --wpt-mode)
       --init-location <URL>            Override the location URL for initialization
@@ -421,8 +450,9 @@ Options:
       --serve-isolated                 Handle each served request in its own global
       --dispatch-timeout <SECONDS>     Give up on a request whose respondWith hasn't settled
       --response-body-timeout <SECONDS>  Truncate a response body not fully sent by then
-      --waituntil-timeout <SECONDS>    Stop driving a served request's leftover waitUntil work
+      --waituntil-timeout <SECONDS>    Stop driving the work left after a served request's response, such as waitUntil promises
       --end-to-end-timeout <SECONDS>   Wall-clock ceiling over all of a request's phases together
+      --timers-timeout <SECONDS>       Wasm only: how long only timers of a request keep an instance alive with --node-compat (default 0.2)
       --max-connection-buffer-size <BYTES>  Bytes read from a connection at once (default 408KiB, minimum 8KiB)
       --max-request-headers <COUNT>    Cap the number of header fields (default 128)
       --max-request-body-bytes <BYTES> Cap a request body (default 512MiB)
@@ -430,6 +460,7 @@ Options:
       --max-connections <COUNT>        Serve at most this many connections at once (default 1024)
       --request-read-timeout <SECONDS> Give up on a client that stopped sending (default 30)
       --keepalive-timeout <SECONDS>    Close an idle kept-alive connection (default 30)
+      --recursion-limit <DEPTH>        Wasm only: the recursion depth at which a stack overflow is thrown (default 350, minimum 2)
   -v, --verbose                        No effect
   -d, --debug <TRANSPORT>              Debug over the Debug Adapter Protocol (`stdio`, `listen:[<addr>:]<port>[,wait]`, `connect:<host>:<port>[,timeout=<ms>]`)
       --strip-path-prefix <PREFIX>     No effect
@@ -441,7 +472,7 @@ fractional seconds, and `0` means no limit. Without a value, `--dispatch-timeout
 `--response-body-timeout` and `--waituntil-timeout` have no limit, or 120 seconds under
 `--wpt-mode`. A phase timeout longer than `--end-to-end-timeout` is rejected. The `--max-…`
 limits, `--request-read-timeout`, `--keepalive-timeout` and `--serve-isolated` exist in native
-builds only.
+builds only, and `--recursion-limit` and `--timers-timeout` in wasm builds only.
 
 **Module mode** (default) — strict mode, `import`/`export` supported, `this`
 is `undefined` at the top level.
@@ -453,19 +484,23 @@ is `undefined` at the top level.
 and `console.warn` and `console.error` print to stderr with a `Warn:` or `Error:`
 prefix. An exception a timer or other task throws is reported on stderr as
 `Uncaught` with its message and stack, and a promise rejected with no handler as
-`Uncaught (in promise)` with the reason's.
+`Uncaught (in promise)` with the reason's. With `--node-compat`, the prefixes are left out, and
+[`docs/node-compat.md`](docs/node-compat.md#nodeprocess-and-process) describes how uncaught
+exceptions and rejections are reported.
 
 **Exit status** — `0` when the script and all the work it scheduled complete,
 including when a promise rejected with no handler. `1` when the script throws,
 its top-level `await` rejects or never settles, or an initializer, the event loop
 or the runtime fails, with the error printed to stderr. `2` for invalid
-command-line arguments.
+command-line arguments. With `--node-compat`, a promise rejected with no handler
+also exits with `1`, a top-level `await` that never settles exits with `13`, and
+`process.exit()` and `process.exitCode` set the status.
 
 **Serving** — requests wait until the script finished evaluating and has a `fetch` listener. A
 listener can be added late, such as by an `async` function that the top level doesn't await: the
 work left by the top level runs until there is one, or until only intervals are left. A script
-served with `--serve` or under `wasmtime serve` that throws, or whose top-level `await` rejects,
-fails startup. The native server exits with
+served with `--serve` or under `wasmtime serve` that throws,
+or whose top-level `await` rejects, fails startup. The native server exits with
 status 1 once that happens, which for a top-level `await` can be after it began
 listening. A wasm instance logs the error once and answers every request with a
 500. With `--serve-isolated`, the script is evaluated for each request, and a
@@ -530,6 +565,10 @@ after the subcommand:
 | `--deterministic-insecure-random-seed <SEED>` | Leave out `wasi:random/insecure-seed` ([Disabling WASI features](#disabling-wasi-features)). |
 | `--no-cache` | Keep the compiled component out of wasmtime's compilation cache, which otherwise speeds up componentizing the same world again. |
 | `--debug` | Build a component that can be debugged ([Debuggable components](#debuggable-components)). |
+| `--node-compat` | Enable [Node.js compatibility](#nodejs-compatibility). Needs a runtime built for WASIp3. |
+| `--allow-blocking-host-io` | Let synchronous APIs such as `fs.readFileSync` block while the component serves requests. Needs a runtime built for WASIp3. |
+| `--init-env <NAME=VALUE>` | Set an environment variable while the application's top level runs. Repeatable. The component's instances get their host's environment instead. |
+| `--init-dir <HOST::GUEST>` | Give the application's top level read-write access to the host directory `HOST` at the path `GUEST`. Repeatable. Files written there stay in `HOST`. The component's instances get the directories their host grants instead. |
 
 `-w`, `--export-cli` or `--export-http` is required. A directory passed to `-w` brings the packages
 in its `deps` directory along. Repeated `-w`s are read in order, so a package comes after the
@@ -673,9 +712,9 @@ it fails with `--disable filesystem`.
 
 Work the top level leaves behind when it finishes, such as an `async` function it called without
 awaiting it, runs until only timers are left. The snapshot holds the timers. An application that
-handles requests with a `fetch` listener can add it during that time, and timeouts run too until it
-has. Componentization fails if other work is still pending after 10 seconds, or can't finish,
-listing each piece of work with the stack that created it:
+handles requests with a `fetch` listener or a Node.js server can add it during that time, and
+timeouts run too until it has. Componentization fails if other work is still pending after 10
+seconds, or can't finish, listing each piece of work with the stack that created it:
 
 ```text
 Error: the application's top level finished evaluating with asynchronous work still pending, [...]
@@ -1278,7 +1317,8 @@ mod math_utils {
 math_utils::register(&scope);
 ```
 
-Exported functions are renamed to camelCase; constants keep their declared name.
+Exported functions are renamed to camelCase, or to the name given with
+`#[function(name = "fileURLToPath")]`. Constants keep their declared name.
 The import specifier is the `mod` name camelCased, so `mod math_utils` is
 imported as `"mathUtils"`:
 
@@ -1287,6 +1327,68 @@ import { PI, add, safeDivide } from "mathUtils";
 ```
 
 Override the import specifier: `#[jsmodule(name = "my-math")]`
+
+`pub use SomeClass;` exports a class's constructor, of a `#[jsclass]` or a
+`#[jsfunction_class]`, without installing it on the global object. A module can
+also have a `default` export:
+
+- `#[jsmodule(default_namespace)]`: an object holding every named export, the
+  shape of a Node.js builtin module's `module.exports`. `self_export = "name"`
+  adds a named export `name` holding that object.
+- `#[jsmodule(default = "Name")]`: the named export `Name`, with every named
+  export set as a property on it. `mirror = "a, b"` adds named exports holding
+  its properties `a` and `b`.
+
+### `#[jsfunction_class]`
+
+Define a Node.js builtin class: a constructor function whose prototype methods
+work on any object, the shape of Node.js classes that ES5-style code calls
+without `new` and subclasses with `util.inherits`. With `state = "Type"`, an
+instance's Rust state is the private data of an instance of the
+`#[jsclass(hidden)]` `Type`, which methods reach with the generated `state_of`:
+
+```rust
+#[jsclass(hidden)]
+struct CounterState {
+    count: i32,
+}
+
+#[jsmethods]
+impl CounterState {}
+
+#[jsfunction_class(name = "Counter", state = "CounterState")]
+pub mod counter {
+    use super::*;
+
+    // `new Counter(start)` and `Counter.call(obj, start)` both initialize `this`, whose state
+    // starts out as the default.
+    #[constructor]
+    pub fn init(scope: &Scope<'_>, this: Object<'_>, start: i32) -> Result<(), ExnThrown> {
+        state_of(scope, this)?.data_mut().count = start;
+        Ok(())
+    }
+
+    // A prototype method. `this` is the receiver.
+    pub fn increment(scope: &Scope<'_>, this: Object<'_>) -> Result<(), ExnThrown> {
+        state_of(scope, this)?.data_mut().count += 1;
+        Ok(())
+    }
+
+    #[static_method]
+    pub fn describe() -> String {
+        "a counter".into()
+    }
+}
+
+// At global setup:
+CounterState::add_to_global(&scope, global);
+counter::register(&scope)?;
+```
+
+The macro's documentation describes its options: `class_syntax` and
+`self_construct` for the classes Node.js defines with `class` or that construct
+themselves when called without `new`, `extends` for another
+`#[jsfunction_class]`, and `#[setup]` for further members.
 
 ### `#[jsglobals]`
 
@@ -1592,9 +1694,10 @@ and dead-code eliminated. `just build-runtime-debug` builds it with `debugmozjs`
 does, and defaults to `p3`. `RUNTIME_TARGET=p2` builds the runtime for WASIp2 hosts.
 
 The component runs scripts under `wasmtime run`, serves under `wasmtime serve`, and is the runtime
-`starling-componentize` links against. `just test-runtime` builds the debug component and runs two
-scripts with it under wasmtime: a hello-world that logs before and after a timer, and a top level
-that rejects after a timer, which must fail the run.
+`starling-componentize` links against. `just test-runtime` builds the debug component and runs
+scripts with it under wasmtime: a hello-world that logs before and after a timer, a top level
+that rejects after a timer, which must fail the run, and, for WASIp3, the Node.js compatibility
+scripts for `fs`, `net`, `dns` and `process.stdin`.
 
 Running a script calls no `run` export: the script's top level and the event loop it starts are
 the whole program. A main module's `run` export is called only in an instance pre-initialized with

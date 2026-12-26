@@ -13,6 +13,7 @@ use core_runtime::runtime::{clear_global_initializers, register_global_initializ
 use core_runtime::test_util::{eval_and_read_out, eval_out_with_setup};
 use js::conversion::FromJSVal;
 use web_streams::readable::{ReadableByteStreamController, ReadableStream};
+use web_streams::writable::WritableStream;
 
 fn add_globals() {
     clear_global_initializers();
@@ -590,4 +591,85 @@ fn enqueue_bytes_hands_its_buffer_to_the_reader() {
         .expect("reading the chunk");
     let chunk = js::Uint8Array::from_jsval(&scope, chunk, ()).expect("a Uint8Array");
     assert_eq!(chunk.with_slice(|bytes| bytes.as_ptr() as usize), address);
+}
+
+/// `closed_promise` settles when the stream closes or errors, whether it is called before or after
+/// that. It doesn't lock the stream.
+#[test]
+fn closed_promise_settles_with_the_stream() {
+    add_globals();
+    let rt = Runtime::init(&RuntimeConfig::default()).expect("runtime init");
+    let scope = rt.default_global();
+    js::compile::evaluate_with_filename(
+        &scope,
+        r#"
+        const controllers = {};
+        const start = (name) => ({ start(c) { controllers[name] = c; } });
+        globalThis.streams = {
+            closing: new ReadableStream(start("closing")),
+            erroring: new ReadableStream({ type: "bytes", ...start("erroring") }),
+            closed: ReadableStream.from([]),
+            errored: new ReadableStream({ start(c) { c.error("before"); } }),
+            sinkClosing: new WritableStream(),
+            sinkAborting: new WritableStream(),
+            sinkErrored: new WritableStream({ start(c) { c.error("before"); } }),
+        };
+        globalThis.controllers = controllers;
+        streams.closed.cancel();
+        "#,
+        "test.js",
+        1,
+    )
+    .expect("creating the streams");
+    // Lets the last stream's start algorithm finish, after which it is errored.
+    js::jobs::run_jobs(&scope);
+
+    let streams = scope
+        .global()
+        .get_property(&scope, c"streams")
+        .expect("streams");
+    let streams = js::Object::from_jsval(&scope, streams, ()).expect("an object");
+    let promises = js::Object::new_plain(&scope).expect("an object for the promises");
+    for name in [c"closing", c"erroring", c"closed", c"errored"] {
+        let stream = streams.get_property(&scope, name).expect("a stream");
+        let stream = ReadableStream::from_jsval(&scope, stream, ()).expect("a ReadableStream");
+        let promise = stream.closed_promise(&scope).expect("a promise");
+        promises
+            .set_property(&scope, name, promise)
+            .expect("exposing the promise");
+    }
+    for name in [c"sinkClosing", c"sinkAborting", c"sinkErrored"] {
+        let stream = streams.get_property(&scope, name).expect("a stream");
+        let stream = WritableStream::from_jsval(&scope, stream, ()).expect("a WritableStream");
+        let promise = stream.closed_promise(&scope).expect("a promise");
+        promises
+            .set_property(&scope, name, promise)
+            .expect("exposing the promise");
+    }
+    scope
+        .global()
+        .set_property(&scope, c"promises", promises)
+        .expect("exposing the promises");
+
+    let out = eval_and_read_out(
+        &scope,
+        r#"
+        const results = {};
+        for (const [name, promise] of Object.entries(promises)) {
+            results[name] = "pending";
+            promise.then((v) => { results[name] = `closed ${v}`; }, (e) => { results[name] = `errored ${e}`; });
+        }
+        const locked = Object.values(streams).some((stream) => stream.locked);
+        controllers.closing.close();
+        controllers.erroring.error("later");
+        streams.sinkClosing.close();
+        streams.sinkAborting.abort("aborted");
+        globalThis.__out = { toString: () => `${locked} ` + Object.values(results).join(", ") };
+        "#,
+    );
+    assert_eq!(
+        out,
+        "false closed undefined, errored later, closed undefined, errored before, \
+         closed undefined, errored aborted, errored before"
+    );
 }

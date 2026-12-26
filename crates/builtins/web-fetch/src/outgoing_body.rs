@@ -19,10 +19,11 @@ use std::future::Future;
 
 use js::conversion::FromJSVal;
 use js::error::ExnThrown;
+use js::gc::handle::RootedHeap;
 use js::gc::scope::Scope;
 use js::prelude::HandleValue;
 use js::promise::PromiseFuture;
-use js::{Promise, Uint8Array};
+use js::{Object, Promise, Uint8Array};
 use platform::http::{BodySender, IncomingBody, OutgoingBody};
 use web_streams::readable::default_reader::DefaultReader;
 use web_streams::readable::native_byte_source::take_untouched_reader;
@@ -33,8 +34,10 @@ use web_streams::readable::native_read::acquire_native_reader;
 use web_streams::readable::readable_stream::ReadableStream;
 
 use crate::algorithms;
+use crate::behavior::RequestEvent;
 use crate::body_mixin::BodyMixin;
 use crate::content_coding::DecodingReader;
+use crate::observe::{report, ReceivedBody};
 
 /// Counts of how outgoing bodies reached the transport, for tests.
 ///
@@ -100,13 +103,15 @@ pub mod paths_taken {
 /// The body to send on the wire for a host-backed owner.
 ///
 /// With `start_reading` false a `ReadableStream` body is canceled instead of being read, which
-/// would call its underlying source's `pull()` method.
+/// would call its underlying source's `pull()` method. `observer` gets a [`RequestEvent::BodySent`]
+/// once a stream that is pumped was read to its end.
 pub(crate) fn consume_outgoing_body(
     scope: &Scope<'_>,
     object: &impl BodyMixin,
     start_reading: bool,
+    observer: Option<Object<'_>>,
 ) -> OutgoingBody {
-    let body = outgoing_body_inner(scope, object, start_reading);
+    let body = outgoing_body_inner(scope, object, start_reading, observer);
     paths_taken::note(&body);
     body
 }
@@ -115,6 +120,7 @@ fn outgoing_body_inner(
     scope: &Scope<'_>,
     object: &impl BodyMixin,
     start_reading: bool,
+    observer: Option<Object<'_>>,
 ) -> OutgoingBody {
     if let Some(bytes) = object.take_byte_source() {
         return OutgoingBody::Bytes(bytes);
@@ -122,12 +128,12 @@ fn outgoing_body_inner(
     if let Some(host_body) = object.take_host_body() {
         // The header list of a `Response` received by `fetch` is immutable, so it still describes
         // the encoded bytes.
-        return OutgoingBody::Host(host_body.body);
+        return host_body.body.into_outgoing();
     }
     match object.body_stream(scope) {
         Some(stream) => {
             let reader = object.take_send_reader(scope);
-            outgoing_body_from_stream(scope, object, stream, reader, start_reading)
+            outgoing_body_from_stream(scope, object, stream, reader, start_reading, observer)
         }
         None => OutgoingBody::Bytes(bytes::Bytes::new()),
     }
@@ -138,10 +144,9 @@ fn outgoing_body_inner(
 ///
 /// A host body that has never been read is handed straight through. If it has
 /// content codings, that requires the headers of `object` to declare the same
-/// ones, since the bytes are sent encoded. Anything else is pumped through a
-/// `DefaultReader`, or cancelled unsent if `start_reading` is false. The pump
-/// reads through `reader` when the caller already locked the stream with one,
-/// and acquires its own otherwise.
+/// ones, since the bytes are sent encoded. Anything else is pumped through a `DefaultReader`, or cancelled unsent if
+/// `start_reading` is false. The pump reads through `reader` when the caller
+/// already locked the stream with one, and acquires its own otherwise.
 ///
 /// By this point the request/response is committed to being sent, so a failure
 /// to start reading cannot be thrown to the caller. It becomes a body that
@@ -152,6 +157,7 @@ fn outgoing_body_from_stream(
     stream: ReadableStream<'_>,
     reader: Option<DefaultReader<'_>>,
     start_reading: bool,
+    observer: Option<Object<'_>>,
 ) -> OutgoingBody {
     // The shortcut refuses once the body has actually been read from: a chunk may sit in a
     // buffer the shortcut cannot see (a transform's queue), and bypassing the stream would
@@ -159,14 +165,16 @@ fn outgoing_body_from_stream(
     // _asked_ for a chunk does not count: that pull is deferred without touching the host body
     // (see `NativeByteSource`). Taking the host body leaves the stream locked and disturbed, as
     // the pump would: author code can no longer read it and `bodyUsed` reports true.
-    let host_body = take_untouched_reader::<IncomingBody>(scope, &stream, |_| true).or_else(|| {
-        take_untouched_reader(scope, &stream, |reader: &DecodingReader| {
-            reader.has_codings(&algorithms::content_codings(scope, object))
-        })
-        .map(DecodingReader::into_encoded)
-    });
+    let host_body = take_untouched_reader::<IncomingBody>(scope, &stream, |_| true)
+        .map(ReceivedBody::Host)
+        .or_else(|| {
+            take_untouched_reader(scope, &stream, |reader: &DecodingReader| {
+                reader.has_codings(&algorithms::content_codings(scope, object))
+            })
+            .map(DecodingReader::into_encoded)
+        });
     match host_body {
-        Some(host_body) => OutgoingBody::Host(host_body),
+        Some(host_body) => host_body.into_outgoing(),
         // Cancelled rather than left alone: nothing will read this stream now, and cancelling is
         // what makes it release whatever it draws from — an upstream response feeding a transform,
         // say. It runs the handler's `cancel()`, not its `pull()`, so no content is produced.
@@ -177,7 +185,7 @@ fn outgoing_body_from_stream(
             let _ = promise.set_any_is_handled(scope);
             OutgoingBody::Consumed
         }
-        None => pump_body_from_stream(scope, stream, reader).unwrap_or_else(|_| {
+        None => pump_body_from_stream(scope, stream, reader, observer).unwrap_or_else(|_| {
             // The pump could not be started, so the exception it left pending has no caller to
             // propagate to. Clear it rather than leaving it to surface at an unrelated point,
             // and let the failing body carry the failure instead.
@@ -193,13 +201,18 @@ fn pump_body_from_stream(
     scope: &Scope<'_>,
     stream: ReadableStream<'_>,
     reader: Option<DefaultReader<'_>>,
+    observer: Option<Object<'_>>,
 ) -> Result<OutgoingBody, ExnThrown> {
     let (sender, body) = platform::http::body_channel();
     let reader = match reader {
         Some(reader) => reader,
         None => acquire_native_reader(scope, &stream)?,
     };
-    let pump = NativePump::create(scope, reader, BodySink(sender), BodyBatch::default())?;
+    let sink = BodySink {
+        sender,
+        observer: observer.map(RootedHeap::new),
+    };
+    let pump = NativePump::create(scope, reader, sink, BodyBatch::default())?;
     pump.start(scope);
     Ok(body)
 }
@@ -236,13 +249,17 @@ impl PumpBatch for BodyBatch {
 
 /// The write end of the channel from which the platform transport reads the body. A batch that the
 /// channel doesn't accept right away waits for capacity, so the pump never outruns the peer.
-struct BodySink(BodySender);
+struct BodySink {
+    sender: BodySender,
+    /// The observer of the request the body is sent with, if it has one.
+    observer: Option<RootedHeap<js::object::Object>>,
+}
 
 impl PumpSink for BodySink {
     type Batch = BodyBatch;
 
     fn try_write(&mut self, batch: BodyBatch) -> Result<(), BodyBatch> {
-        self.0.try_send_chunk(batch.0).map_err(BodyBatch)
+        self.sender.try_send_chunk(batch.0).map_err(BodyBatch)
     }
 
     fn write(mut self, batch: BodyBatch) -> impl Future<Output = Option<Self>> + 'static {
@@ -250,7 +267,7 @@ impl PumpSink for BodySink {
         let interest =
             core_runtime::event_loop::with_active_event_loop(|el| el.acquire_interest_handle());
         async move {
-            let accepted = self.0.send_chunk(batch.0).await;
+            let accepted = self.sender.send_chunk(batch.0).await;
             drop(interest);
             accepted.then_some(self)
         }
@@ -261,10 +278,21 @@ impl PumpSink for BodySink {
     }
 
     /// End the body. A failed pump aborts it with the failure's message, which fails the send.
-    /// Otherwise, dropping the sender closes the channel.
+    /// Otherwise, dropping the sender closes the channel. If the stream closed, that is reported to
+    /// the observer.
     fn finish(self, scope: &Scope<'_>, end: &PumpEnd) {
-        if let PumpEnd::Failed(message) = end {
-            spawn_send_error(scope, self.0, message.clone());
+        match end {
+            PumpEnd::Closed => {
+                drop(self.sender);
+                let Some(observer) = self.observer else {
+                    return;
+                };
+                if report(scope, observer.get(scope), RequestEvent::BodySent).is_err() {
+                    js::exception::report_and_clear(scope, "observing a request body");
+                }
+            }
+            PumpEnd::Failed(message) => spawn_send_error(scope, self.sender, message.clone()),
+            PumpEnd::Stopped(_) => {}
         }
     }
 }

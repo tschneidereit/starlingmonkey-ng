@@ -202,6 +202,57 @@ fn close_while_connecting_fails_the_connection() {
     assert_eq!(out, "state:2|error:Event|close:1006::false:3");
 }
 
+/// With Node.js's options, the opening handshake sends the `headers` option's headers, except
+/// those the handshake sets itself, whose own values are sent instead.
+#[test]
+#[allow(clippy::result_large_err)] // tungstenite's handshake callback returns its error response.
+fn sends_further_headers_but_not_the_handshake_headers() {
+    let (sender, received) = std::sync::mpsc::channel();
+    let url = start_server(move |stream| {
+        let record = |request: &tungstenite::handshake::server::Request, response| {
+            let headers: Vec<String> = request
+                .headers()
+                .iter()
+                .map(|(name, value)| format!("{name}={}", value.to_str().unwrap()))
+                .collect();
+            sender.send(headers).unwrap();
+            Ok(response)
+        };
+        let mut socket = tungstenite::accept_hdr(stream, record).unwrap();
+        while socket.read().is_ok() {}
+    });
+    web_websocket::set_node_compat(true);
+    let out = run_and_get_out(&format!(
+        r#"
+        globalThis.__out = "";
+        const ws = new WebSocket("{url}", {{ headers: {{
+            Host: "example.com", Connection: "keep-alive", Upgrade: "h2c",
+            "Sec-WebSocket-Version": "8", "Sec-WebSocket-Key": "abc", "X-Custom": "y",
+        }} }});
+        ws.onopen = () => {{ globalThis.__out = "open"; ws.close(); }};
+        "#
+    ));
+    assert_eq!(out, "open");
+    let headers = received.recv().unwrap();
+    let host = url
+        .trim_start_matches("ws://")
+        .trim_end_matches("/path")
+        .to_string();
+    let value = |name: &str| -> Vec<&str> {
+        headers
+            .iter()
+            .filter_map(|header| header.strip_prefix(&format!("{name}=")))
+            .collect()
+    };
+    assert_eq!(value("host"), [host.as_str()]);
+    assert_eq!(value("connection"), ["Upgrade"]);
+    assert_eq!(value("upgrade"), ["websocket"]);
+    assert_eq!(value("sec-websocket-version"), ["13"]);
+    assert_eq!(value("sec-websocket-key").len(), 1);
+    assert_ne!(value("sec-websocket-key"), ["abc"]);
+    assert_eq!(value("x-custom"), ["y"]);
+}
+
 /// Frames that arrive after the server's close frame are ignored, whatever they are.
 #[test]
 fn ignores_frames_after_the_close_frame() {
@@ -269,21 +320,31 @@ fn a_failed_connection_drops_unsent_data() {
         .expect("the event loop ends before the server closes the connection");
 }
 
-/// The opening handshake sends the percent-decoded credentials in the URL as basic authentication.
+/// The values of the `headers` option are sent as one byte per code unit, and its `Authorization`
+/// header is sent instead of the credentials in the URL.
 #[test]
-fn sends_the_credentials_in_the_url() {
+fn further_headers_are_byte_strings_and_replace_the_url_credentials() {
     let (sender, received) = std::sync::mpsc::channel();
     let url = start_server(move |mut stream| {
         sender.send(read_head(&mut stream)).unwrap();
     });
-    let url = url.replace("ws://", "ws://us%65r:password@");
-    let out = run_and_get_out(&recording_script(&url, ""));
-    assert_eq!(out, "error:Event|close:1006::false:3");
-    let head = received.recv().unwrap();
-    let authorization: Vec<&str> = head
-        .lines()
-        .filter(|line| line.to_ascii_lowercase().starts_with("authorization:"))
-        .filter_map(|line| line.split_whitespace().last())
+    let url = url.replace("ws://", "ws://user:password@");
+    web_websocket::set_node_compat(true);
+    let out = run_and_get_out(&format!(
+        r#"
+        globalThis.__out = "";
+        const headers = {{ "X-Latin": "caf\u00e9", authorization: "Bearer t" }};
+        const ws = new WebSocket("{url}", {{ headers }});
+        ws.onclose = (e) => {{ globalThis.__out = String(e.code); }};
+        "#
+    ));
+    assert_eq!(out, "1006");
+    let head = received.recv().unwrap().to_ascii_lowercase();
+    let lines: Vec<&str> = head.lines().collect();
+    assert!(lines.contains(&"x-latin: caf\u{e9}"), "{head}");
+    let authorization: Vec<&&str> = lines
+        .iter()
+        .filter(|line| line.starts_with("authorization:"))
         .collect();
-    assert_eq!(authorization, ["dXNlcjpwYXNzd29yZA=="]);
+    assert_eq!(authorization, [&"authorization: bearer t"]);
 }

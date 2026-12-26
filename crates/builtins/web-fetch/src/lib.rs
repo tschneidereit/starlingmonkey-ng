@@ -2,6 +2,7 @@
 
 pub mod abort;
 pub mod algorithms;
+pub mod behavior;
 pub mod body_mixin;
 pub mod body_proxy;
 pub mod byte_string;
@@ -12,6 +13,7 @@ pub mod globals;
 pub mod headers;
 pub mod incoming_body;
 mod multipart;
+mod observe;
 pub mod outgoing_body;
 pub mod request;
 pub mod response;

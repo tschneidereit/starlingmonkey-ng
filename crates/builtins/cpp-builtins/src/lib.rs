@@ -10,6 +10,8 @@ unsafe extern "C" {
     fn starling_set_console_sink(
         sink: unsafe extern "C" fn(*mut JSContext, u8, *const u8, usize) -> bool,
     );
+    fn starling_set_console_level_prefixes(enabled: bool);
+    fn starling_console_level_prefixes() -> bool;
 }
 
 /// The level of a console message.
@@ -74,6 +76,20 @@ unsafe extern "C" fn forward_to_sink(
     };
     sink(cx, level, &String::from_utf8_lossy(bytes));
     true
+}
+
+/// Set whether `console.warn` and `console.error` messages printed to stderr start with `Warn: `
+/// and `Error: `, which they do unless this turns it off. Messages a sink receives have no prefix
+/// either way. The setting is process-wide.
+pub fn set_console_level_prefixes(enabled: bool) {
+    // SAFETY: the C++ side only stores the flag.
+    unsafe { starling_set_console_level_prefixes(enabled) }
+}
+
+/// Whether messages printed to stderr start with their level (see [`set_console_level_prefixes`]).
+pub fn console_level_prefixes() -> bool {
+    // SAFETY: the C++ side only reads the flag.
+    unsafe { starling_console_level_prefixes() }
 }
 
 /// Install all C++ builtins on the given global object.

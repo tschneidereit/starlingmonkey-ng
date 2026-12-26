@@ -21,7 +21,7 @@ use std::pin::Pin;
 
 use core_runtime::{jsclass, jsmethods};
 use js::conversion::FromJSVal;
-use js::error::{ExnThrown, ThrowException, TypeError};
+use js::error::ExnThrown;
 use js::function::{cast_payload, CallbackArgs};
 use js::gc::handle::{Heap, OptionHeapExt, RootedHeap};
 use js::gc::scope::Scope;
@@ -40,63 +40,87 @@ use crate::AlgorithmArg;
 const READ_BYTES: usize = 64 * 1024;
 
 /// The result of [`ByteReader::read`].
-pub enum ByteRead<R> {
+pub enum ByteRead<R: ByteReader> {
     /// The reader, and the bytes read, which are never empty.
     Bytes(R, Vec<u8>),
     /// The reader has no more bytes.
     End,
-    /// The read failed. The stream is errored with a `TypeError` with this message.
-    Failed(String),
+    /// The read failed, which errors the stream.
+    Failed(R::Error),
 }
 
 /// A native source of bytes for [`NativeByteSource`]. The source doesn't trace its reader, so a
 /// reader must not hold GC things.
 pub trait ByteReader: Sized + 'static {
+    /// Why a read failed.
+    type Error: 'static;
+
     /// Read the next bytes. `buf` is empty, and has capacity for the number of bytes wanted. The
     /// bytes read can be in `buf` or in another allocation, and can be more than wanted.
     fn read(self, buf: Vec<u8>) -> impl Future<Output = ByteRead<Self>> + 'static;
 }
 
 impl ByteReader for platform::http::IncomingBody {
+    type Error = platform::http::Error;
+
     async fn read(mut self, buf: Vec<u8>) -> ByteRead<Self> {
         match self.read_into(buf).await {
             Ok(Some(bytes)) => ByteRead::Bytes(self, bytes),
             Ok(None) => ByteRead::End,
-            Err(error) => ByteRead::Failed(format!("the body could not be read: {error}")),
+            Err(error) => ByteRead::Failed(error),
         }
     }
 }
 
-/// A [`ByteReader`] with its type erased.
+/// A [`ByteReader`], and the function that throws the error with which the stream is errored if a
+/// read fails.
+struct Reader<R: ByteReader> {
+    reader: R,
+    throw: fn(&Scope<'_>, R::Error) -> ExnThrown,
+}
+
+/// The result of [`ErasedReader::read`]: a [`ByteRead`] whose error is a function that throws it.
+enum ErasedByteRead {
+    Bytes(Box<dyn ErasedReader>, Vec<u8>),
+    End,
+    Failed(Box<dyn FnOnce(&Scope<'_>) -> ExnThrown>),
+}
+
+/// A [`Reader`] with the type of its [`ByteReader`] erased.
 trait ErasedReader {
     fn read(self: Box<Self>, buf: Vec<u8>) -> ErasedRead;
+    /// The [`ByteReader`].
     fn as_any(&self) -> &dyn Any;
+    /// The [`ByteReader`].
     fn into_any(self: Box<Self>) -> Box<dyn Any>;
 }
 
 /// A read from an [`ErasedReader`].
-type ErasedRead = Pin<Box<dyn Future<Output = ByteRead<Box<dyn ErasedReader>>>>>;
+type ErasedRead = Pin<Box<dyn Future<Output = ErasedByteRead>>>;
 
-impl<R: ByteReader> ErasedReader for R {
+impl<R: ByteReader> ErasedReader for Reader<R> {
     fn read(self: Box<Self>, buf: Vec<u8>) -> ErasedRead {
-        let read = ByteReader::read(*self, buf);
+        let throw = self.throw;
+        let read = self.reader.read(buf);
         Box::pin(async move {
             match read.await {
                 ByteRead::Bytes(reader, bytes) => {
-                    ByteRead::Bytes(Box::new(reader) as Box<dyn ErasedReader>, bytes)
+                    ErasedByteRead::Bytes(Box::new(Reader { reader, throw }), bytes)
                 }
-                ByteRead::End => ByteRead::End,
-                ByteRead::Failed(message) => ByteRead::Failed(message),
+                ByteRead::End => ErasedByteRead::End,
+                ByteRead::Failed(error) => {
+                    ErasedByteRead::Failed(Box::new(move |scope| throw(scope, error)))
+                }
             }
         })
     }
 
     fn as_any(&self) -> &dyn Any {
-        self
+        &self.reader
     }
 
     fn into_any(self: Box<Self>) -> Box<dyn Any> {
-        self
+        Box::new(self.reader)
     }
 }
 
@@ -149,12 +173,14 @@ enum CloseStream {
 }
 
 impl NativeByteSource<'_> {
-    /// Create a byte stream that reads from `reader`, and the stream's source.
+    /// Create a byte stream that reads from `reader`, and the stream's source. If a read fails,
+    /// `throw` throws the error with which the stream is errored.
     pub fn create_stream<'r, R: ByteReader>(
         scope: &'r Scope<'_>,
         reader: R,
+        throw: fn(&Scope<'_>, R::Error) -> ExnThrown,
     ) -> Result<(ReadableStream<'r>, NativeByteSource<'r>), ExnThrown> {
-        let source = NativeByteSource::new(scope, Box::new(reader))?;
+        let source = NativeByteSource::new(scope, Box::new(Reader { reader, throw }))?;
         let pull = AlgorithmArg::native(scope, pull, source)?;
         let cancel = AlgorithmArg::native(scope, cancel, source)?;
         let stream = ReadableStream::new_native_bytes(scope, source, pull, cancel)?;
@@ -342,27 +368,27 @@ fn deliver(
     scope: &Scope<'_>,
     source: NativeByteSource<'_>,
     controller: ReadableByteStreamController<'_>,
-    read: ByteRead<Box<dyn ErasedReader>>,
+    read: ErasedByteRead,
 ) -> Result<(), ExnThrown> {
     source.data_mut().current_pull = None;
     if source.data().cancelled {
         return Ok(());
     }
     match read {
-        ByteRead::Bytes(reader, bytes) => {
+        ErasedByteRead::Bytes(reader, bytes) => {
             source.data_mut().reader = Some(reader);
             let spare = deliver_bytes(scope, controller, bytes)?;
             source.data_mut().spare = spare;
             Ok(())
         }
-        ByteRead::End => {
+        ErasedByteRead::End => {
             source.data_mut().spare = None;
             close_stream(scope, controller)
         }
-        ByteRead::Failed(message) => {
+        ErasedByteRead::Failed(throw) => {
             source.data_mut().spare = None;
-            let _ = TypeError(message).throw(scope);
-            let reason = js::exception::take_pending(scope).ok_or(ExnThrown)?;
+            let thrown = throw(scope);
+            let reason = js::exception::take_pending(scope).ok_or(thrown)?;
             controller.error(scope, Some(reason))
         }
     }

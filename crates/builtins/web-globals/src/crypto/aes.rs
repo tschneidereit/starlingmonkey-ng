@@ -250,50 +250,53 @@ pub fn ctr_with_counter_length(
     Some(())
 }
 
-/// GHASH of data that is added in parts.
+/// The universal hash of an authenticated cipher, such as GHASH, for data that is added in parts.
 #[derive(Clone)]
-struct GhashStream {
-    hash: GHash,
+pub(super) struct HashStream<H: UniversalHash + BlockSizeUser<BlockSize = U16>> {
+    hash: H,
     buffer: EagerBuffer<U16>,
 }
 
-impl GhashStream {
-    /// GHASH keyed with `key`.
-    fn new(key: &Block<Aes>) -> Self {
-        GhashStream {
-            hash: GHash::new(key),
+impl<H: UniversalHash + BlockSizeUser<BlockSize = U16>> HashStream<H> {
+    pub(super) fn new(hash: H) -> Self {
+        HashStream {
+            hash,
             buffer: EagerBuffer::default(),
         }
     }
 
-    fn update(&mut self, data: &[u8]) {
-        let GhashStream { hash, buffer } = self;
+    pub(super) fn update(&mut self, data: &[u8]) {
+        let HashStream { hash, buffer } = self;
         buffer.digest_blocks(data, |blocks| hash.update(blocks));
     }
 
     /// Add zeros until the length of the data is a multiple of the block size.
-    fn pad(&mut self) {
+    pub(super) fn pad(&mut self) {
         if self.buffer.get_pos() != 0 {
             let block = self.buffer.pad_with_zeros();
             self.hash.update(&[block]);
         }
     }
 
-    /// Pad the data, add the lengths `first` and `second` in bits, given in bytes, as 64-bit
-    /// integers, and return the hash.
-    fn finish(mut self, first: u64, second: u64) -> Block<Aes> {
+    /// Pad the data, add `lengths`, a last block, and return the hash.
+    pub(super) fn finish(mut self, lengths: [u8; BLOCK_SIZE]) -> Block<Aes> {
         self.pad();
-        self.update(&(first * 8).to_be_bytes());
-        self.update(&(second * 8).to_be_bytes());
+        self.hash.update(&[lengths.into()]);
         self.hash.finalize()
     }
+}
+
+/// The last block of GHASH: the lengths `first` and `second`, given in bytes, as 64-bit integers in
+/// bits.
+fn ghash_lengths(first: u64, second: u64) -> [u8; BLOCK_SIZE] {
+    (u128::from(first * 8) << 64 | u128::from(second * 8)).to_be_bytes()
 }
 
 /// AES in GCM as NIST SP 800-38D defines it, for a message that is processed in parts.
 pub struct Gcm {
     direction: Direction,
     ctr: ctr::Ctr32BE<Aes>,
-    ghash: GhashStream,
+    ghash: HashStream<GHash>,
     /// The first block of the key stream, which encrypts the tag.
     tag_mask: Block<Aes>,
     additional_length: u64,
@@ -305,7 +308,7 @@ impl Gcm {
     pub fn new(aes: Aes, direction: Direction, iv: &[u8]) -> Self {
         let mut key = Block::<Aes>::default();
         aes.encrypt_block(&mut key);
-        let ghash = GhashStream::new(&key);
+        let ghash = HashStream::new(GHash::new(&key));
         let mut counter = Block::<Aes>::default();
         if iv.len() == 12 {
             counter[..12].copy_from_slice(iv);
@@ -313,7 +316,7 @@ impl Gcm {
         } else {
             let mut hash = ghash.clone();
             hash.update(iv);
-            counter = hash.finish(0, iv.len() as u64);
+            counter = hash.finish(ghash_lengths(0, iv.len() as u64));
         }
         let mut ctr = ctr::Ctr32BE::from_core(ctr::CtrCore::inner_iv_init(aes, &counter));
         let mut tag_mask = Block::<Aes>::default();
@@ -362,7 +365,8 @@ impl Gcm {
 
     /// The authentication tag of the message. Its first bytes are the tag for a shorter length.
     pub fn tag(self) -> [u8; BLOCK_SIZE] {
-        let hash = self.ghash.finish(self.additional_length, self.data_length);
+        let lengths = ghash_lengths(self.additional_length, self.data_length);
+        let hash = self.ghash.finish(lengths);
         std::array::from_fn(|index| hash[index] ^ self.tag_mask[index])
     }
 

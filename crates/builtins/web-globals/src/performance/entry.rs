@@ -8,12 +8,32 @@
 
 use core_runtime::{webidl_dictionary, webidl_interface, webidl_methods};
 use js::conversion::Finite;
-use js::error::{throw_type_error, ExnThrown};
+use js::error::{ExnThrown, ThrowException};
 use js::gc::handle::Heap;
 use js::gc::scope::Scope;
 use js::native::Value;
+use js::object::{PropertyTemplate, TemplateKey};
 use js::prelude::HandleValue;
 use js::Object;
+
+use crate::dom_exception::throw_dom_exception;
+
+/// The keys of the objects `PerformanceEntry.prototype.toJSON` returns, in order.
+pub static ENTRY_JSON_PROPERTIES: PropertyTemplate = PropertyTemplate::new(&[
+    TemplateKey::Name(c"name"),
+    TemplateKey::Name(c"entryType"),
+    TemplateKey::Name(c"startTime"),
+    TemplateKey::Name(c"duration"),
+]);
+
+/// The keys of the objects the `toJSON` of entries with a `detail` returns, in order.
+pub static DETAILED_ENTRY_JSON_PROPERTIES: PropertyTemplate = PropertyTemplate::new(&[
+    TemplateKey::Name(c"name"),
+    TemplateKey::Name(c"entryType"),
+    TemplateKey::Name(c"startTime"),
+    TemplateKey::Name(c"duration"),
+    TemplateKey::Name(c"detail"),
+]);
 
 /// <https://w3c.github.io/performance-timeline/#the-performanceentry-interface>
 #[webidl_interface]
@@ -31,7 +51,12 @@ pub struct PerformanceEntry {
 impl PerformanceEntryImpl {
     /// The data of an entry named `name` of the type `entry_type`, which starts at `start_time`
     /// and lasts `duration` milliseconds.
-    fn with_timing(name: String, entry_type: &'static str, start_time: f64, duration: f64) -> Self {
+    pub fn with_timing(
+        name: String,
+        entry_type: &'static str,
+        start_time: f64,
+        duration: f64,
+    ) -> Self {
         PerformanceEntryImpl {
             name,
             entry_type,
@@ -41,17 +66,17 @@ impl PerformanceEntryImpl {
     }
 
     /// The entry's `name`.
-    pub(crate) fn name(&self) -> &str {
+    pub fn name(&self) -> &str {
         &self.name
     }
 
     /// The entry's `entryType`.
-    pub(crate) fn entry_type(&self) -> &'static str {
+    pub fn entry_type(&self) -> &'static str {
         self.entry_type
     }
 
     /// The entry's `startTime`.
-    pub(crate) fn start_time(&self) -> f64 {
+    pub fn start_time(&self) -> f64 {
         self.start_time
     }
 }
@@ -60,25 +85,25 @@ impl PerformanceEntryImpl {
 impl PerformanceEntry {
     /// <https://w3c.github.io/performance-timeline/#dom-performanceentry-name>
     #[getter]
-    fn name(&self) -> String {
+    pub fn name(&self) -> String {
         self.data().name.clone()
     }
 
     /// <https://w3c.github.io/performance-timeline/#dom-performanceentry-entrytype>
     #[getter]
-    fn entry_type(&self) -> &'static str {
+    pub fn entry_type(&self) -> &'static str {
         self.data().entry_type
     }
 
     /// <https://w3c.github.io/performance-timeline/#dom-performanceentry-starttime>
     #[getter]
-    fn start_time(&self) -> f64 {
+    pub fn start_time(&self) -> f64 {
         self.data().start_time
     }
 
     /// <https://w3c.github.io/performance-timeline/#dom-performanceentry-duration>
     #[getter]
-    fn duration(&self) -> f64 {
+    pub fn duration(&self) -> f64 {
         self.data().duration
     }
 
@@ -86,7 +111,17 @@ impl PerformanceEntry {
     /// the entry's `name`, `entryType`, `startTime` and `duration`.
     #[allow(clippy::wrong_self_convention)]
     #[method(name = "toJSON")]
-    fn to_json<'r>(&self, scope: &'r Scope<'_>) -> Result<Object<'r>, ExnThrown> {
+    pub fn to_json<'r>(&self, scope: &'r Scope<'_>) -> Result<Object<'r>, ExnThrown> {
+        self.json(scope, None)
+    }
+
+    /// The object `toJSON` returns for this entry, with `detail` after the timing if it is
+    /// given.
+    pub fn json<'r>(
+        &self,
+        scope: &'r Scope<'_>,
+        detail: Option<HandleValue<'r>>,
+    ) -> Result<Object<'r>, ExnThrown> {
         let (name, entry_type, start_time, duration) = {
             let data = self.data();
             (
@@ -96,12 +131,19 @@ impl PerformanceEntry {
                 data.duration,
             )
         };
-        let object = Object::new_plain(scope)?;
-        object.set_property(scope, c"name", name)?;
-        object.set_property(scope, c"entryType", entry_type)?;
-        object.set_property(scope, c"startTime", start_time)?;
-        object.set_property(scope, c"duration", duration)?;
-        Ok(object)
+        let mut values = vec![
+            js::conversion::ToJSVal::to_jsval_throwing(&name, scope)?,
+            js::conversion::ToJSVal::to_jsval_throwing(&entry_type, scope)?,
+            scope.root_value(js::value::from_f64(start_time)),
+            scope.root_value(js::value::from_f64(duration)),
+        ];
+        match detail {
+            Some(detail) => {
+                values.push(detail);
+                Object::new_plain_with_template(scope, &DETAILED_ENTRY_JSON_PROPERTIES, &values)
+            }
+            None => Object::new_plain_with_template(scope, &ENTRY_JSON_PROPERTIES, &values),
+        }
     }
 }
 
@@ -145,16 +187,23 @@ impl PerformanceMark {
         // Step 1: If the current global object is a Window object and markName uses the same
         //         name as a read only attribute in the PerformanceTiming interface, throw a
         //         SyntaxError.
-        // Note: the global object is never a `Window` object.
+        // Note: the names of a registered `TimelineExtension`'s timestamps take the place of
+        // `PerformanceTiming`'s attributes.
+        if super::reserved_timestamp(scope, &mark_name).is_some() {
+            let message = format!("\"{mark_name}\" is a reserved performance mark name");
+            return Err(throw_dom_exception(scope, "SyntaxError", &message));
+        }
         // Step 2-4: Set entry's name to markName, and its entryType to "mark".
         // Step 5: If markOptions's startTime member is present, then:
         let start_time = match options.start_time {
             // Step 5.1: If markOptions's startTime is negative, throw a TypeError.
             Some(start_time) if start_time.get() < 0.0 => {
-                return Err(throw_type_error(
-                    scope,
-                    c"The mark's startTime can't be negative",
-                ));
+                return Err(super::invalid_timestamp(
+                    js::class::constructor_site::<PerformanceMarkImpl>(),
+                    "The mark's startTime can't be negative",
+                    start_time.get(),
+                )
+                .throw(scope));
             }
             // Step 5.2: Otherwise, set entry's startTime to the value of markOptions's
             //           startTime.
@@ -174,8 +223,17 @@ impl PerformanceMark {
 
     /// <https://w3c.github.io/user-timing/#dom-performancemark-detail>
     #[getter]
-    fn detail<'r>(&self, scope: &'r Scope<'_>) -> HandleValue<'r> {
+    pub fn detail<'r>(&self, scope: &'r Scope<'_>) -> HandleValue<'r> {
         self.data().detail.get(scope)
+    }
+
+    /// The entry's `name`, `entryType`, `startTime`, `duration` and `detail`, as Node.js's
+    /// `PerformanceMark.prototype.toJSON` returns them.
+    #[allow(clippy::wrong_self_convention)]
+    #[method(name = "toJSON")]
+    pub fn to_json<'r>(&self, scope: &'r Scope<'_>) -> Result<Object<'r>, ExnThrown> {
+        let detail = self.data().detail.get(scope);
+        self.json(scope, Some(detail))
     }
 }
 
@@ -205,7 +263,16 @@ impl PerformanceMeasureImpl {
 impl PerformanceMeasure {
     /// <https://w3c.github.io/user-timing/#dom-performancemeasure-detail>
     #[getter]
-    fn detail<'r>(&self, scope: &'r Scope<'_>) -> HandleValue<'r> {
+    pub fn detail<'r>(&self, scope: &'r Scope<'_>) -> HandleValue<'r> {
         self.data().detail.get(scope)
+    }
+
+    /// The entry's `name`, `entryType`, `startTime`, `duration` and `detail`, as Node.js's
+    /// `PerformanceMeasure.prototype.toJSON` returns them.
+    #[allow(clippy::wrong_self_convention)]
+    #[method(name = "toJSON")]
+    pub fn to_json<'r>(&self, scope: &'r Scope<'_>) -> Result<Object<'r>, ExnThrown> {
+        let detail = self.data().detail.get(scope);
+        self.json(scope, Some(detail))
     }
 }

@@ -1,15 +1,72 @@
 // SPDX-License-Identifier: Apache-2.0-WITH-LLVM-exception
 
-//! The `.length` of a class constructor: the value of `length = N` in the `#[constructor]`
-//! attribute.
+//! The `.length` of functions that the macros create: the count of parameters that aren't
+//! `Option<T>`, or the value of `length = N` in a module function's `#[function]`, a
+//! `#[jsfunction_class]` member's or a `#[jsmethods]` constructor's attribute.
 
 // This file contains nothing platform-specific, so skip it on wasm32.
 #![cfg(not(target_arch = "wasm32"))]
 
-use core_runtime::test_util::eval_with_setup;
-use core_runtime::{jsclass, jsmethods};
+use core_runtime::test_util::{eval_module_out_with_setup, eval_with_setup};
+use core_runtime::{jsclass, jsfunction_class, jsglobals, jsmethods, jsmodule, jsnamespace};
 use js::error::ExnThrown;
 use js::gc::scope::Scope;
+use js::Object;
+
+#[jsmodule]
+mod length_module {
+    pub fn derived(a: f64, b: Option<f64>) -> f64 {
+        a + b.unwrap_or(0.0)
+    }
+
+    #[function(length = 3)]
+    pub fn overridden(a: f64, b: Option<f64>) -> f64 {
+        a + b.unwrap_or(0.0)
+    }
+}
+
+#[jsglobals]
+mod length_globals {
+    #[function(length = 2)]
+    pub fn global_overridden(a: Option<f64>) -> f64 {
+        a.unwrap_or(1.0)
+    }
+}
+
+#[jsnamespace(name = "lengthNs")]
+mod length_ns {
+    #[function(length = 4)]
+    pub fn ns_overridden(a: Option<f64>) -> f64 {
+        a.unwrap_or(1.0)
+    }
+}
+
+#[jsfunction_class(name = "Sized")]
+pub mod sized {
+    use super::*;
+
+    #[constructor(length = 1)]
+    pub fn init(this: Object<'_>, _options: Option<f64>) -> Result<(), ExnThrown> {
+        let _ = this;
+        Ok(())
+    }
+
+    #[method(length = 3)]
+    pub fn write(this: Object<'_>, chunk: f64, _encoding: Option<String>) -> f64 {
+        let _ = this;
+        chunk
+    }
+
+    pub fn read(this: Object<'_>, size: Option<f64>) -> f64 {
+        let _ = this;
+        size.unwrap_or(0.0)
+    }
+
+    #[static_method(length = 2)]
+    pub fn from(value: Option<f64>) -> f64 {
+        value.unwrap_or(0.0)
+    }
+}
 
 #[jsclass]
 struct Counted {
@@ -33,7 +90,44 @@ impl Counted {
 fn setup() {
     core_runtime::runtime::register_global_initializer(|scope: &Scope<'_>, global| {
         Counted::add_to_global(scope, global);
+        length_globals::add_to_global(scope, global);
+        length_ns::add_to_global(scope, global);
+        length_module::register(scope);
+        global
+            .set_property(scope, c"Sized", sized::register(scope).expect("registers"))
+            .expect("defines Sized");
     });
+}
+
+#[test]
+fn module_functions_take_their_length_from_the_attribute() {
+    assert_eq!(
+        eval_module_out_with_setup(
+            setup,
+            "import * as m from 'lengthModule';
+             globalThis.__out = [m.derived.length, m.overridden.length, m.overridden(1)].join();"
+        ),
+        "1,3,1"
+    );
+}
+
+#[test]
+fn global_and_namespace_functions_take_their_length_from_the_attribute() {
+    let result = eval_with_setup(
+        setup,
+        "[globalOverridden.length, lengthNs.nsOverridden.length, globalOverridden()].join()",
+    );
+    assert_eq!(result, "2,4,1");
+}
+
+#[test]
+fn function_class_members_take_their_length_from_the_marker() {
+    let result = eval_with_setup(
+        setup,
+        "[Sized.length, Sized.prototype.write.length, Sized.prototype.read.length, \
+          Sized.from.length, new Sized().write(5)].join()",
+    );
+    assert_eq!(result, "1,3,0,2,5");
 }
 
 #[test]

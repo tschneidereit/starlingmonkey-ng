@@ -1,0 +1,17 @@
+[package]
+name = "commonjs-lexer"
+version.workspace = true
+repository.workspace = true
+license.workspace = true
+authors.workspace = true
+edition.workspace = true
+
+[lib]
+test = false
+doctest = false
+
+[lints]
+workspace = true
+
+[build-dependencies]
+cc = "1.2.56"

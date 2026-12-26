@@ -716,11 +716,11 @@ fn response_body_transmitted_via_shortcut_marks_it_used() {
 }
 
 #[test]
-fn status_text_is_empty_because_the_reason_phrase_is_not_recoverable() {
-    // Neither transport surfaces the reason-phrase the peer sent, and it cannot be guessed from
-    // the status code — a server may send any phrase, as this one does. Reporting the registered
-    // phrase for the code would invent a value the peer never sent, so `statusText` stays empty.
-    // Locks in the behaviour `fetch/api/basic/status.h2.any.js` depends on.
+fn status_text_is_empty_by_default() {
+    // `wasi:http` doesn't expose the reason phrase the peer sent, and a server can send any phrase,
+    // as this one does, so it can't be derived from the status code. `statusText` is empty on every
+    // target unless `Behavior::reason_phrases` is set. `fetch/api/basic/status.h2.any.js` depends
+    // on that.
     let url = start_server(vec![
         b"HTTP/1.1 404 Totally Fine\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi".to_vec(),
     ]);
@@ -1294,4 +1294,58 @@ fn fetch_sends_an_async_iterable_body() {
         "#
     ));
     assert_eq!(out, "chunk 0;chunk 1;chunk 2;");
+}
+
+/// The `cache` option of a request adds the headers that ask caches on the way for a fresh response.
+#[test]
+fn the_cache_mode_adds_headers() {
+    let headers = |lines: &[&str]| {
+        lines
+            .iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+    };
+    for (init, expected) in [
+        ("{}", headers(&[])),
+        (r#"{ cache: "force-cache" }"#, headers(&[])),
+        (
+            r#"{ cache: "no-cache" }"#,
+            headers(&["cache-control: max-age=0"]),
+        ),
+        (
+            r#"{ cache: "no-store" }"#,
+            headers(&["cache-control: no-cache", "pragma: no-cache"]),
+        ),
+        (
+            r#"{ cache: "reload", headers: { "Cache-Control": "own" } }"#,
+            headers(&["cache-control: own", "pragma: no-cache"]),
+        ),
+        (
+            r#"{ headers: { "If-None-Match": "a" } }"#,
+            headers(&["cache-control: no-cache", "pragma: no-cache"]),
+        ),
+    ] {
+        let (url, rx) = start_byte_capture_server(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+        );
+        let out = run_and_get_out(&format!(
+            r#"
+            globalThis.__out = "pending";
+            fetch("{url}", {init})
+                .then(r => r.text())
+                .then(t => {{ globalThis.__out = t; }})
+                .catch(e => {{ globalThis.__out = "error:" + e; }});
+            "#
+        ));
+        assert_eq!(out, "ok");
+        let request = rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+        let request = String::from_utf8_lossy(&request).to_ascii_lowercase();
+        let mut sent: Vec<String> = request
+            .split("\r\n")
+            .filter(|line| line.starts_with("cache-control") || line.starts_with("pragma"))
+            .map(str::to_string)
+            .collect();
+        sent.sort();
+        assert_eq!(sent, expected, "{init}");
+    }
 }

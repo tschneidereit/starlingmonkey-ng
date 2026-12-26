@@ -9,7 +9,11 @@
 //! [`resume_from_snapshot`] adds that reading to every reading afterwards, so a resumed instance
 //! continues the timeline the snapshot ended on instead of restarting it.
 
+use std::future::{poll_fn, Future};
+use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::Poll;
+use std::time::Duration;
 
 /// Copy the host's `TZ` environment variable to libc's environment, from which the engine reads the
 /// time zone. In an instance resumed from a snapshot, libc's environment is that of the instance the
@@ -119,14 +123,41 @@ pub fn resume_from_snapshot() -> u64 {
     nanoseconds
 }
 
+/// The most that [`advance`] adds to the clock in total, in nanoseconds (about 31 years). It leaves
+/// room for deadlines computed from later readings.
+#[cfg(fuzzing)]
+const MAX_ADVANCE_NS: u64 = 1_000_000_000_000_000_000;
+
+/// Add `duration` to every monotonic clock reading taken afterwards, up to [`MAX_ADVANCE_NS`] in
+/// total. Fuzz targets use it to run timers on a virtual clock.
+#[cfg(fuzzing)]
+pub fn advance(duration: std::time::Duration) {
+    let nanoseconds = duration.as_nanos().min(MAX_ADVANCE_NS as u128) as u64;
+    let _ = OFFSET_NS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |offset| {
+        Some(offset.saturating_add(nanoseconds).min(MAX_ADVANCE_NS))
+    });
+}
+
+/// Undo every [`advance`]. Only for native fuzz targets, whose clock has no snapshot offset.
+#[cfg(fuzzing)]
+pub fn reset_advance() {
+    OFFSET_NS.store(0, Ordering::Relaxed);
+}
+
 /// Wait for `duration` on the host's monotonic clock.
 #[cfg(any(target_env = "p2", target_env = "p3"))]
-pub async fn sleep(duration: std::time::Duration) {
+pub async fn sleep(duration: Duration) {
     let nanos = duration.as_nanos().min(u64::MAX as u128) as u64;
     #[cfg(target_env = "p2")]
     crate::task::wait_for(wasip2::clocks::monotonic_clock::subscribe_duration(nanos)).await;
     #[cfg(target_env = "p3")]
     wasip3::clocks::monotonic_clock::wait_for(nanos).await;
+}
+
+/// Wait for `duration` with tokio's timer, which must be polled inside a tokio runtime.
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn sleep(duration: Duration) {
+    tokio::time::sleep(duration).await;
 }
 
 /// A monotonic clock reading, for deadlines that outlive a Wizer snapshot.
@@ -144,16 +175,16 @@ impl Instant {
     }
 
     /// The time from `earlier` to this reading, or zero if `earlier` is the later of the two.
-    pub fn saturating_duration_since(&self, earlier: Self) -> std::time::Duration {
-        std::time::Duration::from_nanos(self.0.saturating_sub(earlier.0))
+    pub fn saturating_duration_since(&self, earlier: Self) -> Duration {
+        Duration::from_nanos(self.0.saturating_sub(earlier.0))
     }
 }
 
-impl std::ops::Add<std::time::Duration> for Instant {
+impl std::ops::Add<Duration> for Instant {
     type Output = Self;
 
     /// Saturates at the largest representable reading, which no clock reaches.
-    fn add(self, duration: std::time::Duration) -> Self {
+    fn add(self, duration: Duration) -> Self {
         Self(
             self.0
                 .saturating_add(duration.as_nanos().min(u64::MAX as u128) as u64),
@@ -163,21 +194,13 @@ impl std::ops::Add<std::time::Duration> for Instant {
 
 /// Returns the output of `future`, or `None` if it didn't complete within `timeout`. Without a
 /// `timeout`, waits until `future` completes.
-#[cfg(any(target_env = "p2", target_env = "p3"))]
-pub async fn within<T>(
-    timeout: Option<std::time::Duration>,
-    future: impl std::future::Future<Output = T>,
-) -> Option<T> {
-    use std::future::Future;
-    use std::pin::pin;
-    use std::task::Poll;
-
+pub async fn within<T>(timeout: Option<Duration>, future: impl Future<Output = T>) -> Option<T> {
     let Some(timeout) = timeout else {
         return Some(future.await);
     };
     let mut future = pin!(future);
     let mut sleep = pin!(sleep(timeout));
-    std::future::poll_fn(|cx| {
+    poll_fn(|cx| {
         if let Poll::Ready(output) = future.as_mut().poll(cx) {
             return Poll::Ready(Some(output));
         }

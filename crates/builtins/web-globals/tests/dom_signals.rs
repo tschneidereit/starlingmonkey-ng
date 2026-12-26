@@ -264,3 +264,32 @@ fn any_with_huge_array_like_length_throws_not_crashes() {
         "true"
     );
 }
+
+/// A time limit reached in an abort algorithm stops the script that aborted the signal, and the
+/// remaining abort algorithms don't run.
+#[test]
+fn a_time_limit_reached_in_an_abort_algorithm_stops_the_script() {
+    setup();
+    let rt = core_runtime::runtime::Runtime::init(&core_runtime::config::RuntimeConfig::default())
+        .expect("runtime init");
+    let scope = rt.default_global();
+    let (result, terminated) =
+        js::watchdog::with_time_limit(&scope, std::time::Duration::from_millis(50), || {
+            js::compile::evaluate(
+                &scope,
+                "const c = new AbortController();
+                 __addAbortAlgorithm(c.signal, () => { for (;;) {} });
+                 __addAbortAlgorithm(c.signal, () => { globalThis.second = true; });
+                 try { c.abort(); } catch {}
+                 globalThis.after = true;",
+            )
+            .is_ok()
+        });
+    assert_eq!((result, terminated), (false, true));
+    let value = js::compile::evaluate(&scope, "[typeof second, typeof after].join()")
+        .expect("reading the results");
+    assert_eq!(
+        String::from_jsval(&scope, value, ()).unwrap(),
+        "undefined,undefined"
+    );
+}

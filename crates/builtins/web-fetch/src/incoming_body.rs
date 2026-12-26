@@ -7,9 +7,11 @@
 
 use crate::abort::AbortFetchState;
 use crate::algorithms::{convert_owned_bytes_to_js_value, Body, BodySource, ConsumeType};
+use crate::behavior::throw_body_error;
 use crate::body_mixin::BodyStorage;
 use crate::content_coding::{DecodingReader, HostBody};
-use js::error::{ExnThrown, ThrowException, TypeError};
+use crate::observe::ReceivedBody;
+use js::error::ExnThrown;
 use js::gc::handle::{Heap, OptionHeapExt, RootedHeap};
 use js::gc::scope::Scope;
 use js::promise::{PromiseFuture, PromiseOutcome};
@@ -70,7 +72,7 @@ pub(crate) fn consume_host_body<'r>(
                 // The whole body is owned here, so arrayBuffer()/bytes() back the result with
                 // it directly (no copy when aligned).
                 Ok(bytes) => convert_owned_bytes_to_js_value(scope, bytes, conversion),
-                Err(message) => Err(TypeError(message).throw(scope)),
+                Err(error) => Err(throw_body_error(scope, error)),
             }
         }))
     };
@@ -208,9 +210,14 @@ pub(crate) fn host_body_stream<'r>(
     scope: &'r Scope<'_>,
     host_body: HostBody,
 ) -> Result<(ReadableStream<'r>, NativeByteSource<'r>), ExnThrown> {
-    if host_body.codings.is_empty() {
-        NativeByteSource::create_stream(scope, host_body.body)
-    } else {
-        NativeByteSource::create_stream(scope, DecodingReader::new(host_body))
+    if !host_body.codings.is_empty() {
+        let reader = DecodingReader::new(host_body);
+        return NativeByteSource::create_stream(scope, reader, throw_body_error);
+    }
+    match host_body.body {
+        ReceivedBody::Host(body) => NativeByteSource::create_stream(scope, body, throw_body_error),
+        ReceivedBody::Observed(body) => {
+            NativeByteSource::create_stream(scope, body, throw_body_error)
+        }
     }
 }

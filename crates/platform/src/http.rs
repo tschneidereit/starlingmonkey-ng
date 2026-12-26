@@ -44,6 +44,18 @@ pub struct Request {
     pub headers: Vec<(String, String)>,
     /// The request body.
     pub body: OutgoingBody,
+    /// What happens to a header the host refuses.
+    pub refused_headers: RefusedHeaders,
+}
+
+/// What [`send`] does with a request header the host refuses. Only wasm hosts refuse headers.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub enum RefusedHeaders {
+    /// Fail with an error that names the header.
+    #[default]
+    Fail,
+    /// Send the request without the header.
+    Omit,
 }
 
 /// A body chunk a [`Remaining`] budget can trim.
@@ -103,15 +115,51 @@ impl Remaining {
         Some(chunk)
     }
 
+    /// Whether a length was declared.
+    pub fn is_limited(&self) -> bool {
+        self.0.is_some()
+    }
+
     /// Whether the body sent so far is shorter than the declared length.
     pub fn is_unfilled(&self) -> bool {
         self.0.is_some_and(|remaining| remaining > 0)
     }
 }
 
-/// The transport's end of a streamed outgoing body: the receiving half of [`body_channel`], named
-/// so a transport can hold one without naming the channel crate itself.
-pub type OutgoingBodyReceiver = futures_channel::mpsc::Receiver<Result<Vec<u8>, Error>>;
+/// Trailer (name, value) pairs, in order, with values as in [`Request::headers`].
+pub type Trailers = Vec<(String, String)>;
+
+/// The trailers of a channel-backed body, which its write end sets at most once.
+pub(crate) type SharedTrailers = std::sync::Arc<std::sync::OnceLock<Trailers>>;
+
+/// The transport's end of a streamed outgoing body: the receiving half of [`body_channel`].
+pub struct OutgoingBodyReceiver {
+    chunks: futures_channel::mpsc::Receiver<Result<Vec<u8>, Error>>,
+    trailers: SharedTrailers,
+}
+
+impl OutgoingBodyReceiver {
+    /// The next queued chunk, or `Err` if none is queued or the body ended.
+    fn try_recv(&mut self) -> Result<Result<Vec<u8>, Error>, futures_channel::mpsc::TryRecvError> {
+        self.chunks.try_recv()
+    }
+
+    /// The body's trailers. They are known once the body ended.
+    pub fn trailers(&self) -> Trailers {
+        self.trailers.get().cloned().unwrap_or_default()
+    }
+}
+
+impl futures_lite::Stream for OutgoingBodyReceiver {
+    type Item = Result<Vec<u8>, Error>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        std::pin::Pin::new(&mut self.chunks).poll_next(cx)
+    }
+}
 
 /// An outgoing request body: an in-memory byte sequence, a stream of chunks fed
 /// from elsewhere (such as a JS `ReadableStream` pumped through a channel), or
@@ -180,59 +228,127 @@ pub(crate) async fn send_on<T>(sender: &mut futures_channel::mpsc::Sender<T>, it
 /// `ReadableStream`) sends body chunks here. The send awaits channel
 /// capacity, so it paces the producer to the peer (backpressure). Dropping it
 /// ends the body.
-pub struct BodySender(futures_channel::mpsc::Sender<Result<Vec<u8>, Error>>);
+pub struct BodySender {
+    chunks: futures_channel::mpsc::Sender<Result<Vec<u8>, Error>>,
+    trailers: SharedTrailers,
+}
+
+/// Aborts a streaming [`OutgoingBody`] whose [`BodySender`] is waiting for capacity. The body
+/// doesn't end while this exists.
+pub struct BodyAborter(futures_channel::mpsc::Sender<Result<Vec<u8>, Error>>);
+
+impl BodyAborter {
+    /// Abort the body with an error, after the chunks already queued.
+    pub fn abort(mut self, message: String) {
+        // A new sender can queue one item even if the channel is full, so this only fails if the
+        // receiver was dropped.
+        let _ = self.0.try_send(Err(Error::new(message)));
+    }
+}
 
 impl BodySender {
     /// Append a body chunk, awaiting channel capacity. Returns `false` if the
     /// receiver was dropped.
     pub async fn send_chunk(&mut self, chunk: Vec<u8>) -> bool {
-        send_on(&mut self.0, Ok(chunk)).await
+        send_on(&mut self.chunks, Ok(chunk)).await
     }
 
     /// Append a body chunk if the channel has capacity for it right away. Returns the chunk if it
     /// has no capacity, or if the receiver was dropped.
     pub fn try_send_chunk(&mut self, chunk: Vec<u8>) -> Result<(), Vec<u8>> {
-        self.0
+        self.chunks
             .try_send(Ok(chunk))
             .map_err(|error| error.into_inner().expect("the chunk sent above is `Ok`"))
     }
 
     /// Abort the body with an error (so the send fails), awaiting capacity.
     pub async fn send_error(&mut self, message: String) -> bool {
-        send_on(&mut self.0, Err(Error(message))).await
+        send_on(&mut self.chunks, Err(Error::new(message))).await
+    }
+
+    /// Wait until the channel has capacity for a chunk. Returns `false` if the receiver was
+    /// dropped.
+    pub async fn ready(&mut self) -> bool {
+        futures_lite::future::poll_fn(|cx| self.chunks.poll_ready(cx))
+            .await
+            .is_ok()
+    }
+
+    /// Whether [`try_send_chunk`](Self::try_send_chunk) doesn't return the chunk for lack of
+    /// capacity. Also true if the receiver was dropped.
+    pub fn has_room(&mut self) -> bool {
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        self.chunks.poll_ready(&mut context).is_ready()
+    }
+
+    /// Whether the receiver was dropped.
+    pub fn is_closed(&self) -> bool {
+        self.chunks.is_closed()
     }
 
     /// Abort the body with an error, after the chunks already queued, without waiting for
     /// capacity.
     pub fn fail(self, message: String) {
-        // A new sender can queue one item even if the channel is full, so this only fails if the
-        // receiver was dropped.
-        let _ = self.0.clone().try_send(Err(Error(message)));
+        self.aborter().abort(message);
+    }
+
+    /// A handle that aborts the body.
+    pub fn aborter(&self) -> BodyAborter {
+        BodyAborter(self.chunks.clone())
+    }
+
+    /// Set the trailers sent after the body. Later calls have no effect.
+    pub fn set_trailers(&self, trailers: Trailers) {
+        let _ = self.trailers.set(trailers);
     }
 }
 
 /// Create a streaming request body and its write end. Send chunks through the
 /// [`BodySender`] (which applies backpressure); drop it to end the body.
 pub fn body_channel() -> (BodySender, OutgoingBody) {
-    let (sender, receiver) = futures_channel::mpsc::channel(BODY_CHANNEL_CAPACITY);
-    (BodySender(sender), OutgoingBody::Stream(receiver))
+    channel(BODY_CHANNEL_CAPACITY)
+}
+
+/// A streaming body whose channel has room for `capacity` chunks, and its write end.
+fn channel(capacity: usize) -> (BodySender, OutgoingBody) {
+    let (sender, receiver) = futures_channel::mpsc::channel(capacity);
+    let trailers = SharedTrailers::default();
+    (
+        BodySender {
+            chunks: sender,
+            trailers: trailers.clone(),
+        },
+        OutgoingBody::Stream(OutgoingBodyReceiver {
+            chunks: receiver,
+            trailers,
+        }),
+    )
 }
 
 /// A body that fails as soon as the transport reads it, for a caller that is committed to
 /// sending but cannot produce the bytes. An empty body instead would make the truncated request
 /// look successful.
 pub fn failed_body(message: String) -> OutgoingBody {
-    let (mut sender, body) = futures_channel::mpsc::channel(1);
-    // The channel is empty and has capacity, so this cannot fail.
-    let _ = sender.try_send(Err(Error(message)));
-    drop(sender);
-    OutgoingBody::Stream(body)
+    let (sender, body) = channel(1);
+    sender.fail(message);
+    body
+}
+
+/// The standard reason phrase of `status`, or the empty string if it has none.
+pub(crate) fn standard_reason(status: u16) -> String {
+    let status = http::StatusCode::from_u16(status).ok();
+    let reason = status.and_then(|status| status.canonical_reason());
+    reason.unwrap_or_default().to_string()
 }
 
 /// An HTTP response: status and headers, and [`IncomingBody`] stream.
 pub struct Response {
     /// The HTTP status code.
     pub status: u16,
+    /// The reason phrase of the status line, with its wire bytes [`isomorphic_decode`]d. Empty for a
+    /// response of HTTP/2 or later, which have none. `wasi:http` has no field for it, so on wasm it
+    /// is the standard phrase of the status.
+    pub reason: String,
     /// Response header (name, value) pairs, in order.
     ///
     /// The wire bytes [`isomorphic_decode`]d, so every code unit is ≤ 0xFF and
@@ -240,6 +356,13 @@ pub struct Response {
     pub headers: Vec<(String, String)>,
     /// The response body stream.
     pub body: IncomingBody,
+}
+
+/// Whether a status is framed by the status alone: no `Content-Length`, no `Transfer-Encoding`, no
+/// body (RFC 9110 §8.6, RFC 9112 §6.2). On a `304` a `Content-Length: 0` would contradict the
+/// length of the response being revalidated.
+pub fn status_forbids_content(status: u16) -> bool {
+    matches!(status, 100..=199 | 204 | 304)
 }
 
 /// <https://infra.spec.whatwg.org/#isomorphic-encode>
@@ -265,17 +388,48 @@ pub fn isomorphic_decode(bytes: &[u8]) -> String {
 
 /// A transport error (DNS, connection, TLS, protocol, …).
 #[derive(Debug, Clone)]
-pub struct Error(pub String);
+pub struct Error {
+    pub message: String,
+    /// The cause, if the transport reported one that has a Node.js error code.
+    pub cause: Option<Cause>,
+}
+
+/// The cause of a transport error.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Cause {
+    /// The operation that failed.
+    pub operation: Operation,
+    /// The Node.js error code: a POSIX error name such as `ECONNREFUSED`, `ENOTFOUND` or
+    /// `EAI_AGAIN` for a failed lookup, or the code of a TLS or HTTP parser error.
+    pub code: &'static str,
+}
+
+/// The operation of a request that failed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Operation {
+    /// Looking up the host name.
+    Lookup,
+    /// Connecting to the server.
+    Connect,
+    /// The TLS handshake.
+    Handshake,
+    /// Sending the request or receiving the response.
+    Transfer,
+}
 
 impl Error {
+    /// An error without a known cause.
     pub fn new(message: impl Into<String>) -> Self {
-        Error(message.into())
+        Error {
+            message: message.into(),
+            cause: None,
+        }
     }
 }
 
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 

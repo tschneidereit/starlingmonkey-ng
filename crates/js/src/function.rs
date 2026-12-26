@@ -218,28 +218,68 @@ impl<'s> Stack<'s, Function> {
         name: &'static CStr,
         args: &[impl ToJSVal<'a>],
     ) -> Result<HandleValue<'a>, ExnThrown> {
-        let mut args_root = ValueArrayRooter::new(args.len());
-        let args = args_root.root(scope, args)?;
         let id = crate::class::get_or_init_property_id(scope, name)?;
         let mut fval = scope.root_value_mut(UndefinedValue());
         let ok = unsafe { wrappers2::JS_GetPropertyById(scope.cx_mut(), obj, id, fval.reborrow()) };
         ExnThrown::check(ok)?;
-        if !is_callable(fval.handle()) {
+        Self::call_method_value(scope, obj, name, fval.handle(), args)
+    }
+
+    /// Call `method`, the value of the property `name` of `obj`, as a method of `obj`, as
+    /// [`call_by_name`](Self::call_by_name) does once it looked the method up.
+    pub fn call_method_value<'a>(
+        scope: &'a Scope<'_>,
+        obj: HandleObject,
+        name: &'static CStr,
+        method: HandleValue,
+        args: &[impl ToJSVal<'a>],
+    ) -> Result<HandleValue<'a>, ExnThrown> {
+        if !is_callable(method) {
             let message = format!("{} is not a function", name.to_string_lossy());
             return Err(crate::error::TypeError(message).throw(scope));
         }
+        let mut args_root = ValueArrayRooter::new(args.len());
+        let args = args_root.root(scope, args)?;
         let mut rval = scope.root_value_mut(UndefinedValue());
         let ok = unsafe {
             wrappers2::JS_CallFunctionValue(
                 scope.cx_mut(),
                 obj,
-                fval.handle(),
+                method,
                 &args.handles(),
                 rval.reborrow(),
             )
         };
         ExnThrown::check(ok)?;
         Ok(rval.handle())
+    }
+
+    /// The property `name` of `obj`, or `None` if it is a function of the current realm that runs
+    /// `native`, whose body the caller can run without a call through JavaScript then. The value can
+    /// be anything, and [`call_method_value`](Self::call_method_value) calls it. Panics if `name` is
+    /// an array index.
+    pub fn replaced_method<'a>(
+        scope: &'a Scope<'_>,
+        obj: HandleObject,
+        name: &'static CStr,
+        native: unsafe extern "C" fn(*mut mozjs::context::RawJSContext, u32, *mut Value) -> bool,
+    ) -> Result<Option<HandleValue<'a>>, ExnThrown> {
+        let id = crate::class::get_or_init_property_id(scope, name)?;
+        let mut method = scope.root_value_mut(UndefinedValue());
+        // SAFETY: the handles are rooted.
+        let ok =
+            unsafe { wrappers2::JS_GetPropertyById(scope.cx_mut(), obj, id, method.reborrow()) };
+        ExnThrown::check(ok)?;
+        let method = method.handle();
+        // SAFETY: `method` is rooted, so an object it holds is live. The global is only read of a
+        // function, which isn't a wrapper.
+        let own = method.is_object()
+            && unsafe {
+                mozjs::jsapi::JS_IsNativeFunction(method.to_object(), Some(native))
+                    && mozjs::jsapi::JS::GetNonCCWObjectGlobal(method.to_object())
+                        == scope.global_ptr()
+            };
+        Ok((!own).then_some(method))
     }
 
     /// Call a function object with a given `this` value. A `fun` that isn't callable throws the
@@ -319,6 +359,19 @@ impl<'s> Stack<'s, Function> {
             unsafe { wrappers2::JS_GetFunctionLength(scope.cx_mut(), fun_handle, &mut length) };
         ExnThrown::check(ok)?;
         Ok(length)
+    }
+
+    /// The script of this function, or `None` for a native function.
+    pub fn script<'r>(
+        &self,
+        scope: &'r Scope<'_>,
+    ) -> Option<mozjs::gc::Handle<'r, *mut mozjs::jsapi::JSScript>> {
+        let fun_nn =
+            NonNull::new(self.as_function_ptr()).expect("function object has no JSFunction");
+        let fun_handle = scope.root_function(fun_nn);
+        // SAFETY: the function is rooted.
+        let script = unsafe { wrappers2::JS_GetFunctionScript(scope.cx_mut(), fun_handle) };
+        NonNull::new(script).map(|script| scope.root_script(script))
     }
 
     // ---------------------------------------------------------------------------
@@ -516,6 +569,12 @@ impl<'a> CallbackArgs<'a> {
         }
     }
 
+    /// The arguments from index `start` on, in order. Empty if `start` is at least
+    /// [`len`](Self::len).
+    pub fn rest(&'a self, start: u32) -> Vec<HandleValue<'a>> {
+        (start..self.len()).map(|i| self.get(i)).collect()
+    }
+
     /// Argument `i` without rooting it, for an immediate type check.
     #[inline]
     fn raw(&self, i: u32) -> Value {
@@ -568,6 +627,15 @@ impl<'a> CallbackArgs<'a> {
         match self.source {
             ArgsSource::Call(args) => args.thisv().get(),
             ArgsSource::Values(_) => crate::value::undefined(),
+        }
+    }
+
+    /// The `new.target` of a constructor call, or `undefined` for a plain call.
+    #[inline]
+    pub fn new_target(&self) -> Value {
+        match self.source {
+            ArgsSource::Call(args) if args.is_constructing() => args.new_target().get(),
+            _ => crate::value::undefined(),
         }
     }
 

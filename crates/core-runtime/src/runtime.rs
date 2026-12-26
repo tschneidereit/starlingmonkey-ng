@@ -78,6 +78,18 @@ impl<F: Copy + PartialEq> HookList<F> {
     }
 }
 
+/// The options of the realm of a new global of the runtime on this thread, as
+/// [`Runtime::realm_options`] returns them.
+///
+/// # Panics
+///
+/// Panics outside `Runtime::init`..`Runtime::drop`.
+pub fn realm_options() -> RealmOptions {
+    current()
+        .expect("a runtime is running on this thread")
+        .realm_options()
+}
+
 js::instance_local! {
     static GLOBAL_INITIALIZERS: HookList<GlobalInitFn> = const { HookList::new() };
 }
@@ -295,7 +307,7 @@ pub struct Runtime {
     /// loops across concurrent invocations.
     invocations: RefCell<InvocationRegistry>,
     /// Whether globals define `SharedArrayBuffer` and `Atomics`, from
-    /// [`RuntimeConfig::shared_memory`].
+    /// [`RuntimeConfig::shared_memory_enabled`].
     shared_memory: bool,
 }
 
@@ -329,11 +341,18 @@ impl Runtime {
     /// read, throws, or leaves asynchronous work behind.
     pub fn init(config: &RuntimeConfig) -> Result<Rc<Self>, String> {
         crate::config::set_web_security_restrictions(config.web_security_restrictions());
+        event_loop::set_blocking_host_io_while_serving(config.allow_blocking_host_io);
         // SAFETY: no parent runtime is given, which is the only condition.
         let mut mozjs_rt =
             unsafe { MozJSRuntime::create_with_internal_job_queues(engine_handle(), None) };
         js::gc::init(mozjs_rt.cx());
+        js::watchdog::install(mozjs_rt.cx());
+        js::realm::install(mozjs_rt.cx());
         js::context::set_async_stack_capture(mozjs_rt.cx(), !config.async_stacks);
+        #[cfg(target_arch = "wasm32")]
+        if let Some(limit) = config.recursion_limit {
+            js::context::set_wasi_recursion_depth_limit(mozjs_rt.cx(), limit);
+        }
 
         let rt = Rc::new(Self {
             mozjs_rt: UnsafeCell::new(mozjs_rt),
@@ -341,7 +360,7 @@ impl Runtime {
             modules: module::ModuleState::default(),
             finalization: crate::finalization::FinalizationState::default(),
             invocations: RefCell::new(InvocationRegistry::new()),
-            shared_memory: config.shared_memory,
+            shared_memory: config.shared_memory_enabled(),
         });
 
         // Set before anything can call back into us. Cleared by the `Drop` impl.
@@ -371,6 +390,7 @@ impl Runtime {
         // Ensure `FinalizationRegistry` callbacks get run.
         crate::finalization::install(rt.mozjs_rt_mut().cx());
 
+        rt.modules.node_compat.set(config.node_compat);
         if rt.shared_memory {
             js::context::set_futex_can_wait(rt.mozjs_rt_mut().cx());
         }
@@ -378,8 +398,10 @@ impl Runtime {
 
         // Create the default global and register builtins.
         drop(rt.new_global()?);
-        js::jobs::track_unhandled_rejections(&rt.default_global());
+        js::jobs::track_unhandled_rejections(&rt.default_global())
+            .map_err(|_| "Failed to set up promise rejection tracking".to_string())?;
         if config.pre_initialize {
+            rt.modules.prefetched.borrow_mut().with_dynamic_imports = true;
             let scope = rt.default_global();
             // SAFETY: the context lives as long as `rt`, whose `Drop` stops the recording.
             unsafe { js::stack::record_origins(Some(scope.raw_cx_no_gc())) };
@@ -437,8 +459,8 @@ impl Runtime {
     }
 
     /// The options of the realm of a new global: its private data is traced, and it defines
-    /// `SharedArrayBuffer` and `Atomics` if [`RuntimeConfig::shared_memory`] is set.
-    fn realm_options(&self) -> RealmOptions {
+    /// `SharedArrayBuffer` and `Atomics` if [`RuntimeConfig::shared_memory_enabled`] is set.
+    pub fn realm_options(&self) -> RealmOptions {
         // Trace any private data a global initializer stores on the
         // global via `set_global_private_and_proto`.
         let mut options = RealmOptions::default();
@@ -511,6 +533,11 @@ impl Runtime {
         unsafe { JS_GetRuntime(rt.cx_no_gc()) }
     }
 
+    /// Whether Node.js compatibility is enabled.
+    pub fn node_compat(&self) -> bool {
+        self.modules.node_compat.get()
+    }
+
     /// Create a `Scope` for the current realm.
     ///
     /// # Safety
@@ -581,9 +608,11 @@ impl Drop for Runtime {
         }
         // SAFETY: stopping the recording has no precondition.
         unsafe { js::stack::record_origins(None) };
-        // The tracked promises and held jobs are rooted, so they go while the context is alive.
+        // The tracked promises, held jobs and async contexts are rooted, so they go while the
+        // context is alive.
         js::jobs::clear_unhandled_rejections();
         js::jobs::clear_held_jobs();
+        js::async_context::clear();
         // Futures left by loops that were never canceled, and those spawned with no loop active,
         // have to go while the context is alive.
         js::promise::cancel_all_pending_futures();

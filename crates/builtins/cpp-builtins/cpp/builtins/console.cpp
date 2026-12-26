@@ -452,11 +452,22 @@ namespace {
 // the context of the console call, and it returns whether it handled the message.
 std::atomic<bool (*)(JSContext *cx, uint8_t level, const char *msg, size_t len)> console_sink{
     nullptr};
+// Cleared by `starling_set_console_level_prefixes`, which leaves `warn` and `error` messages on
+// stderr unprefixed.
+std::atomic<bool> level_prefixes{true};
 } // namespace
 
 extern "C" void starling_set_console_sink(bool (*sink)(JSContext *cx, uint8_t level,
                                                        const char *msg, size_t len)) {
   console_sink.store(sink, std::memory_order_relaxed);
+}
+
+extern "C" void starling_set_console_level_prefixes(bool enabled) {
+  level_prefixes.store(enabled, std::memory_order_relaxed);
+}
+
+extern "C" bool starling_console_level_prefixes() {
+  return level_prefixes.load(std::memory_order_relaxed);
 }
 
 // Write `text` to `stream` and flush it. If the descriptor doesn't block, this waits whenever it
@@ -484,9 +495,9 @@ static void write_whole(FILE *stream, std::string_view text) {
 
 // If a sink is set, the message and its level are passed to it. If no sink is set, or the sink
 // doesn't handle the message, `log`, `info`, `debug`, `group` and `groupCollapsed` print the bare
-// message on stdout, `warn` and `error` print it on stderr, prefixed with the level, and
-// `groupEnd` doesn't print anything. The message is written with its length, so NUL characters in
-// it are printed too.
+// message on stdout, `warn` and `error` print it on stderr, prefixed with the level unless
+// `starling_set_console_level_prefixes` turned that off, and `groupEnd` doesn't print anything. The
+// message is written with its length, so NUL characters in it are printed too.
 __attribute__((weak))
 void builtin_impl_console_log(JSContext *cx, Console::LogType log_ty, std::string_view msg) {
   if (auto sink = console_sink.load(std::memory_order_relaxed)) {
@@ -494,6 +505,7 @@ void builtin_impl_console_log(JSContext *cx, Console::LogType log_ty, std::strin
       return;
     }
   }
+  bool prefixed = level_prefixes.load(std::memory_order_relaxed);
   FILE *stream = stdout;
   const char *prefix = "";
   switch (log_ty) {
@@ -501,11 +513,11 @@ void builtin_impl_console_log(JSContext *cx, Console::LogType log_ty, std::strin
     return;
   case Console::LogType::Warn:
     stream = stderr;
-    prefix = "Warn: ";
+    prefix = prefixed ? "Warn: " : "";
     break;
   case Console::LogType::Error:
     stream = stderr;
-    prefix = "Error: ";
+    prefix = prefixed ? "Error: " : "";
     break;
   default:
     break;

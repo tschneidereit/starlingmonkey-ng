@@ -13,10 +13,14 @@ profilemozjs = ['js/profilemozjs']
 
 [dependencies]
 clap.workspace = true
+commonjs-lexer.workspace = true
 wit-name-mapping.workspace = true
 event-listener.workspace = true
+futures-channel.workspace = true
 futures-lite = "2"
+futures-util.workspace = true
 js.workspace = true
+memchr.workspace = true
 oxc_resolver.workspace = true
 platform.workspace = true
 shlex = "2"

@@ -34,7 +34,7 @@
 
 use core_runtime::{jsclass, jsmethods};
 use js::conversion::FromJSVal;
-use js::error::{throw_type_error, ExnThrown};
+use js::error::{throw_type_error, ExnThrown, ThrowException, TypeError};
 use js::function::{cast_payload, CallbackArgs};
 use js::gc::handle::{Heap, OptionHeapExt, RootedHeap};
 use js::gc::scope::Scope;
@@ -141,8 +141,10 @@ pub fn stream_from_handle(scope: &Scope<'_>, index: u32, handle: u32) -> Result<
     let ty = wit_stream(index as usize);
     if elem_is_u8(ty.ty()) {
         let reader = StreamReader::new(handle, u8_stream_vtable(ty, index));
-        let (stream, _) =
-            NativeByteSource::create_stream(scope, IncomingBody::from_stream(reader))?;
+        let body = IncomingBody::from_stream(reader);
+        let (stream, _) = NativeByteSource::create_stream(scope, body, |scope, error| {
+            TypeError(format!("the stream could not be read: {error}")).throw(scope)
+        })?;
         return Ok(stream.as_value());
     }
     let reader = StreamReader::new(handle, generic_stream_vtable(ty, index));

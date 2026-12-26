@@ -20,9 +20,32 @@ pub struct RuntimeConfig {
     #[arg(default_value = "./index.js")]
     pub script_path: String,
 
+    /// The arguments after the script path, which the script receives in `process.argv` with
+    /// `--node-compat`.
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    pub script_args: Vec<String>,
+
     /// Evaluate inline script instead of a file.
     #[arg(short = 'e', long = "eval")]
     pub eval_script: Option<String>,
+
+    /// Evaluate inline script instead of a file, and with `--node-compat`, print its completion
+    /// value when the process exits. Parsing moves it to `eval_script` and sets `print_eval`.
+    /// Without a script, `-p` prints the completion value of the `-e` script, and `-pe` is
+    /// `-p -e`.
+    #[arg(
+        short = 'p',
+        long = "print",
+        num_args = 0..=1,
+        default_missing_value = "",
+        value_name = "SCRIPT",
+        help = "As -e, and with --node-compat print the result at exit. Without a script, print the result of the -e script"
+    )]
+    pub print_script: Option<String>,
+
+    /// Whether `eval_script` came from `-p`.
+    #[arg(skip)]
+    pub print_eval: bool,
 
     /// Path to an initialization script (runs in the default global, as a
     /// classic script, before the content script; must complete synchronously).
@@ -56,6 +79,36 @@ pub struct RuntimeConfig {
     /// Use classic (non-module) script mode.
     #[arg(long = "legacy-script")]
     pub legacy_script: bool,
+
+    /// Enable Node.js compatibility: the `node:` builtin modules, the Node globals (`process`,
+    /// `Buffer`, `global`, `setImmediate`, `clearImmediate`), CommonJS modules, and the `node`
+    /// condition in package `exports` resolution.
+    #[arg(long = "node-compat")]
+    pub node_compat: bool,
+
+    /// Accept Node.js runtime flags, such as `--expose-gc` or `--no-warnings`, before the script
+    /// path. Options of this runtime keep their meaning, and every other option before the script
+    /// path is a Node.js flag, written as `--name` or `--name=value`. The flags appear in
+    /// `process.execArgv`. See `docs/node-compat.md` for the flags that take effect, and for those
+    /// that are rejected.
+    #[arg(long = "allow-node-runtime-flags", requires = "node_compat")]
+    pub allow_node_runtime_flags: bool,
+
+    /// The Node.js runtime flags `--allow-node-runtime-flags` accepted, as given.
+    #[arg(skip)]
+    pub node_runtime_flags: Vec<String>,
+
+    /// Let synchronous APIs block on host I/O, such as reading a file, while serving requests.
+    /// Blocking stalls every request the instance serves concurrently, so this is off by default,
+    /// and such calls throw instead.
+    #[arg(long = "allow-blocking-host-io")]
+    pub allow_blocking_host_io: bool,
+
+    /// With `--node-compat`, let `http.Server.listen()` in a script run as a command accept HTTP
+    /// connections on a TCP port, through `net.Server`. Without it, `listen()` emits
+    /// `ERR_SERVE_MODE_REQUIRED` there. Has no effect with `--serve`.
+    #[arg(long = "node-http-listen")]
+    pub node_http_listen: bool,
 
     /// Enable WPT (Web Platform Tests) mode.
     #[arg(long = "wpt-mode")]
@@ -123,7 +176,9 @@ pub struct RuntimeConfig {
     pub response_body_timeout: Option<Duration>,
 
     /// Stop waiting for the promises a served request passed to `FetchEvent#waitUntil` after this
-    /// many seconds, counted from the response being fully sent.
+    /// many seconds, counted from the response being fully sent. With `--node-compat`, all work left
+    /// after the responses, including open sockets, ends once no request was in progress for this
+    /// many seconds.
     ///
     /// No limit by default, except in `--wpt-mode`, where it's 120 seconds. Fractions such as
     /// `0.25` are accepted. `0` means no limit.
@@ -133,12 +188,35 @@ pub struct RuntimeConfig {
     /// Bound everything a served request runs, dispatch through `waitUntil` work, by this many
     /// seconds of wall clock, however the per-phase timeouts divide it. Each phase runs under the
     /// smaller of its own timeout and what is left of this one, so a phase timeout longer than it
-    /// is rejected.
+    /// is rejected. With `--node-compat`, the work left after the response isn't bounded.
     ///
     /// No limit by default (also in `--wpt-mode`, whose per-phase defaults already bound a run).
     /// Fractions such as `0.25` are accepted. `0` means no limit.
     #[arg(long = "end-to-end-timeout", value_name = "SECONDS", value_parser = parse_seconds)]
     pub end_to_end_timeout: Option<Duration>,
+
+    /// With `--node-compat`, how many seconds the timers a served request leaves behind keep a wasm
+    /// instance alive, in total per request, if nothing else does. This includes timers that such
+    /// timers start. Only referenced timers of `setTimeout` keep an instance alive, and those of
+    /// `setInterval` don't. Afterwards, the timers wait until something else keeps the instance alive,
+    /// such as another request.
+    ///
+    /// The default is 0.2. Fractions are accepted. `0` means no limit. Wasm only.
+    #[cfg(target_arch = "wasm32")]
+    #[arg(long = "timers-timeout", value_name = "SECONDS", value_parser = parse_seconds)]
+    pub timers_timeout: Option<Duration>,
+
+    /// The nesting depth of recursion at which JavaScript and recursive builtins, such as
+    /// `util.inspect`, throw a stack overflow error. wasm code can't check its native stack, so
+    /// this depth bounds recursion on wasm instead. The default is 350, for wasmtime's default
+    /// native stack of 512 KiB (`-W max-wasm-stack`). Keep the depth at most 350 for each 512 KiB
+    /// of native stack. A depth above that lets deep values exhaust the native stack, which traps
+    /// and ends the instance.
+    ///
+    /// At least 2. Wasm only: natively, the thread's stack size bounds recursion.
+    #[cfg(target_arch = "wasm32")]
+    #[arg(long = "recursion-limit", value_name = "DEPTH", value_parser = parse_recursion_limit)]
+    pub recursion_limit: Option<u32>,
 
     /// Limits applied for native builds. On Wasm, `wasi:http` enforces equivalents.
     #[cfg(not(target_arch = "wasm32"))]
@@ -152,7 +230,7 @@ pub struct RuntimeConfig {
     pub pre_initialize: bool,
 
     /// Define `SharedArrayBuffer` and `Atomics` on every global, and let `Atomics.wait` block,
-    /// without cross-origin isolation.
+    /// without cross-origin isolation. `--node-compat` implies it.
     #[arg(skip)]
     pub shared_memory: bool,
 }
@@ -161,6 +239,12 @@ impl RuntimeConfig {
     /// Whether to use ES module mode (the default, unless --legacy-script).
     pub fn module_mode(&self) -> bool {
         !self.legacy_script
+    }
+
+    /// Whether shared memory is enabled: with [`shared_memory`](Self::shared_memory), and with
+    /// `--node-compat`.
+    pub fn shared_memory_enabled(&self) -> bool {
+        self.shared_memory || self.node_compat
     }
 
     /// The effective request-restrictions setting: an explicit
@@ -183,6 +267,15 @@ impl RuntimeConfig {
     /// The effective `--waituntil-timeout`, or `None` for no limit.
     pub fn waituntil_timeout(&self) -> Option<Duration> {
         serve_timeout(self.waituntil_timeout, self.wpt_mode)
+    }
+
+    /// The effective `--timers-timeout`, or `None` for no limit.
+    #[cfg(target_arch = "wasm32")]
+    pub fn timers_timeout(&self) -> Option<Duration> {
+        serve_timeout(
+            self.timers_timeout.or(Some(DEFAULT_TIMERS_TIMEOUT)),
+            self.wpt_mode,
+        )
     }
 
     /// The effective `--end-to-end-timeout`, or `None` for no limit. Never defaulted by
@@ -241,12 +334,41 @@ impl RuntimeConfig {
     ///
     /// Splits the string on whitespace, respecting single/double quotes.
     pub fn from_arg_string(args: &str) -> Result<Self, clap::Error> {
-        Self::try_parse_from(split_args(args)?)
+        Self::from_args(split_args(args)?)
     }
 
     /// Parse from WASI CLI arguments (as provided by the host).
+    ///
+    /// If `--node-compat` comes before the script path, everything after the script path is a
+    /// script argument. With `--allow-node-runtime-flags`, the options before the script path that
+    /// aren't options of this runtime become [`node_runtime_flags`](Self::node_runtime_flags)
+    /// instead of usage errors.
     pub fn from_args(args: impl IntoIterator<Item = String>) -> Result<Self, clap::Error> {
-        Self::try_parse_from(args)
+        let (args, node_flags) = prepare_args(args.into_iter().collect());
+        let matches = <Self as clap::CommandFactory>::command().try_get_matches_from(args)?;
+        let mut config = <Self as clap::FromArgMatches>::from_arg_matches(&matches)?;
+        config.node_runtime_flags = node_flags;
+        if let Some(script) = config.print_script.take() {
+            config.print_eval = true;
+            match config.eval_script {
+                None => config.eval_script = Some(script),
+                Some(_) if script.is_empty() => {}
+                Some(_) => {
+                    return Err(clap::Error::raw(
+                        clap::error::ErrorKind::ArgumentConflict,
+                        "`-p` with a script can't be combined with `-e`",
+                    ))
+                }
+            }
+        }
+        // With `-e` or `-p`, every positional argument is a script argument.
+        if config.eval_script.is_some()
+            && matches.value_source("script_path") == Some(clap::parser::ValueSource::CommandLine)
+        {
+            let first = std::mem::replace(&mut config.script_path, "./index.js".into());
+            config.script_args.insert(0, first);
+        }
+        Ok(config)
     }
 
     /// Parse from the STARLINGMONKEY_CONFIG environment variable.
@@ -645,6 +767,10 @@ fn serve_timeout(timeout: Option<Duration>, wpt_mode: bool) -> Option<Duration> 
 /// is merely slow still reports a result and only a genuinely stuck one is cut off.
 const WPT_SERVE_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// The default of `--timers-timeout`.
+#[cfg(target_arch = "wasm32")]
+const DEFAULT_TIMERS_TIMEOUT: Duration = Duration::from_millis(200);
+
 /// Parse a serve-mode timeout given in seconds, whole (`30`) or fractional (`0.25`). Negative,
 /// non-finite and out-of-range values are refused.
 fn parse_seconds(value: &str) -> Result<Duration, String> {
@@ -654,6 +780,154 @@ fn parse_seconds(value: &str) -> Result<Duration, String> {
         .ok()
         .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
         .ok_or_else(|| format!("{value:?} is not a number of seconds (try 30 or 0.25)"))
+}
+
+/// Parse a `--recursion-limit` depth. SpiderMonkey counts each recursion check's own level
+/// against the limit, so with a limit of 0 or 1 no check passes, and setting up the globals fails.
+#[cfg(any(target_arch = "wasm32", test))]
+fn parse_recursion_limit(value: &str) -> Result<u32, String> {
+    match value.trim().parse::<u32>() {
+        Ok(depth) if depth >= 2 => Ok(depth),
+        _ => Err(format!("{value:?} is not a depth of at least 2")),
+    }
+}
+
+/// The index in `args`, the program name followed by the command line, of the first argument that
+/// is neither an option nor an option's value: the script path, a script argument if `-e` or `-p`
+/// is given, or `--`. If there is none, the length of `args`.
+///
+/// Every other argument that starts with `-` counts as an option, also if [`RuntimeConfig`] doesn't
+/// have it.
+pub fn script_index(args: &[String]) -> usize {
+    OptionTable::new().script_index(args)
+}
+
+/// Prepare `args`, the program name followed by the command line, for `clap`. Returns the prepared
+/// arguments and the Node.js runtime flags in their order.
+///
+/// Only the options before [`script_index`] are changed: `-pe` and `-ep` become `-p -e`, as Node.js
+/// reads them. If `--allow-node-runtime-flags` is one of the options, those that [`RuntimeConfig`]
+/// doesn't have are split out as Node.js flags. A Node.js flag's value therefore has to be given
+/// with `=`. If `--node-compat` is one of the options, everything after the script path is a script
+/// argument, as in Node.js. Otherwise, options are also accepted after the script path.
+fn prepare_args(args: Vec<String>) -> (Vec<String>, Vec<String>) {
+    let table = OptionTable::new();
+    let script = table.script_index(&args);
+    let (options, script_and_args) = args.split_at(script);
+    let has = |name: &str| options.iter().any(|option| option == name);
+    let allow_node_flags = has("--allow-node-runtime-flags");
+
+    let mut prepared = Vec::with_capacity(args.len() + 2);
+    let mut node_flags = Vec::new();
+    prepared.extend(options.first().cloned());
+    let mut rest = options.get(1..).unwrap_or_default();
+    while let Some(option) = rest.first() {
+        let (with_value, after) = rest.split_at(table.span(rest));
+        rest = after;
+        if is_print_eval(option) {
+            prepared.extend(["-p".to_string(), "-e".to_string()]);
+            prepared.extend_from_slice(&with_value[1..]);
+        } else if allow_node_flags && table.value_of(option).is_none() {
+            node_flags.push(option.clone());
+        } else {
+            prepared.extend_from_slice(with_value);
+        }
+    }
+    if has("--node-compat") && script_and_args.first().is_some_and(|arg| arg != "--") {
+        prepared.push("--".to_string());
+    }
+    prepared.extend_from_slice(script_and_args);
+    (prepared, node_flags)
+}
+
+/// Whether `arg` is `-pe` or `-ep`.
+fn is_print_eval(arg: &str) -> bool {
+    arg == "-pe" || arg == "-ep"
+}
+
+/// How an option of this runtime gets its value.
+enum OptionValue {
+    /// From the next argument.
+    Required,
+    /// From the next argument, if it isn't an option.
+    Optional,
+    /// From the argument itself, or the option takes none.
+    Given,
+}
+
+/// The options of [`RuntimeConfig`].
+struct OptionTable(clap::Command);
+
+impl OptionTable {
+    fn new() -> Self {
+        let mut command = <RuntimeConfig as clap::CommandFactory>::command();
+        command.build();
+        Self(command)
+    }
+
+    /// How the option `arg` gets its value. For a cluster of short options, such as `-ve`, this is
+    /// how the first of them that takes a value gets it. `None` if [`RuntimeConfig`] doesn't have
+    /// the option, or one of the cluster.
+    fn value_of(&self, arg: &str) -> Option<OptionValue> {
+        if is_print_eval(arg) {
+            return Some(OptionValue::Required);
+        }
+        let takes = |option: &clap::Arg| match option.get_num_args() {
+            Some(range) if range.min_values() > 0 => OptionValue::Required,
+            Some(range) if range.max_values() > 0 => OptionValue::Optional,
+            _ => OptionValue::Given,
+        };
+        if let Some(long) = arg.strip_prefix("--") {
+            let (name, value) = match long.split_once('=') {
+                Some((name, value)) => (name, Some(value)),
+                None => (long, None),
+            };
+            let option = self
+                .0
+                .get_arguments()
+                .find(|option| option.get_long() == Some(name))?;
+            return Some(match value {
+                Some(_) => OptionValue::Given,
+                None => takes(option),
+            });
+        }
+        let mut cluster = arg.strip_prefix('-')?.chars();
+        while let Some(short) = cluster.next() {
+            let option = self
+                .0
+                .get_arguments()
+                .find(|option| option.get_short() == Some(short))?;
+            match takes(option) {
+                OptionValue::Given => {}
+                // The rest of the cluster is the value, as in `-e1`.
+                _ if !cluster.as_str().is_empty() => return Some(OptionValue::Given),
+                value => return Some(value),
+            }
+        }
+        Some(OptionValue::Given)
+    }
+
+    /// The number of arguments the option at the start of `args` takes up, including its value.
+    fn span(&self, args: &[String]) -> usize {
+        let has_value = match args.first().and_then(|option| self.value_of(option)) {
+            Some(OptionValue::Required) => args.len() > 1,
+            Some(OptionValue::Optional) => args.get(1).is_some_and(|next| !next.starts_with('-')),
+            Some(OptionValue::Given) | None => false,
+        };
+        1 + usize::from(has_value)
+    }
+
+    /// See [`script_index`].
+    fn script_index(&self, args: &[String]) -> usize {
+        let mut index = 1.min(args.len());
+        while args
+            .get(index)
+            .is_some_and(|arg| arg.starts_with('-') && arg != "-" && arg != "--")
+        {
+            index += self.span(&args[index..]);
+        }
+        index
+    }
 }
 
 /// Split an argument string into individual arguments, respecting quotes.
@@ -680,6 +954,18 @@ mod tests {
         assert!(config.debug.is_none());
         assert!(!config.async_stacks);
         assert!(!config.wpt_mode);
+    }
+
+    #[test]
+    fn recursion_limit_is_at_least_2() {
+        for value in ["0", "1", "-1", "deep"] {
+            assert_eq!(
+                parse_recursion_limit(value),
+                Err(format!("{value:?} is not a depth of at least 2"))
+            );
+        }
+        assert_eq!(parse_recursion_limit("2"), Ok(2));
+        assert_eq!(parse_recursion_limit("350"), Ok(350));
     }
 
     #[test]
@@ -1119,5 +1405,168 @@ mod tests {
         assert_eq!(base_path("app.js"), cwd);
         assert_eq!(base_path("/srv/js/app.js"), Path::new("/srv/js"));
         assert_eq!(base_path("sub/dir/app.js"), cwd.join("sub/dir"));
+    }
+
+    /// With `--node-compat`, script arguments that look like runtime options are script arguments.
+    #[test]
+    fn arguments_after_the_script_path_belong_to_a_node_compat_script() {
+        for script_args in [
+            &["-p", "8080"][..],
+            &["-v"],
+            &["--eval=1", "x"],
+            &["-pe", "1"],
+            &["--node-compat"],
+            &["--", "-p"],
+            &["a", "--serve", "1"],
+        ] {
+            for before in [
+                &["starling", "--node-compat"][..],
+                &["starling", "--node-compat", "--"],
+                &["starling", "--init-location", "http://a/", "--node-compat"],
+                &["starling", "--node-compat", "-vi", "init.js"],
+            ] {
+                let args = [before, &["app.js"][..], script_args].concat();
+                let config = RuntimeConfig::from_args(args.iter().map(|arg| arg.to_string()))
+                    .unwrap_or_else(|error| panic!("{args:?}: {error}"));
+                assert_eq!(config.script_path, "app.js", "{args:?}");
+                assert_eq!(config.script_args, script_args, "{args:?}");
+                assert!(config.eval_script.is_none(), "{args:?}");
+            }
+        }
+
+        let config = RuntimeConfig::from_arg_string("--node-compat -e 1+1 a -p 2").unwrap();
+        assert_eq!(config.eval_script.as_deref(), Some("1+1"));
+        assert!(!config.print_eval);
+        assert_eq!(config.script_args, ["a", "-p", "2"]);
+    }
+
+    /// Without `--node-compat` before the script path, options are accepted after it.
+    #[test]
+    fn options_after_the_script_path_are_parsed_without_node_compat() {
+        let config = RuntimeConfig::from_arg_string("app.js --legacy-script -i init.js").unwrap();
+        assert_eq!(config.script_path, "app.js");
+        assert!(!config.module_mode());
+        assert_eq!(config.initializer_script_path.as_deref(), Some("init.js"));
+        let config = RuntimeConfig::from_arg_string("app.js --node-compat").unwrap();
+        assert!(config.node_compat);
+    }
+
+    /// `-pe` is split after an option whose value is a separate argument.
+    #[test]
+    fn print_eval_is_split_after_an_option_with_a_value() {
+        for args in ["-i init.js -pe 1+1 a", "-i init.js -v -ep 1+1 a"] {
+            let config = RuntimeConfig::from_arg_string(&format!("--node-compat {args}")).unwrap();
+            assert_eq!(config.eval_script.as_deref(), Some("1+1"), "{args}");
+            assert!(config.print_eval, "{args}");
+            assert_eq!(config.script_args, ["a"], "{args}");
+        }
+    }
+
+    #[test]
+    fn script_index_skips_options_and_their_values() {
+        for (args, expected) in [
+            ("", 1),
+            ("app.js -v", 1),
+            ("-v app.js", 2),
+            ("-e 1 app.js", 3),
+            ("-e1 app.js", 2),
+            ("-ve 1 app.js", 3),
+            ("-vp 1 app.js", 3),
+            ("-p -e 1 app.js", 4),
+            ("-pe 1 app.js", 3),
+            ("--eval=1 app.js", 2),
+            ("--unknown app.js", 2),
+            ("-v -- app.js", 2),
+            ("-e", 2),
+        ] {
+            let args = split_args(args).unwrap();
+            assert_eq!(script_index(&args), expected, "{args:?}");
+        }
+        assert_eq!(script_index(&[]), 0);
+    }
+
+    #[test]
+    fn node_runtime_flags_are_split_out_before_the_script_path() {
+        let config = RuntimeConfig::from_arg_string(
+            "--node-compat --expose-gc --allow-node-runtime-flags -v --title=foo \
+             --init-location http://example.com/ --expose_internals app.js",
+        )
+        .unwrap();
+        assert_eq!(
+            config.node_runtime_flags,
+            ["--expose-gc", "--title=foo", "--expose_internals"]
+        );
+        assert_eq!(config.script_path, "app.js");
+        assert!(config.verbose);
+        assert_eq!(config.init_location.as_deref(), Some("http://example.com/"));
+    }
+
+    #[test]
+    fn node_runtime_flags_are_split_out_around_an_eval_script() {
+        let config = RuntimeConfig::from_arg_string(
+            "--node-compat --allow-node-runtime-flags -e 1+1 --pending-deprecation",
+        )
+        .unwrap();
+        assert_eq!(config.eval_script.as_deref(), Some("1+1"));
+        assert_eq!(config.node_runtime_flags, ["--pending-deprecation"]);
+        let config = RuntimeConfig::from_arg_string("--node-compat -e 1+1 a b").unwrap();
+        assert_eq!(config.script_args, ["a", "b"]);
+        let config = RuntimeConfig::from_arg_string("--node-compat -p 1+1 a").unwrap();
+        assert_eq!(config.eval_script.as_deref(), Some("1+1"));
+        assert!(config.print_eval);
+        assert_eq!(config.script_args, ["a"]);
+        assert!(RuntimeConfig::from_arg_string("-e 1 -p 2").is_err());
+        for args in [
+            "-p -e 1+1 a",
+            "--print --eval 1+1 a",
+            "--print --eval=1+1 a",
+            "-pe 1+1 a",
+        ] {
+            let config = RuntimeConfig::from_arg_string(&format!("--node-compat {args}")).unwrap();
+            assert_eq!(config.eval_script.as_deref(), Some("1+1"), "{args}");
+            assert!(config.print_eval, "{args}");
+            assert_eq!(config.script_args, ["a"], "{args}");
+        }
+    }
+
+    #[test]
+    fn node_runtime_flags_end_at_the_script_path_or_a_double_dash() {
+        let config =
+            RuntimeConfig::from_arg_string("--node-compat --allow-node-runtime-flags -- --x")
+                .unwrap();
+        assert_eq!(config.script_path, "--x");
+        assert!(config.node_runtime_flags.is_empty());
+        let config = RuntimeConfig::from_arg_string(
+            "--node-compat --allow-node-runtime-flags app.js --no-warnings x",
+        )
+        .unwrap();
+        assert!(config.node_runtime_flags.is_empty());
+        assert_eq!(config.script_args, ["--no-warnings", "x"]);
+    }
+
+    #[test]
+    fn node_runtime_flags_are_unknown_options_without_the_option() {
+        let error = RuntimeConfig::from_arg_string("--node-compat --expose-gc app.js").unwrap_err();
+        assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
+        let config = RuntimeConfig::from_arg_string("--node-compat app.js").unwrap();
+        assert!(config.node_runtime_flags.is_empty());
+    }
+
+    #[test]
+    fn node_runtime_flags_require_node_compat() {
+        let error = RuntimeConfig::from_arg_string("--allow-node-runtime-flags --expose-gc app.js")
+            .unwrap_err();
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+    }
+
+    #[test]
+    fn help_is_a_runtime_option_with_node_runtime_flags() {
+        let error =
+            RuntimeConfig::from_arg_string("--node-compat --allow-node-runtime-flags --help")
+                .unwrap_err();
+        assert_eq!(error.kind(), clap::error::ErrorKind::DisplayHelp);
     }
 }

@@ -45,7 +45,8 @@ fn pending_work_is_reported_with_its_origin() {
     // A loop without tasks or futures can be snapshotted.
     assert!(EventLoop::new().ensure_idle_for_snapshot().is_ok());
 
-    // Timers are not reported: a timeout, and an interval that has fired and re-queued itself.
+    // Timers are not reported: a timeout, an interval that has fired and re-queued itself, and an
+    // unreferenced timer.
     {
         let el = EventLoop::new();
         eval_on(
@@ -54,8 +55,13 @@ fn pending_work_is_reported_with_its_origin() {
             "timers.js",
             "globalThis.ticks = 0;\n\
              globalThis.timeout = setTimeout(() => {}, 60000);\n\
-             globalThis.interval = setInterval(() => { globalThis.ticks++; }, 0);",
+             globalThis.interval = setInterval(() => { globalThis.ticks++; }, 0);\n\
+             globalThis.unref = setTimeout(() => {}, 60000);",
         );
+        let id = evaluate_with_filename(&scope, "globalThis.unref", "id.js", 1)
+            .unwrap()
+            .to_number() as u64;
+        el.set_js_timer_ref(id, false);
         while evaluate_with_filename(&scope, "globalThis.ticks", "ticks.js", 1)
             .unwrap()
             .to_int32()
@@ -65,7 +71,7 @@ fn pending_work_is_reported_with_its_origin() {
             with_event_loop(&el, |el| el.step(&scope));
         }
         assert!(el.ensure_idle_for_snapshot().is_ok());
-        assert_eq!(el.len(), 2, "the timers stay queued");
+        assert_eq!(el.len(), 3, "the timers stay queued");
     }
 
     // A task without a deadline is reported, and a timer queued with it is not.

@@ -3,8 +3,9 @@
 //! Parsing and serializing `multipart/form-data`.
 //!
 //! The parser follows <https://andreubotella.github.io/multipart-form-data/>, and ignores a
-//! preamble and an epilogue as [RFC 2046] requires. It also supports the extended `filename*`
-//! parameter and base64 parts. The serializer implements the [HTML encoding algorithm].
+//! preamble and an epilogue as [RFC 2046] requires. Like undici, it also supports the extended
+//! `filename*` parameter and base64 parts. The serializer implements the [HTML encoding
+//! algorithm].
 //!
 //! [RFC 2046]: https://www.rfc-editor.org/rfc/rfc2046#section-5.1.1
 //! [HTML encoding algorithm]: https://html.spec.whatwg.org/#multipart/form-data-encoding-algorithm

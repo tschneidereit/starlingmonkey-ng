@@ -178,7 +178,7 @@ impl ReadableByteStreamController {
 
     /// <https://streams.spec.whatwg.org/#rbs-controller-desired-size>
     #[getter]
-    fn desired_size(&self, scope: &Scope<'_>) -> Option<f64> {
+    pub fn desired_size(&self, scope: &Scope<'_>) -> Option<f64> {
         // Step 1: Return ! `ByteStreamControllerGetDesiredSize`(`this`).
         super::algorithms::readable_byte_stream_controller_get_desired_size(scope, self)
     }
@@ -188,8 +188,9 @@ impl ReadableByteStreamController {
     pub fn close(&self, scope: &Scope<'_>) -> Result<(), ExnThrown> {
         // Step 1: If `this`.`[[closeRequested]]` is true, throw a ``TypeError`` exception.
         if self.data().close_requested {
-            return Err(js::error::throw_type_error(
+            return Err(crate::algorithms::throw_invalid_state(
                 scope,
+                "ReadableByteStreamController",
                 c"close() called on a controller that already requested close",
             ));
         }
@@ -197,8 +198,9 @@ impl ReadableByteStreamController {
         //         exception.
         let stream = self.data().stream.get(scope);
         if stream.data().state != ReadableStreamState::Readable {
-            return Err(js::error::throw_type_error(
+            return Err(crate::algorithms::throw_invalid_state(
                 scope,
+                "ReadableByteStreamController",
                 c"close() called on a controller whose stream is not readable",
             ));
         }
@@ -250,23 +252,26 @@ impl ReadableByteStreamController<'_> {
     ) -> Result<(), ExnThrown> {
         // Step 1: If _chunk_.[[ByteLength]] is 0, throw a ``TypeError`` exception.
         if chunk.byte_length() == 0 {
-            return Err(js::error::throw_type_error(
+            return Err(crate::algorithms::throw_invalid_state(
                 scope,
+                "ReadableByteStreamController",
                 c"enqueue() view has a byte length of 0",
             ));
         }
         // Step 2: If _chunk_.[[ViewedArrayBuffer]].[[ByteLength]] is 0, throw a ``TypeError``
         //         exception.
         if chunk.buffer_byte_length(scope)? == 0 {
-            return Err(js::error::throw_type_error(
+            return Err(crate::algorithms::throw_invalid_state(
                 scope,
+                "ReadableByteStreamController",
                 c"enqueue() view's buffer has a byte length of 0",
             ));
         }
         // Step 3: If `this`.`[[closeRequested]]` is true, throw a ``TypeError`` exception.
         if self.data().close_requested {
-            return Err(js::error::throw_type_error(
+            return Err(crate::algorithms::throw_invalid_state(
                 scope,
+                "ReadableByteStreamController",
                 c"enqueue() called on a controller that requested close",
             ));
         }
@@ -274,8 +279,9 @@ impl ReadableByteStreamController<'_> {
         //         exception.
         let stream = self.data().stream.get(scope);
         if stream.data().state != ReadableStreamState::Readable {
-            return Err(js::error::throw_type_error(
+            return Err(crate::algorithms::throw_invalid_state(
                 scope,
+                "ReadableByteStreamController",
                 c"enqueue() called on a controller whose stream is not readable",
             ));
         }

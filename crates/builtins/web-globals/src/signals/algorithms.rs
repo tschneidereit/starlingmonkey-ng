@@ -113,7 +113,7 @@ pub(crate) fn signal_abort<'s>(
     } else {
         let err_val = DOMException::new(
             scope,
-            "signal is aborted without reason".into(),
+            "This operation was aborted".into(),
             "AbortError".into(),
         )?;
         signal.data_mut().abort_reason.set(err_val.as_value());
@@ -185,23 +185,29 @@ fn run_the_abort_steps(
     let reason = signal.data().abort_reason.get(scope);
     // Step 1: `For each` _algorithm_ of _signal_'s `abort algorithms`: run _algorithm_.
     for algorithm in &pending {
-        match algorithm {
+        let result = match algorithm {
             // Remove the event listener this algorithm was added for.
             Pending::RemoveListener(target, listener_id) => {
                 events::algorithms::remove_an_event_listener_by_id(target, *listener_id);
+                continue;
             }
             // Call the registered callback with the signal's abort reason.
             Pending::Native(callback, payload) => {
-                // An abort algorithm is infallible in the spec. A throwing
-                // callback is reported and must not keep the remaining
-                // algorithms, the `abort` event (step 3), or dependent
-                // signals' abort steps (signal abort step 6) from running.
-                if callback(scope, CallbackArgs::from_values(&[reason]), *payload).is_err() {
-                    js::exception::report_and_clear(scope, "abort algorithm");
-                }
-                script_stack_state.clean_up_after_running_script(scope);
+                callback(scope, CallbackArgs::from_values(&[reason]), *payload).map(drop)
             }
+        };
+        // An abort algorithm is infallible in the spec. A throwing callback is
+        // reported and must not keep the remaining algorithms, the `abort`
+        // event (step 3), or dependent signals' abort steps (signal abort step
+        // 6) from running. A failure without a pending exception, such as
+        // terminated JavaScript, is returned instead.
+        if result.is_err() {
+            if !js::exception::is_pending(scope) {
+                return Err(ExnThrown);
+            }
+            js::exception::report_and_clear(scope, "abort algorithm");
         }
+        script_stack_state.clean_up_after_running_script(scope);
     }
 
     // Step 3: `Fire an event` named ``abort`` at _signal_.
@@ -330,7 +336,11 @@ impl Task for AbortTimeoutTask {
         let signal: AbortSignal<'_> = self.signal.take(scope);
         // `Queue a global task` [...] to `signal abort` given _signal_ and a new
         // "``TimeoutError``" ``DOMException``.
-        let reason = DOMException::new(scope, "signal timed out".into(), "TimeoutError".into())?;
+        let reason = DOMException::new(
+            scope,
+            "The operation was aborted due to timeout".into(),
+            "TimeoutError".into(),
+        )?;
         signal_abort(scope, &signal, reason, ScriptStackState::Empty)
     }
 

@@ -116,6 +116,9 @@ pub struct WritableStream {
     /// `None` for a standalone writable or a non-identity transform.
     pub(crate) identity_transform:
         Option<Heap<crate::transform::transform_stream::TransformStreamImpl>>,
+    /// The pending promise returned by [`WritableStream::closed_promise`]. `None` until its first
+    /// call, and once the stream has closed or errored.
+    pub(crate) closed_promise: Option<Heap<js::promise::Promise>>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -131,7 +134,7 @@ pub enum WritableStreamState {
 impl WritableStream {
     /// <https://streams.spec.whatwg.org/#ws-constructor>
     #[constructor]
-    fn new(
+    pub fn new(
         &self,
         scope: &Scope<'_>,
         underlying_sink: Option<HandleValue<'_>>,
@@ -149,9 +152,15 @@ impl WritableStream {
             None => HandleValue::undefined(),
             Some(v) => {
                 if !v.is_object() {
-                    return Err(js::error::throw_type_error(
+                    return Err(js::error::throw_binding_error(
                         scope,
-                        c"WritableStream constructor: underlyingSink must be an object",
+                        &js::class::constructor_site::<WritableStreamImpl>(),
+                        js::error::BindingError::InvalidArgument {
+                            index: 0,
+                            value: v,
+                            message:
+                                c"WritableStream constructor: underlyingSink must be an object",
+                        },
                     ));
                 }
                 v
@@ -162,10 +171,14 @@ impl WritableStream {
         // Step 3: If _underlyingSinkDict_["``type``"] `exists`, throw a ``RangeError`` exception.
         //         This is to allow us to add new potential types in the future, without
         //         backward-compatibility concerns.
-        if underlying_sink_dict.r#type.is_some() {
-            return Err(js::error::throw_range_error(
+        if let Some(sink_type) = underlying_sink_dict.r#type {
+            return Err(crate::algorithms::throw_invalid_value(
                 scope,
+                "WritableStream",
+                js::error::JSExnType::JSEXN_RANGEERR,
                 c"Invalid type is specified",
+                "type",
+                sink_type,
             ));
         }
         // Step 4: Perform ! `InitializeWritableStream`(`this`).
@@ -203,8 +216,9 @@ impl WritableStream {
         // Step 1: If ! `IsWritableStreamLocked`(`this`) is true, return `a promise rejected with` a
         //         ``TypeError`` exception.
         if algorithms::is_writable_stream_locked(self) {
-            return Err(js::error::throw_type_error(
+            return Err(crate::algorithms::throw_invalid_state(
                 scope,
+                "WritableStream",
                 c"Cannot abort a stream that already has a writer",
             ));
         }
@@ -219,20 +233,22 @@ impl WritableStream {
 
     /// <https://streams.spec.whatwg.org/#writablestream-close>
     #[method]
-    fn close<'r>(&self, scope: &'r Scope<'_>) -> Result<Promise<'r>, ExnThrown> {
+    pub fn close<'r>(&self, scope: &'r Scope<'_>) -> Result<Promise<'r>, ExnThrown> {
         // Step 1: If ! `IsWritableStreamLocked`(`this`) is true, return `a promise rejected with` a
         //         ``TypeError`` exception.
         if algorithms::is_writable_stream_locked(self) {
-            return Err(js::error::throw_type_error(
+            return Err(crate::algorithms::throw_invalid_state(
                 scope,
+                "WritableStream",
                 c"Cannot close a stream that already has a writer",
             ));
         }
         // Step 2: If ! `WritableStreamCloseQueuedOrInFlight`(`this`) is true, return `a promise
         //         rejected with` a ``TypeError`` exception.
         if algorithms::writable_stream_close_queued_or_in_flight(self) {
-            return Err(js::error::throw_type_error(
+            return Err(crate::algorithms::throw_invalid_state(
                 scope,
+                "WritableStream",
                 c"Cannot close an already-closing stream",
             ));
         }
@@ -242,7 +258,7 @@ impl WritableStream {
 
     /// <https://streams.spec.whatwg.org/#ws-get-writer>
     #[method]
-    fn get_writer<'r>(
+    pub fn get_writer<'r>(
         &self,
         scope: &'r Scope<'_>,
     ) -> Result<WritableStreamDefaultWriter<'r>, ExnThrown> {
@@ -250,10 +266,45 @@ impl WritableStream {
         algorithms::acquire_writable_stream_default_writer(scope, self)
     }
 
-    pub(crate) fn controller<'r>(
-        &'r self,
-        scope: &'r Scope<'_>,
-    ) -> WritableStreamDefaultController<'r> {
+    /// Whether the stream is writable: not closed, erroring or errored.
+    pub fn is_writable(&self) -> bool {
+        self.data().state == WritableStreamState::Writable
+    }
+
+    /// Whether the stream is errored. An erroring stream isn't errored yet.
+    pub fn is_errored(&self) -> bool {
+        self.data().state == WritableStreamState::Errored
+    }
+
+    /// Returns a promise that is fulfilled with undefined once the stream closes, and rejected with
+    /// its stored error once it errors. The rejection isn't reported as unhandled. Unlike a
+    /// writer's `closed`, the promise doesn't require locking the stream.
+    pub fn closed_promise<'r>(&self, scope: &'r Scope<'_>) -> Result<Promise<'r>, ExnThrown> {
+        let pending = self.data().closed_promise.get(scope);
+        if let Some(promise) = pending {
+            return Ok(promise);
+        }
+        let state = self.data().state;
+        match state {
+            WritableStreamState::Writable | WritableStreamState::Erroring => {
+                let promise = Promise::new_pending(scope)?;
+                self.data_mut().closed_promise.set(promise);
+                Ok(promise)
+            }
+            WritableStreamState::Closed => {
+                Promise::new_resolved_with_value(scope, HandleValue::undefined())
+            }
+            WritableStreamState::Errored => {
+                let error = self.data().stored_error.get(scope);
+                let promise = Promise::new_rejected_with_error(scope, error)?;
+                promise.set_settled_is_handled(scope)?;
+                Ok(promise)
+            }
+        }
+    }
+
+    /// The stream's `[[controller]]`. Panics if the stream is not set up yet.
+    pub fn controller<'r>(&'r self, scope: &'r Scope<'_>) -> WritableStreamDefaultController<'r> {
         self.data()
             .controller
             .get(scope)

@@ -7,12 +7,19 @@
 //! platform-agnostic parts in one module and its backends in `<capability>_native`,
 //! `<capability>_p2` and `<capability>_p3` modules, or `<capability>_wasm` for both wasm targets,
 //! selected with `#[cfg]` on `target_arch` and `target_env`. The capabilities are HTTP
-//! ([`http`]), used by `fetch`, the monotonic clock ([`clock`]), random bytes ([`random`]), and on
-//! wasm, running futures on the host's executor ([`task`]). Natively and on WASIp3, they also
-//! include TCP connections and name lookup ([`net`]), and TLS client sessions ([`tls`]).
-//! [`stream`] holds the WASIp3 stream pumps.
+//! ([`http`]), used by `fetch`, the monotonic clock ([`clock`]), random bytes ([`random`]), files held
+//! in a component's snapshot ([`embedded`]), and on wasm, running futures on the host's executor
+//! ([`task`]). Natively and on WASIp3, they also
+//! include the filesystem ([`fs`]), the process ([`process`]), child processes ([`child`]), TCP
+//! sockets and name lookup ([`net`]), and TLS client sessions ([`tls`]). [`stream`] holds the
+//! WASIp3 stream pumps those build on.
 
+#[cfg(any(not(target_arch = "wasm32"), target_env = "p3"))]
+pub mod child;
 pub mod clock;
+pub mod embedded;
+#[cfg(any(not(target_arch = "wasm32"), target_env = "p3"))]
+pub mod fs;
 pub mod http;
 #[cfg(not(target_arch = "wasm32"))]
 mod http_native;
@@ -28,6 +35,8 @@ pub mod net;
 mod net_native;
 #[cfg(target_env = "p3")]
 mod net_wasm;
+#[cfg(any(not(target_arch = "wasm32"), target_env = "p3"))]
+pub mod process;
 pub mod random;
 #[cfg(target_env = "p3")]
 pub mod stream;

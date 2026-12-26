@@ -1,18 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0-WITH-LLVM-exception
 
 use core_runtime::webidl_union;
-use js::error::{ExnThrown, OutOfMemory, ThrowException};
+use js::error::{BindingSite, ExnThrown, JSExnType, OperationError, OutOfMemory, ThrowException};
 use js::gc::scope::Scope;
 use js::{ArrayBuffer, ArrayBufferView, JSString};
 
+/// The encoding `label` names, `utf-8` without a label, or, if it names none or `replacement`, the
+/// `RangeError` of the member at `site`, whose code is `ERR_ENCODING_NOT_SUPPORTED`.
 pub(crate) fn get_encoding(
     label: Option<&str>,
-) -> Result<&'static encoding_rs::Encoding, js::error::RangeError> {
+    site: BindingSite,
+) -> Result<&'static encoding_rs::Encoding, OperationError> {
     let label = label.unwrap_or("utf-8");
     encoding_rs::Encoding::for_label_no_replacement(label.as_bytes()).ok_or_else(|| {
-        js::error::RangeError(format!(
-            "The encoding label provided ('{label}') is invalid."
-        ))
+        OperationError {
+            site,
+            kind: JSExnType::JSEXN_RANGEERR,
+            message: format!("The encoding label provided ('{label}') is invalid."),
+            code: "ERR_ENCODING_NOT_SUPPORTED",
+            args: vec![label.to_string()],
+        }
     })
 }
 
@@ -87,15 +94,17 @@ pub(crate) enum Decoded {
 }
 
 impl Decoded {
+    /// The output as a string, or the error of the member at `site`.
     pub(crate) fn into_js_string<'r>(
         self,
         scope: &'r Scope<'_>,
+        site: BindingSite,
     ) -> Result<JSString<'r>, ExnThrown> {
         match self {
             Self::Latin1(Some(chars)) => JSString::from_latin1(scope, &chars),
             Self::Latin1(None) => Err(OutOfMemory.throw(scope)),
             Self::Utf16(output) => {
-                let output = output.map_err(|error| error.throw(scope))?;
+                let output = output.map_err(|error| error.throw(scope, site))?;
                 JSString::from_utf16(scope, &output)
             }
         }
@@ -104,19 +113,25 @@ impl Decoded {
 
 /// Why [`decode_to_utf16`] failed.
 pub(crate) enum DecodeError {
-    /// The input is malformed, in the "fatal" error mode.
-    Malformed,
+    /// The input of this encoding is malformed, in the "fatal" error mode.
+    Malformed(&'static encoding_rs::Encoding),
     /// The output can't be allocated.
     OutOfMemory,
 }
 
 impl DecodeError {
-    /// Throw the `TypeError` of malformed input, or report the failed allocation.
-    fn throw(self, scope: &Scope<'_>) -> ExnThrown {
+    /// Throw the `TypeError` of malformed input of the member at `site`, whose code is
+    /// `ERR_ENCODING_INVALID_ENCODED_DATA`, or report the failed allocation.
+    fn throw(self, scope: &Scope<'_>, site: BindingSite) -> ExnThrown {
         match self {
-            DecodeError::Malformed => {
-                js::error::throw_type_error(scope, c"The encoded data was not valid.")
+            DecodeError::Malformed(encoding) => OperationError {
+                site,
+                kind: JSExnType::JSEXN_TYPEERR,
+                message: "The encoded data was not valid.".into(),
+                code: "ERR_ENCODING_INVALID_ENCODED_DATA",
+                args: vec![encoding.name().to_ascii_lowercase()],
             }
+            .throw(scope),
             DecodeError::OutOfMemory => OutOfMemory.throw(scope),
         }
     }
@@ -143,7 +158,9 @@ fn decode_to_utf16(
             decoder.decode_to_utf16_without_replacement(bytes, &mut output, last);
         match result {
             encoding_rs::DecoderResult::InputEmpty => written,
-            encoding_rs::DecoderResult::Malformed(_, _) => return Err(DecodeError::Malformed),
+            encoding_rs::DecoderResult::Malformed(_, _) => {
+                return Err(DecodeError::Malformed(decoder.encoding()));
+            }
             encoding_rs::DecoderResult::OutputFull => {
                 unreachable!("output buffer was pre-allocated to max size");
             }

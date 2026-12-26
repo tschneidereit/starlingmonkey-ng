@@ -143,6 +143,13 @@ pub fn get_script_private<'s>(
     rval.handle()
 }
 
+/// Set the private value of `script`, which the script's source object holds for every function
+/// compiled with it, and which [`get_script_private`] returns.
+pub fn set_script_private(script: Handle<'_, *mut JSScript>, value: HandleValue<'_>) {
+    // SAFETY: `script` and `value` are rooted by their handles.
+    unsafe { mozjs::jsapi::JS::SetScriptPrivate(script.get(), &*value) };
+}
+
 /// Get the `JSScript` associated with a module record.
 pub fn get_module_script(module_record: Object) -> Option<NonNull<JSScript>> {
     NonNull::new(unsafe { wrappers2::GetModuleScript(module_record.handle()) })
@@ -189,9 +196,12 @@ pub fn get_environment(scope: &Scope<'_>, module_obj: HandleObject) -> Option<No
 ///
 /// The hook is called by [`load_requested_modules`] once per import in the
 /// graph, to turn a module request into a compiled module object. It must
-/// conclude each call either by passing the module to
-/// [`finish_loading_imported_module`] or by returning `false`, which leaves
-/// the engine to fail the load with whatever exception is pending.
+/// conclude each call in one of three ways: by passing the module to
+/// [`finish_loading_imported_module`], by returning `false`, which leaves
+/// the engine to fail the load with whatever exception is pending, or, for a
+/// load that failed with no exception pending, by calling [`abandon_load`] and
+/// returning `true`. For a dynamic `import()`, it can also return `true` and
+/// leave it to a later [`finish_deferred_import`] to conclude the load.
 ///
 /// # Safety
 ///
@@ -221,12 +231,22 @@ pub unsafe fn set_module_metadata_hook(
     mozjs::jsapi::SetModuleMetadataHook(rt, hook);
 }
 
+/// How a [`load_requested_modules`] call concluded.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoadOutcome {
+    /// The graph loaded.
+    Loaded,
+    /// Loading failed, and the failure's exception is pending.
+    Rejected,
+    /// A load hook called [`abandon_load`], and no exception is pending.
+    Abandoned,
+}
+
 /// This module's share of the crate's thread-local state. See [`crate::tls`].
 pub(crate) struct ModuleTls {
-    /// Outcome of the innermost in-flight [`load_requested_modules`] call:
-    /// `None` until one of its callbacks fires, `Some(Ok(()))` once the graph
-    /// has loaded, `Some(Err(ExnThrown))` once it has failed.
-    load_outcome: Cell<Option<Result<(), ExnThrown>>>,
+    /// Outcome of the innermost in-flight [`load_requested_modules`] call, or
+    /// `None` until it concludes.
+    load_outcome: Cell<Option<LoadOutcome>>,
 }
 
 impl ModuleTls {
@@ -237,7 +257,7 @@ impl ModuleTls {
     }
 }
 
-fn load_outcome<R>(f: impl FnOnce(&Cell<Option<Result<(), ExnThrown>>>) -> R) -> R {
+fn load_outcome<R>(f: impl FnOnce(&Cell<Option<LoadOutcome>>) -> R) -> R {
     crate::tls::with(|tls| f(&tls.module.load_outcome))
 }
 
@@ -245,7 +265,7 @@ unsafe extern "C" fn load_resolved(
     _cx: *mut mozjs::jsapi::JSContext,
     _host_defined: RawHandleValue,
 ) -> bool {
-    load_outcome(|outcome| outcome.set(Some(Ok(()))));
+    load_outcome(|outcome| outcome.set(Some(LoadOutcome::Loaded)));
     true
 }
 
@@ -254,7 +274,7 @@ unsafe extern "C" fn load_rejected(
     _host_defined: RawHandleValue,
     error: RawHandleValue,
 ) -> bool {
-    load_outcome(|outcome| outcome.set(Some(Err(ExnThrown))));
+    load_outcome(|outcome| outcome.set(Some(LoadOutcome::Rejected)));
     // The engine hands the failure to us as a value rather than a pending
     // exception, so re-throw it for the caller of `load_requested_modules`.
     unsafe {
@@ -276,6 +296,9 @@ unsafe extern "C" fn load_rejected(
 /// this returns, which requires a load hook that resolves every request
 /// synchronously. A hook that defers leaves the graph unloaded, and this
 /// returns `Err`.
+///
+/// A failed load returns `Err` with its exception pending, or with no
+/// exception pending if a load hook called [`abandon_load`].
 pub fn load_requested_modules(scope: &Scope<'_>, module_record: Object) -> Result<(), ExnThrown> {
     // `LoadRequestedModules` takes no host-defined data. The callbacks receive
     // this value back and ignore it.
@@ -295,26 +318,50 @@ pub fn load_requested_modules(scope: &Scope<'_>, module_record: Object) -> Resul
             Some(load_rejected),
         )
     };
-    load_outcome(|outcome| outcome.replace(enclosing)).unwrap_or_else(|| {
+    match load_outcome(|outcome| outcome.replace(enclosing)) {
+        Some(LoadOutcome::Loaded) => Ok(()),
+        Some(LoadOutcome::Rejected | LoadOutcome::Abandoned) => Err(ExnThrown),
         // Neither callback ran, so loading never concluded: either an
         // engine-level failure such as OOM, which leaves its own exception
         // pending, or a load hook that deferred, which leaves none.
-        if crate::exception::is_pending(scope) {
-            Err(ExnThrown)
-        } else {
-            Err(crate::error::throw_internal_error(
-                scope,
-                c"module loading did not complete: the module load hook deferred",
-            ))
-        }
-    })
+        None if crate::exception::is_pending(scope) => Err(ExnThrown),
+        None => Err(crate::error::throw_internal_error(
+            scope,
+            c"module loading did not complete: the module load hook deferred",
+        )),
+    }
+}
+
+/// Conclude a load hook call whose load failed with no exception pending. The
+/// hook returns `true` after this, since the engine requires a pending
+/// exception when it returns `false`.
+///
+/// For a static import, this fails the innermost in-flight
+/// [`load_requested_modules`] call, which then returns `Err` with no exception
+/// pending. The failure is uncatchable unless the caller throws an exception
+/// for it. The engine still calls the hook for the graph's remaining
+/// requests, and the hook returns `true` for them without loading anything
+/// while [`load_abandoned`] returns `true`.
+///
+/// For a dynamic `import()`, whose `payload` is its promise, this does nothing,
+/// and the promise stays pending.
+pub fn abandon_load(scope: &Scope<'_>, payload: HandleValue) {
+    if !is_dynamic_import_payload(scope, payload) {
+        load_outcome(|outcome| outcome.set(Some(LoadOutcome::Abandoned)));
+    }
+}
+
+/// Whether a load hook abandoned the innermost in-flight
+/// [`load_requested_modules`] call with [`abandon_load`].
+pub fn load_abandoned() -> bool {
+    load_outcome(|outcome| outcome.get() == Some(LoadOutcome::Abandoned))
 }
 
 /// Supply the module a load hook was asked for, concluding that call.
 ///
 /// `referrer`, `module_request` and `payload` must be the arguments the hook
 /// received. The hook must call this exactly once per invocation unless it
-/// returns `false`.
+/// returns `false` or calls [`abandon_load`].
 ///
 /// A promise `payload` belongs to a dynamic `import()`. The hook must have
 /// loaded `result`'s own imports with [`load_requested_modules`] first, and the
@@ -323,7 +370,8 @@ pub fn load_requested_modules(scope: &Scope<'_>, module_record: Object) -> Resul
 /// For any other `payload`, the engine continues loading the graph inside this
 /// call. If loading one of `result`'s imports fails, this returns `Ok` with the
 /// failure's exception pending, and the enclosing [`load_requested_modules`]
-/// returns it.
+/// returns it. If a load hook abandons the load of one of them, this returns
+/// `Ok` with no exception pending.
 ///
 /// # Safety
 ///
@@ -352,6 +400,39 @@ pub unsafe fn finish_loading_imported_module(
     } else {
         Err(ExnThrown)
     }
+}
+
+/// Supply the module of a dynamic `import()` whose load hook call returned `true` without concluding
+/// it. `module_request` is the hook's argument, and `promise` its payload.
+///
+/// The caller must have loaded the imports of `module` with [`load_requested_modules`] first, and the
+/// engine then links and evaluates `module` in a promise job. If this fails, or if there is no module,
+/// the caller rejects `promise`.
+pub fn finish_deferred_import(
+    scope: &Scope<'_>,
+    module_request: Object<'_>,
+    promise: Promise<'_>,
+    module: Object<'_>,
+) -> Result<(), ExnThrown> {
+    // The engine only uses the referrer to record the module as loaded for a later `import` of the
+    // same specifier, which calls the load hook again without that.
+    let referrer: *mut JSScript = std::ptr::null_mut();
+    // SAFETY: a null pointer needs no rooting, and `referrer` outlives the handle.
+    let referrer = unsafe { Handle::from_marked_location(&referrer) };
+    let payload = scope.root_value(promise.as_value());
+    // SAFETY: the handles are rooted, `module_request` is the request the hook received, and `payload`
+    // is a promise.
+    let ok = unsafe {
+        wrappers2::FinishLoadingImportedModule(
+            scope.cx_mut(),
+            referrer,
+            module_request.handle(),
+            payload,
+            module.handle(),
+            true,
+        )
+    };
+    ExnThrown::check(ok)
 }
 
 /// Whether a load hook's `payload` belongs to a dynamic `import()`, whose

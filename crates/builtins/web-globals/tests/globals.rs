@@ -277,4 +277,37 @@ mod performance {
     fn performance_now_is_precise_without_web_security_restrictions() {
         assert!(readings_are_coarsened(false).starts_with("false,"));
     }
+
+    /// A time limit reached in a `PerformanceObserver` callback ends the observer task, and the
+    /// remaining observers aren't notified.
+    #[test]
+    fn a_time_limit_reached_in_an_observer_callback_ends_the_task() {
+        use core_runtime::event_loop::{run_microtasks, with_event_loop, EventLoop};
+        use js::conversion::FromJSVal;
+
+        runtime::register_global_initializer(web_globals::add_to_global);
+        let rt = runtime::Runtime::init(&core_runtime::config::RuntimeConfig::default())
+            .expect("runtime init");
+        let scope = rt.default_global();
+        let event_loop = EventLoop::new();
+        let terminated = with_event_loop(&event_loop, |event_loop| {
+            js::compile::evaluate(
+                &scope,
+                "new PerformanceObserver(() => { for (;;) {} }).observe({ type: 'mark' });
+                 new PerformanceObserver(() => { globalThis.second = true; })
+                   .observe({ type: 'mark' });
+                 performance.mark('m');",
+            )
+            .expect("observing");
+            run_microtasks(&scope);
+            let (_, terminated) =
+                js::watchdog::with_time_limit(&scope, std::time::Duration::from_millis(50), || {
+                    event_loop.step(&scope)
+                });
+            terminated
+        });
+        assert!(terminated);
+        let second = js::compile::evaluate(&scope, "typeof second").expect("reading `second`");
+        assert_eq!(String::from_jsval(&scope, second, ()).unwrap(), "undefined");
+    }
 }

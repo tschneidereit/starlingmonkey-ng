@@ -70,6 +70,52 @@ pub(crate) fn new_js_string(scope: &Scope<'_>, s: &str) -> *mut JSString {
     unsafe { wrappers2::JS_NewStringCopyUTF8N(scope.cx_mut(), &*utf8 as *const _) }
 }
 
+/// The largest range of a view's bytes that [`with_fixed_view_bytes`] copies to the stack. A GC
+/// can move the bytes of a view of up to this size, which are stored in the view's object or in
+/// the nursery, and copying them takes less work than moving them to memory of their own.
+const STACK_COPY: usize = 1024;
+
+/// Call `f` with the bytes `range` of `view`, at an address that stays the same while `f` runs,
+/// even if `f` calls into SpiderMonkey and a GC runs. A range of up to [`STACK_COPY`] bytes is
+/// copied to the stack. Otherwise, `EnsureNonInlineArrayBufferOrView` moves the bytes of a
+/// non-shared view to memory of their own, which a GC doesn't move, and `f` reads them in place.
+///
+/// `f` must not run JavaScript, which could detach or resize the buffer.
+///
+/// # Panics
+///
+/// Panics if `range` doesn't lie within `view`.
+fn with_fixed_view_bytes<R>(
+    scope: &Scope<'_>,
+    view: crate::ArrayBufferView<'_>,
+    range: std::ops::Range<usize>,
+    f: impl FnOnce(&[u8]) -> Result<R, ExnThrown>,
+) -> Result<R, ExnThrown> {
+    let length = view.byte_length();
+    assert!(range.start <= range.end && range.end <= length);
+    if range.len() <= STACK_COPY {
+        let mut copy = [0; STACK_COPY];
+        let copied = &mut copy[..range.len()];
+        view.with_bytes(|bytes| copied.copy_from_slice(&bytes[range]));
+        return f(copied);
+    }
+    // SAFETY: `view` is a live view.
+    let fixed =
+        unsafe { wrappers2::EnsureNonInlineArrayBufferOrView(scope.cx_mut(), view.as_raw()) };
+    ExnThrown::check(fixed)?;
+    let mut is_shared = false;
+    let nogc = mozjs::jsapi::JS::AutoRequireNoGC { _address: 0 };
+    // SAFETY: `view` is a live view of `length` bytes, which isn't 0, so its data pointer isn't
+    // null. Its bytes are stored outside its object and the nursery, so a GC doesn't move them,
+    // and only JavaScript, which `f` doesn't run, can detach or resize its buffer. `view` is
+    // rooted, which keeps the buffer alive.
+    let bytes = unsafe {
+        let data = mozjs::jsapi::JS_GetArrayBufferViewData(view.as_raw(), &mut is_shared, &nogc);
+        std::slice::from_raw_parts(data.cast::<u8>(), length)
+    };
+    f(&bytes[range])
+}
+
 /// The characters of a JS string, in the representation the string stores them in.
 pub enum StrChars<'a> {
     /// One byte per character, U+0000 to U+00FF.
@@ -206,6 +252,37 @@ impl<'s> Str<'s> {
         Self::from_mozjs_rval(scope, js_str)
     }
 
+    /// Create a new JS string from the bytes `range` of `view` as Latin-1 characters, one byte
+    /// each, without copying them to the heap first.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `range` doesn't lie within `view`.
+    pub fn from_latin1_view(
+        scope: &'s Scope<'_>,
+        view: crate::ArrayBufferView<'_>,
+        range: std::ops::Range<usize>,
+    ) -> Result<Self, ExnThrown> {
+        with_fixed_view_bytes(scope, view, range, |bytes| Self::from_latin1(scope, bytes))
+    }
+
+    /// Create a new JS string from the bytes `range` of `view` as UTF-8, as
+    /// [`from_utf8_lossy`](Self::from_utf8_lossy) does, without copying valid UTF-8 to the heap
+    /// first.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `range` doesn't lie within `view`.
+    pub fn from_utf8_lossy_view(
+        scope: &'s Scope<'_>,
+        view: crate::ArrayBufferView<'_>,
+        range: std::ops::Range<usize>,
+    ) -> Result<Self, ExnThrown> {
+        with_fixed_view_bytes(scope, view, range, |bytes| {
+            Self::from_utf8_lossy(scope, bytes)
+        })
+    }
+
     /// Create a new JS string from a null-terminated C string.
     pub fn from_cstr(scope: &'s Scope<'_>, s: &CStr) -> Result<Self, ExnThrown> {
         let js_str = unsafe { wrappers2::JS_NewStringCopyZ(scope.cx_mut(), s.as_ptr()) };
@@ -247,6 +324,60 @@ impl<'s> Str<'s> {
     pub fn to_utf8(&self, scope: &Scope<'_>) -> Result<String, ExnThrown> {
         let nn = NonNull::new(self.as_raw()).expect("a Str is never null");
         Ok(crate::conversion::jsstr_to_string(scope, nn))
+    }
+
+    /// The UTF-8 encoding of this string, with each lone surrogate as U+FFFD, in a vector without
+    /// spare capacity. Reports out of memory if the vector can't be allocated.
+    pub fn to_utf8_bytes(&self, scope: &Scope<'_>) -> Result<Vec<u8>, ExnThrown> {
+        let length = self.utf8_length(scope)?;
+        let Some(mut bytes) = crate::typedarray::try_zeroed(length) else {
+            crate::exception::report_out_of_memory(scope);
+            return Err(ExnThrown);
+        };
+        // SAFETY: the closure makes no call into SpiderMonkey.
+        let written =
+            unsafe { self.with_chars(scope, |chars| chars.write_utf8(bytes.as_mut_slice())) }?;
+        debug_assert_eq!(written, length);
+        Ok(bytes)
+    }
+
+    /// Append this string as UTF-8 to `out`, with each lone surrogate as U+FFFD. Reports out of
+    /// memory if `out` can't grow.
+    pub fn push_utf8(&self, scope: &Scope<'_>, out: &mut String) -> Result<(), ExnThrown> {
+        // SAFETY: the closure makes no call into SpiderMonkey.
+        let pushed = unsafe {
+            self.with_chars(scope, |chars| {
+                // SAFETY: the bytes added are zeros until a conversion writes UTF-8 into the
+                // prefix it reports, and the vector is truncated to that prefix.
+                let bytes = out.as_mut_vec();
+                let start = bytes.len();
+                // A Latin-1 character takes one byte if it is ASCII and two otherwise, and a
+                // UTF-16 code unit takes at most three.
+                let room = match chars {
+                    StrChars::Latin1(chars) => {
+                        chars.len() + chars.iter().filter(|&&byte| byte >= 0x80).count()
+                    }
+                    StrChars::TwoByte(units) => units.len().checked_mul(3)?,
+                };
+                bytes.try_reserve(room).ok()?;
+                bytes.resize(start + room, 0);
+                let written = match chars {
+                    StrChars::Latin1(chars) => {
+                        encoding_rs::mem::convert_latin1_to_utf8_partial(chars, &mut bytes[start..])
+                            .1
+                    }
+                    StrChars::TwoByte(units) => {
+                        encoding_rs::mem::convert_utf16_to_utf8(units, &mut bytes[start..])
+                    }
+                };
+                bytes.truncate(start + written);
+                Some(())
+            })
+        }?;
+        pushed.ok_or_else(|| {
+            crate::exception::report_out_of_memory(scope);
+            ExnThrown
+        })
     }
 
     /// The length of this string in UTF-8, with each lone surrogate counted as the three bytes of
@@ -426,6 +557,40 @@ impl<'s> Str<'s> {
                 ))))
             }
         }
+    }
+
+    /// This string's UTF-16 code units. Reports out of memory if the vector can't be allocated.
+    pub fn to_utf16_vec(&self, scope: &Scope<'_>) -> Result<Vec<u16>, ExnThrown> {
+        self.to_utf16_prefix(scope, self.len())
+    }
+
+    /// The first `count` UTF-16 code units of this string, or all of them if it is shorter.
+    /// Reports out of memory if the vector can't be allocated.
+    pub fn to_utf16_prefix(&self, scope: &Scope<'_>, count: usize) -> Result<Vec<u16>, ExnThrown> {
+        let mut units = Vec::new();
+        // SAFETY: the closure doesn't call into SpiderMonkey.
+        let copied = unsafe {
+            self.with_chars(scope, |chars| {
+                match chars {
+                    StrChars::Latin1(chars) => {
+                        let chars = &chars[..count.min(chars.len())];
+                        units.try_reserve_exact(chars.len()).ok()?;
+                        units.extend(chars.iter().map(|&c| u16::from(c)));
+                    }
+                    StrChars::TwoByte(chars) => {
+                        let chars = &chars[..count.min(chars.len())];
+                        units.try_reserve_exact(chars.len()).ok()?;
+                        units.extend_from_slice(chars);
+                    }
+                }
+                Some(())
+            })
+        }?;
+        if copied.is_none() {
+            crate::exception::report_out_of_memory(scope);
+            return Err(ExnThrown);
+        }
+        Ok(units)
     }
 
     /// Ensure this string has a linear (flat) representation.

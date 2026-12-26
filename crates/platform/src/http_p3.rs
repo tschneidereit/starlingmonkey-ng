@@ -81,7 +81,7 @@ fn body_contents(body: OutgoingBody) -> (BodyParts, TrailersWriter) {
 }
 
 /// Feed the owned body (in-memory, or streamed through the channel) to its
-/// wit stream from a spawned task, then write the trailers: `Ok(None)` on a
+/// wit stream from a spawned task, then write the trailers: the body's own on a
 /// clean end, an `ErrorCode` otherwise. The trailers future is the only abort
 /// signal a wit stream's consumer can observe.
 ///
@@ -100,19 +100,24 @@ fn spawn_body_writer(
     let (abandon_tx, abandon_rx) = futures_channel::oneshot::channel::<()>();
     crate::task::spawn(async move {
         let mut outcome = BodySendOutcome::Sent;
+        let mut trailers = None;
         if let Some((body_tx, body)) = writer_body {
-            let mut writer = StreamBodyWriter(body_tx);
+            let mut writer = StreamBodyWriter {
+                stream: body_tx,
+                trailers: Vec::new(),
+            };
             outcome = crate::http_wasm::bounded(
                 timeout,
                 crate::http_wasm::write_owned_body(&mut writer, body, declared_length, abandon_rx),
             )
             .await;
+            trailers = fields_of_trailers(&writer.trailers);
             // Ends the stream either way, and before the trailers below go out: a consumer must
             // not see the abort reason while the body still looks open.
             drop(writer);
         }
         let trailers = match abort_message(&outcome) {
-            None => Ok(None),
+            None => Ok(trailers),
             Some(message) => Err(ErrorCode::InternalError(Some(message))),
         };
         // The outcome is sent before the trailers, so a host slow to take the trailers doesn't
@@ -124,12 +129,15 @@ fn spawn_body_writer(
 }
 
 /// A body's wit stream, which the host reads host bodies from directly.
-struct StreamBodyWriter(BodyStreamWriter);
+struct StreamBodyWriter {
+    stream: BodyStreamWriter,
+    trailers: crate::http::Trailers,
+}
 
 impl HostBodyWriter for StreamBodyWriter {
     async fn send_chunk(&mut self, chunk: Vec<u8>) -> bool {
         // `write_all` returns the values left unwritten because the host dropped the read end.
-        self.0.write_all(chunk).await.is_empty()
+        self.stream.write_all(chunk).await.is_empty()
     }
 
     async fn send_host_body(
@@ -141,11 +149,15 @@ impl HostBodyWriter for StreamBodyWriter {
     }
 
     async fn is_open(&mut self) -> bool {
-        let (status, _) = self.0.write(Vec::new()).await;
+        let (status, _) = self.stream.write(Vec::new()).await;
         !matches!(
             status,
             wasip3::wit_bindgen::rt::async_support::StreamResult::Dropped
         )
+    }
+
+    fn set_trailers(&mut self, trailers: crate::http::Trailers) {
+        self.trailers = trailers;
     }
 }
 
@@ -153,8 +165,10 @@ crate::http_wasm::wasi_http_conversions!(
     method: Method,
     scheme: Scheme,
     fields: Fields,
+    entries: copy_all,
     request: WasiRequest,
     response: WasiResponse,
+    error: ErrorCode,
 );
 
 /// The message the peer receives in the error trailers of a body whose send ended with
@@ -198,15 +212,10 @@ pub async fn send(request: Request) -> Result<Response, Error> {
 
     let response = wasip3::http::client::send(wasi_request)
         .await
-        .map_err(|e| Error(format!("fetch failed: {e:?}")))?;
+        .map_err(|code| transport_error("fetch failed", &code))?;
 
     let status = response.get_status_code();
-    let headers = response
-        .get_headers()
-        .copy_all()
-        .into_iter()
-        .map(|(name, value)| (name, crate::http::isomorphic_decode(&value)))
-        .collect();
+    let headers = crate::http_wasm::decoded_fields(response.get_headers().copy_all());
 
     let (result_tx, result_rx) = wit_future::new(|| Ok(()));
     let (body_stream, trailers) = WasiResponse::consume_body(response, result_rx);
@@ -217,10 +226,12 @@ pub async fn send(request: Request) -> Result<Response, Error> {
 
     Ok(Response {
         status,
+        reason: crate::http::standard_reason(status),
         headers,
         body: IncomingBody {
             stream: body_stream,
             trailers: Some(trailers),
+            received_trailers: Vec::new(),
         },
     })
 }
@@ -252,6 +263,7 @@ pub fn read_incoming_request(
         IncomingBody {
             stream: body_stream,
             trailers: Some(trailers),
+            received_trailers: Vec::new(),
         },
     ))
 }
@@ -294,14 +306,23 @@ pub struct IncomingBody {
     /// `wasi:http` communicates errors that abort the stream through the trailers
     /// future, so we store it here to consult once the body stream closed.
     trailers: Option<TrailersReader>,
+    /// The trailers received, once [`IncomingBody::read_into`] reported the end of the body.
+    received_trailers: crate::http::Trailers,
 }
 
 impl IncomingBody {
+    /// Take the body's trailers. They are known once [`IncomingBody::read_into`]
+    /// reported the end of the body.
+    pub fn take_trailers(&mut self) -> crate::http::Trailers {
+        std::mem::take(&mut self.received_trailers)
+    }
+
     /// The bytes of `stream`, which has no trailers that could report an abort.
     pub fn from_stream(stream: BodyStreamReader) -> Self {
         IncomingBody {
             stream,
             trailers: None,
+            received_trailers: Vec::new(),
         }
     }
 
@@ -324,12 +345,14 @@ impl IncomingBody {
     pub async fn read_all(self) -> Result<BodyBytes, Error> {
         // `collect` consumes the stream, so destructure first and consult the trailers directly
         // rather than through `end_of_body` (which needs `self`).
-        let IncomingBody { stream, trailers } = self;
+        let IncomingBody {
+            stream, trailers, ..
+        } = self;
         let bytes = bytes::Bytes::from(stream.collect().await);
         if let Some(trailers) = trailers {
             trailers
                 .await
-                .map_err(|code| Error(format!("the body was aborted: {code:?}")))?;
+                .map_err(|code| transport_error("the body was aborted", &code))?;
         }
         Ok(bytes)
     }
@@ -367,8 +390,11 @@ impl IncomingBody {
             return Ok(());
         };
         match trailers.await {
-            Ok(_) => Ok(()),
-            Err(code) => Err(Error(format!("the body was aborted: {code:?}"))),
+            Ok(trailers) => {
+                self.received_trailers = trailers_of_fields(trailers);
+                Ok(())
+            }
+            Err(code) => Err(transport_error("the body was aborted", &code)),
         }
     }
 }

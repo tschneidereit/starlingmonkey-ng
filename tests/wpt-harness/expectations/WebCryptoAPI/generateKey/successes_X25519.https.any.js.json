@@ -1,0 +1,98 @@
+{
+  "Success: generateKey(X25519, false, [deriveKey])": {
+    "status": "PASS"
+  },
+  "Success: generateKey(X25519, true, [deriveKey])": {
+    "status": "PASS"
+  },
+  "Success: generateKey(X25519, false, [deriveBits, deriveKey])": {
+    "status": "PASS"
+  },
+  "Success: generateKey(X25519, true, [deriveBits, deriveKey])": {
+    "status": "PASS"
+  },
+  "Success: generateKey(X25519, false, [deriveBits])": {
+    "status": "PASS"
+  },
+  "Success: generateKey(X25519, true, [deriveBits])": {
+    "status": "PASS"
+  },
+  "Success: generateKey(X25519, false, [deriveKey, deriveBits, deriveKey, deriveBits, deriveKey, deriveBits])": {
+    "status": "PASS"
+  },
+  "Success: generateKey(X25519, true, [deriveKey, deriveBits, deriveKey, deriveBits, deriveKey, deriveBits])": {
+    "status": "PASS"
+  },
+  "Success: generateKey({name: X25519}, false, [deriveKey])": {
+    "status": "PASS"
+  },
+  "Success: generateKey({name: X25519}, true, [deriveKey])": {
+    "status": "PASS"
+  },
+  "Success: generateKey({name: X25519}, false, [deriveBits, deriveKey])": {
+    "status": "PASS"
+  },
+  "Success: generateKey({name: X25519}, true, [deriveBits, deriveKey])": {
+    "status": "PASS"
+  },
+  "Success: generateKey({name: X25519}, false, [deriveBits])": {
+    "status": "PASS"
+  },
+  "Success: generateKey({name: X25519}, true, [deriveBits])": {
+    "status": "PASS"
+  },
+  "Success: generateKey({name: X25519}, false, [deriveKey, deriveBits, deriveKey, deriveBits, deriveKey, deriveBits])": {
+    "status": "PASS"
+  },
+  "Success: generateKey({name: X25519}, true, [deriveKey, deriveBits, deriveKey, deriveBits, deriveKey, deriveBits])": {
+    "status": "PASS"
+  },
+  "Success: generateKey(x25519, false, [deriveKey])": {
+    "status": "PASS"
+  },
+  "Success: generateKey(x25519, true, [deriveKey])": {
+    "status": "PASS"
+  },
+  "Success: generateKey(x25519, false, [deriveBits, deriveKey])": {
+    "status": "PASS"
+  },
+  "Success: generateKey(x25519, true, [deriveBits, deriveKey])": {
+    "status": "PASS"
+  },
+  "Success: generateKey(x25519, false, [deriveBits])": {
+    "status": "PASS"
+  },
+  "Success: generateKey(x25519, true, [deriveBits])": {
+    "status": "PASS"
+  },
+  "Success: generateKey(x25519, false, [deriveKey, deriveBits, deriveKey, deriveBits, deriveKey, deriveBits])": {
+    "status": "PASS"
+  },
+  "Success: generateKey(x25519, true, [deriveKey, deriveBits, deriveKey, deriveBits, deriveKey, deriveBits])": {
+    "status": "PASS"
+  },
+  "Success: generateKey({name: x25519}, false, [deriveKey])": {
+    "status": "PASS"
+  },
+  "Success: generateKey({name: x25519}, true, [deriveKey])": {
+    "status": "PASS"
+  },
+  "Success: generateKey({name: x25519}, false, [deriveBits, deriveKey])": {
+    "status": "PASS"
+  },
+  "Success: generateKey({name: x25519}, true, [deriveBits, deriveKey])": {
+    "status": "PASS"
+  },
+  "Success: generateKey({name: x25519}, false, [deriveBits])": {
+    "status": "PASS"
+  },
+  "Success: generateKey({name: x25519}, true, [deriveBits])": {
+    "status": "PASS"
+  },
+  "Success: generateKey({name: x25519}, false, [deriveKey, deriveBits, deriveKey, deriveBits, deriveKey, deriveBits])": {
+    "status": "PASS"
+  },
+  "Success: generateKey({name: x25519}, true, [deriveKey, deriveBits, deriveKey, deriveBits, deriveKey, deriveBits])": {
+    "status": "PASS"
+  }
+}

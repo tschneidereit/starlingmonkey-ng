@@ -26,6 +26,8 @@ use event_listener::Event;
 /// State shared between a loop's [`InterestTracker`] and its issued
 /// [`InterestHandle`]s.
 struct InterestState {
+    /// The [id](super::EventLoop::id) of the owning loop.
+    loop_id: u64,
     count: Cell<u32>,
     /// The origin of each held handle acquired while origins were being recorded, by the key in
     /// its [`InterestHandle::origin`]. See [`js::stack::record_origins`].
@@ -48,11 +50,12 @@ pub struct InterestTracker {
 }
 
 impl InterestTracker {
-    /// Create a tracker with zero interest. `notify` is the owning loop's
-    /// driver notification, woken on each release.
-    pub fn new(notify: Rc<Event>) -> Self {
+    /// Create a tracker with zero interest for the loop with the id `loop_id`. `notify` is the
+    /// loop's driver notification, woken on each release.
+    pub fn new(loop_id: u64, notify: Rc<Event>) -> Self {
         Self {
             state: Rc::new(InterestState {
+                loop_id,
                 count: Cell::new(0),
                 origins: RefCell::new(HashMap::new()),
                 next_origin_key: Cell::new(0),
@@ -109,6 +112,21 @@ impl InterestHandle {
     /// Release the interest now. Equivalent to dropping the handle; spelled
     /// out for call sites where the release is the point.
     pub fn release(self) {}
+
+    /// Wake the driver of the handle's loop, so it checks its stop condition again.
+    pub fn wake(&self) {
+        self.state.notify.notify(1);
+    }
+
+    /// Run `f` with the futures it spawns belonging to the handle's loop, whichever loop is
+    /// active, and wake that loop's driver so it polls them.
+    pub fn spawn_in_loop<R>(&self, f: impl FnOnce() -> R) -> R {
+        let active = js::promise::set_current_future_owner(self.state.loop_id);
+        let result = f();
+        js::promise::set_current_future_owner(active);
+        self.wake();
+        result
+    }
 }
 
 impl Drop for InterestHandle {
@@ -142,7 +160,7 @@ mod tests {
     use super::*;
 
     fn tracker() -> InterestTracker {
-        InterestTracker::new(Rc::new(Event::new()))
+        InterestTracker::new(0, Rc::new(Event::new()))
     }
 
     #[test]

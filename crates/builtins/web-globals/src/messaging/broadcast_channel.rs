@@ -57,6 +57,13 @@ pub struct BroadcastChannel {
     /// <https://html.spec.whatwg.org/multipage/web-messaging.html#concept-broadcastchannel-closed>
     #[no_trace]
     closed: bool,
+    /// Whether `unref()` was called after the last `ref()`.
+    #[no_trace]
+    unreferenced: bool,
+    /// The task that keeps the event loop alive while the channel is open and referenced, if
+    /// ports behave as in Node.js. See [`super::set_node_ports`].
+    #[no_trace]
+    keep_alive: Option<super::KeepAlive>,
 }
 
 #[webidl_methods]
@@ -69,6 +76,7 @@ impl BroadcastChannel {
         // Step 2: Set `this`'s `closed flag` to false.
         self.data_mut().closed = false;
         registry(scope)?.data_mut().channels.push(Heap::from(*self));
+        self.update_keep_alive();
         Ok(())
     }
 
@@ -150,6 +158,7 @@ impl BroadcastChannel {
             .data_mut()
             .channels
             .retain(|channel| !self.eq_heap(channel));
+        self.update_keep_alive();
         Ok(())
     }
 
@@ -175,6 +184,39 @@ impl BroadcastChannel {
     #[setter]
     fn set_onmessageerror(&self, scope: &Scope<'_>, value: HandleValue<'_>) {
         crate::events::set_event_handler(scope, self, "messageerror", value);
+    }
+
+    /// Node.js's `broadcastChannel.ref()`: let the channel keep the event loop alive again. See
+    /// <https://nodejs.org/api/worker_threads.html#broadcastchannelref>.
+    #[method(name = "ref")]
+    fn js_ref(&self) {
+        self.data_mut().unreferenced = false;
+        self.update_keep_alive();
+    }
+
+    /// Node.js's `broadcastChannel.unref()`: stop the channel from keeping the event loop alive.
+    /// See <https://nodejs.org/api/worker_threads.html#broadcastchannelunref>.
+    #[method]
+    fn unref(&self) {
+        self.data_mut().unreferenced = true;
+        self.update_keep_alive();
+    }
+
+    /// Queue or cancel the task that keeps the event loop alive while ports behave as in Node.js
+    /// and the channel is open and referenced.
+    fn update_keep_alive(&self) {
+        let wanted = super::node_ports() && {
+            let data = self.data();
+            !data.closed && !data.unreferenced
+        };
+        let held = self.data().keep_alive.is_some();
+        if wanted && !held {
+            let keep_alive = super::KeepAlive::hold("BroadcastChannel");
+            self.data_mut().keep_alive = keep_alive;
+        } else if !wanted && held {
+            let keep_alive = self.data_mut().keep_alive.take();
+            keep_alive.expect("checked above").release();
+        }
     }
 
     /// The steps of a task of `postMessage` for this destination.
@@ -208,7 +250,7 @@ impl BroadcastChannel {
         //           initialized to _sourceOrigin_.
         let event = MessageEvent::new_trusted(scope, event_type, data, &[])?;
         event.set_origin(source_origin);
-        event_algorithms::dispatch(scope, &event, self, ScriptStackState::Empty);
+        event_algorithms::dispatch(scope, &event, self, ScriptStackState::Empty)?;
         Ok(())
     }
 }

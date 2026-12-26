@@ -113,12 +113,64 @@ pub trait HostTransfer {
     fn receive<'s>(&mut self, scope: &'s Scope<'_>, index: u64) -> Result<Object<'s>, ExnThrown>;
 }
 
+/// The tag of an instance of a [`CloneableClass`], followed by the class's index in [`CLONEABLE`].
+const HOST_OBJECT_TAG: u32 = 0xFFFF_8002;
+
+/// A native class whose instances [`Serialized`] serializes and deserializes, as Node.js's platform
+/// objects are. [`register_cloneable_class`] registers it.
+pub struct CloneableClass {
+    /// The data of `object`, or `None` if it isn't an instance of the class.
+    pub serialize: fn(scope: &Scope<'_>, object: Object<'_>) -> Option<Vec<u8>>,
+    /// A new instance with the data that `serialize` returned.
+    pub deserialize: for<'s> fn(scope: &'s Scope<'_>, data: &[u8]) -> Result<Object<'s>, ExnThrown>,
+}
+
+crate::instance_local! {
+    /// The registered classes.
+    static CLONEABLE: std::cell::RefCell<Vec<&'static CloneableClass>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Make [`Serialized`] clone the instances of `class`. Registering a class again has no effect.
+pub fn register_cloneable_class(class: &'static CloneableClass) {
+    CLONEABLE.with(|classes| {
+        let mut classes = classes.borrow_mut();
+        if !classes.iter().any(|known| std::ptr::eq(*known, class)) {
+            classes.push(class);
+        }
+    });
+}
+
 /// Why [`Serialized::write`] or [`Serialized::read`] failed.
 pub enum CloneError {
     /// An exception is pending, such as one a getter threw.
     Thrown(ExnThrown),
     /// The value can't be serialized or deserialized, a `DataCloneError` with this message.
     DataClone(String),
+}
+
+/// The private name symbol that keys the mark set by [`mark_as_uncloneable`].
+static UNCLONEABLE: crate::symbol::CachedSymbol =
+    crate::symbol::CachedSymbol::private_name(c"uncloneable");
+
+/// Make [`Serialized::write`] fail with a `DataCloneError` for `object`, if it is a plain object
+/// or an instance of a class written in JavaScript. Other objects are still cloned. An object that
+/// contains `object` can also still be cloned.
+pub fn mark_as_uncloneable(scope: &Scope<'_>, object: Object<'_>) -> Result<(), ExnThrown> {
+    if object.is_proxy() || object.builtin_class(scope)? != crate::object::ESClass::Object {
+        return Ok(());
+    }
+    object.define_value_by_id(scope, UNCLONEABLE.id(scope)?, true, 0)
+}
+
+/// Whether [`mark_as_uncloneable`] marked `value`.
+fn is_uncloneable(scope: &Scope<'_>, value: HandleValue) -> Result<bool, ExnThrown> {
+    match Object::from_raw_value(scope, *value) {
+        Ok(object) if !object.is_proxy() => {
+            object.has_own_property_by_id(scope, UNCLONEABLE.id(scope)?)
+        }
+        _ => Ok(false),
+    }
 }
 
 /// The state the callbacks of [`HOST_CALLBACKS`] receive as their closure.
@@ -139,7 +191,7 @@ pub struct Serialized {
 impl Serialized {
     /// Serialize `value`, transferring the objects of `transfer`. `host` transfers the
     /// transferables that the engine doesn't. Fails without transferring anything if `transfer`
-    /// contains a detached `ArrayBuffer`.
+    /// contains a detached `ArrayBuffer`, or if [`mark_as_uncloneable`] marked `value`.
     ///
     /// <https://html.spec.whatwg.org/multipage/structured-data.html#structuredserializewithtransfer>
     pub fn write(
@@ -148,6 +200,11 @@ impl Serialized {
         transfer: &[Object<'_>],
         host: &mut dyn HostTransfer,
     ) -> Result<Self, CloneError> {
+        if is_uncloneable(scope, value).map_err(CloneError::Thrown)? {
+            return Err(CloneError::DataClone(
+                "Cannot clone object of unsupported type.".into(),
+            ));
+        }
         // The engine transfers the objects before a detached buffer, and only then fails.
         let detached = transfer.iter().any(|object| {
             object
@@ -283,11 +340,12 @@ fn clone_error(scope: &Scope<'_>, reported: Option<String>) -> CloneError {
     CloneError::DataClone(reported.unwrap_or_else(|| "The value could not be cloned".into()))
 }
 
-/// The callbacks of [`Serialized`], which report errors to their [`HostClosure`] and hand the
-/// transferables the engine doesn't handle to its [`HostTransfer`].
+/// The callbacks of [`Serialized`], which report errors to their [`HostClosure`], hand the
+/// transferables the engine doesn't handle to its [`HostTransfer`], and clone the instances of the
+/// registered classes.
 static HOST_CALLBACKS: JSStructuredCloneCallbacks = JSStructuredCloneCallbacks {
-    read: None,
-    write: None,
+    read: Some(read_object),
+    write: Some(write_object),
     reportError: Some(report_error),
     readTransfer: Some(read_transfer),
     writeTransfer: Some(write_transfer),
@@ -309,6 +367,75 @@ unsafe extern "C" fn report_error(
     if closure.error.is_none() && !message.is_null() {
         let message = std::ffi::CStr::from_ptr(message).to_string_lossy();
         closure.error = Some(message.into_owned());
+    }
+}
+
+/// The engine calls this for each object that it can't serialize itself.
+///
+/// # Safety
+///
+/// `cx` has a realm entered, `writer` is valid, `obj` is a rooted object, and `closure` is a
+/// `HostClosure`.
+unsafe extern "C" fn write_object(
+    cx: *mut mozjs::jsapi::JSContext,
+    writer: *mut mozjs::jsapi::JSStructuredCloneWriter,
+    obj: mozjs::jsapi::JS::HandleObject,
+    _same_process_scope_required: *mut bool,
+    closure: *mut std::os::raw::c_void,
+) -> bool {
+    let scope = crate::gc::scope::RootScope::from_current_realm(cx);
+    let Some(object) = Object::from_raw(&scope, obj.get()) else {
+        return false;
+    };
+    let classes = CLONEABLE.with(|classes| classes.borrow().clone());
+    let mut data = classes
+        .iter()
+        .enumerate()
+        .filter_map(|(index, class)| Some((index, (class.serialize)(&scope, object)?)));
+    let Some((index, data)) = data.next() else {
+        let closure = &mut *closure.cast::<HostClosure<'_>>();
+        // The engine's message for these objects.
+        let message = || "unsupported type for structured data".to_string();
+        closure.error.get_or_insert_with(message);
+        return false;
+    };
+    let Ok(length) = u32::try_from(data.len()) else {
+        return false;
+    };
+    mozjs::jsapi::JS_WriteUint32PairUnchecked(writer, HOST_OBJECT_TAG, index as u32)
+        && mozjs::jsapi::JS_WriteUint32PairUnchecked(writer, length, 0)
+        && mozjs::jsapi::JS_WriteBytes(writer, data.as_ptr().cast(), data.len())
+}
+
+/// The engine calls this for each object written by [`write_object`].
+///
+/// # Safety
+///
+/// `cx` has a realm entered, and `reader` is valid.
+unsafe extern "C" fn read_object(
+    cx: *mut mozjs::jsapi::JSContext,
+    reader: *mut mozjs::jsapi::JSStructuredCloneReader,
+    _policy: *const CloneDataPolicy,
+    tag: u32,
+    index: u32,
+    _closure: *mut std::os::raw::c_void,
+) -> *mut mozjs::jsapi::JSObject {
+    let class = CLONEABLE.with(|classes| classes.borrow().get(index as usize).copied());
+    let (Some(class), HOST_OBJECT_TAG) = (class, tag) else {
+        return std::ptr::null_mut();
+    };
+    let (mut length, mut unused) = (0, 0);
+    if !mozjs::jsapi::JS_ReadUint32Pair(reader, &mut length, &mut unused) {
+        return std::ptr::null_mut();
+    }
+    let mut data = vec![0; length as usize];
+    if !mozjs::jsapi::JS_ReadBytes(reader, data.as_mut_ptr().cast(), data.len()) {
+        return std::ptr::null_mut();
+    }
+    let scope = crate::gc::scope::RootScope::from_current_realm(cx);
+    match (class.deserialize)(&scope, &data) {
+        Ok(object) => object.as_raw(),
+        Err(ExnThrown) => std::ptr::null_mut(),
     }
 }
 

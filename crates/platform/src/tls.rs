@@ -1,123 +1,386 @@
 // SPDX-License-Identifier: Apache-2.0-WITH-LLVM-exception
 
-//! TLS client sessions over rustls, which the caller drives with the bytes it reads from and
+//! TLS 1.2 and 1.3 sessions over rustls, which the caller drives with the bytes it reads from and
 //! writes to a connection, such as a [`Connection`](crate::net::Connection).
 //!
-//! A session verifies the server's certificate chain against the Mozilla root certificates of
-//! `webpki-roots`.
+//! A [`Context`] holds what sessions share: the certificates they trust, and their own certificate
+//! and key. A [`Session`] is one end of a connection.
 //!
-//! Sessions are only supported natively, where aws-lc-rs provides the cryptography. On wasm,
-//! creating a session fails: the pure-Rust rustls providers generate keys with `getrandom` 0.2,
-//! whose WASI backend makes the component import WASIp2 interfaces.
+//! The cryptography is that of aws-lc-rs natively, and that of ring on WASIp3. ring gets random
+//! bytes through the replacement of `getrandom` 0.2 in `crates/getrandom-0_2`, which calls
+//! [`crate::random::fill`]. Neither rustls nor ring keeps random bytes for later, so a snapshot
+//! holds none.
 
-#[cfg(not(target_arch = "wasm32"))]
-use std::sync::{Arc, OnceLock};
+mod certificate;
+mod context;
+mod error;
+mod names;
+mod provider;
+mod verify;
 
-#[cfg(not(target_arch = "wasm32"))]
+use std::collections::VecDeque;
+use std::io::{Read, Write};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use rustls::client::{
+    ClientSessionStore, Resumption, Tls12ClientSessionValue, Tls13ClientSessionValue,
+};
 use rustls::pki_types::ServerName;
+use rustls::server::{Accepted, Acceptor};
+use rustls::{
+    ClientConfig, ClientConnection, HandshakeKind, KeyLog, ProtocolVersion, ServerConfig,
+};
 
-/// Why a TLS operation failed.
+pub use certificate::{
+    hex_upper, signed_parts, Certificate, Date, Malformed, PublicKey, SignedParts,
+};
+pub use context::{
+    certificate_chain, private_key, Context, ContextOptions, Identity, IdentityError, Version,
+};
+pub use error::{SslError, TlsError};
+pub use names::{GeneralNameKind, GeneralNameRef, HostFlags};
+pub use provider::{key_exchange_group, Cipher, CIPHERS};
+pub use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+pub use rustls::NamedGroup;
+pub use verify::{
+    bundled_certificates, extra_certificates, prepare_default_certificates,
+    reload_default_certificates, Crl, Trust, TrustSource, Verify, VerifyError,
+};
+
+/// The version of a session, as Node.js names it.
+fn version_name(version: ProtocolVersion) -> &'static str {
+    match version {
+        ProtocolVersion::TLSv1_3 => "TLSv1.3",
+        ProtocolVersion::TLSv1_2 => "TLSv1.2",
+        _ => "unknown",
+    }
+}
+
+/// A session that a client can resume, once.
 #[derive(Debug)]
-pub struct TlsError(String);
+pub struct Resumable(ResumableValue);
 
-impl std::fmt::Display for TlsError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+#[derive(Debug)]
+enum ResumableValue {
+    Tls12(Box<Tls12ClientSessionValue>),
+    Tls13(Box<Tls13ClientSessionValue>),
+}
+
+/// The sessions of one client connection: the one it can resume, and those the server gave it.
+#[derive(Debug, Default)]
+struct ClientSessions {
+    state: Mutex<ClientSessionsState>,
+}
+
+#[derive(Debug, Default)]
+struct ClientSessionsState {
+    resume: Option<Resumable>,
+    received: VecDeque<Resumable>,
+}
+
+/// The maximum number of sessions kept for a connection that the caller didn't take yet.
+const MAX_RECEIVED_SESSIONS: usize = 8;
+
+impl ClientSessions {
+    fn state(&self) -> MutexGuard<'_, ClientSessionsState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn receive(&self, value: ResumableValue) {
+        let mut state = self.state();
+        if state.received.len() == MAX_RECEIVED_SESSIONS {
+            state.received.pop_front();
+        }
+        state.received.push_back(Resumable(value));
     }
 }
 
-impl std::error::Error for TlsError {}
+impl ClientSessionStore for ClientSessions {
+    fn set_kx_hint(&self, _server_name: ServerName<'static>, _group: NamedGroup) {}
 
-#[cfg(not(target_arch = "wasm32"))]
-impl From<rustls::Error> for TlsError {
-    fn from(error: rustls::Error) -> Self {
-        TlsError(error.to_string())
+    fn kx_hint(&self, _server_name: &ServerName<'_>) -> Option<NamedGroup> {
+        None
+    }
+
+    fn set_tls12_session(&self, _server_name: ServerName<'static>, value: Tls12ClientSessionValue) {
+        self.receive(ResumableValue::Tls12(Box::new(value)));
+    }
+
+    fn tls12_session(&self, _server_name: &ServerName<'_>) -> Option<Tls12ClientSessionValue> {
+        match &self.state().resume {
+            Some(Resumable(ResumableValue::Tls12(value))) => Some((**value).clone()),
+            _ => None,
+        }
+    }
+
+    fn remove_tls12_session(&self, _server_name: &ServerName<'static>) {
+        self.state().resume = None;
+    }
+
+    fn insert_tls13_ticket(
+        &self,
+        _server_name: ServerName<'static>,
+        value: Tls13ClientSessionValue,
+    ) {
+        self.receive(ResumableValue::Tls13(Box::new(value)));
+    }
+
+    fn take_tls13_ticket(
+        &self,
+        _server_name: &ServerName<'static>,
+    ) -> Option<Tls13ClientSessionValue> {
+        let mut state = self.state();
+        match state.resume.take() {
+            Some(Resumable(ResumableValue::Tls13(value))) => Some(*value),
+            other => {
+                state.resume = other;
+                None
+            }
+        }
     }
 }
 
-/// The configuration every session uses, created with the first session.
-#[cfg(not(target_arch = "wasm32"))]
-fn config() -> Result<Arc<rustls::ClientConfig>, TlsError> {
-    static CONFIG: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
-    CONFIG
-        .get_or_init(|| {
-            let mut roots = rustls::RootCertStore::empty();
-            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            client_config(roots).map(Arc::new)
-        })
-        .clone()
-        .map_err(TlsError)
+/// Collects the lines of a session's key log, in the NSS key log format.
+#[derive(Debug, Default)]
+struct KeyLines(Mutex<Vec<String>>);
+
+impl KeyLog for KeyLines {
+    fn log(&self, label: &str, client_random: &[u8], secret: &[u8]) {
+        let line = format!(
+            "{label} {} {}\n",
+            hex_upper(client_random).to_ascii_lowercase(),
+            hex_upper(secret).to_ascii_lowercase()
+        );
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(line);
+    }
 }
 
-/// A configuration for sessions that trusts the certificates in `roots`.
-#[cfg(not(target_arch = "wasm32"))]
-fn client_config(roots: rustls::RootCertStore) -> Result<rustls::ClientConfig, String> {
-    let provider = rustls::crypto::aws_lc_rs::default_provider();
-    Ok(
-        rustls::ClientConfig::builder_with_provider(Arc::new(provider))
-            .with_safe_default_protocol_versions()
-            .map_err(|error| error.to_string())?
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
+/// The options of a client session.
+#[derive(Debug)]
+pub struct ClientOptions {
+    /// The name to send in the server name indication. An IP address or a name that isn't a valid
+    /// DNS name isn't sent.
+    pub server_name: Option<String>,
+    /// The application protocols to offer.
+    pub alpn: Vec<Vec<u8>>,
+    pub verify: Verify,
+    /// The session to resume. The server can decline.
+    pub resume: Option<Resumable>,
+    /// Whether [`Session::take_key_log`] returns the session's secrets.
+    pub key_log: bool,
+    /// Whether [`Session::take_ocsp_response`] returns the server's OCSP response. Such a session
+    /// isn't resumed.
+    pub ocsp: bool,
+}
+
+/// The options of a server session.
+#[derive(Debug)]
+pub struct ServerOptions {
+    /// The application protocols to accept, in the order of preference. If there are any and the
+    /// client offers only others, the handshake fails.
+    pub alpn: Vec<Vec<u8>>,
+    /// Whether to ask the client for a certificate, and if so, whether to fail the handshake unless
+    /// it sends a valid one.
+    pub client_certificate: Option<bool>,
+    /// Whether [`Session::take_key_log`] returns the session's secrets.
+    pub key_log: bool,
+}
+
+/// What the client of a server session asks for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClientHello {
+    pub server_name: Option<String>,
+    pub alpn: Vec<Vec<u8>>,
+}
+
+enum State {
+    /// A server session that waits for the client's first message.
+    Accepting(Box<Acceptor>),
+    /// A server session that waits for [`Session::accept`].
+    Hello(Box<Accepted>),
+    Connected(Box<rustls::Connection>),
+    /// A session that failed before it was connected.
+    Failed,
+}
+
+/// Whether `error` is that of a record header that isn't one of TLS.
+fn is_not_tls(error: &rustls::Error) -> bool {
+    use rustls::InvalidMessage::{InvalidContentType, UnknownProtocolVersion};
+    matches!(
+        error,
+        rustls::Error::InvalidMessage(InvalidContentType | UnknownProtocolVersion)
     )
 }
 
-/// A TLS client session.
-pub struct TlsClient {
-    #[cfg(not(target_arch = "wasm32"))]
-    connection: rustls::ClientConnection,
+/// One end of a TLS connection.
+pub struct Session {
+    state: State,
+    /// Bytes to send that `state` doesn't hold.
+    outgoing: Vec<u8>,
+    sessions: Option<Arc<ClientSessions>>,
+    key_log: Option<Arc<KeyLines>>,
+    ocsp: Option<verify::OcspResponse>,
 }
 
-#[cfg(target_arch = "wasm32")]
-impl TlsClient {
-    /// Fail: sessions aren't supported on wasm.
-    pub fn new(_server_name: &str) -> Result<Self, TlsError> {
-        Err(TlsError("TLS isn't supported on WebAssembly".to_string()))
-    }
-
-    /// Nothing: no session exists on wasm.
-    pub fn receive(
-        &mut self,
-        _ciphertext: &[u8],
-        _plaintext: &mut Vec<u8>,
-    ) -> Result<bool, TlsError> {
-        Ok(false)
-    }
-
-    /// Nothing: no session exists on wasm.
-    pub fn send(&mut self, _plaintext: &[u8]) -> Result<(), TlsError> {
-        Ok(())
-    }
-
-    /// Nothing: no session exists on wasm.
-    pub fn close(&mut self) {}
-
-    /// Nothing: no session exists on wasm.
-    pub fn take_outgoing(&mut self) -> Vec<u8> {
-        Vec::new()
-    }
+/// The details of a session whose handshake completed.
+#[derive(Clone, Copy, Debug)]
+pub struct Negotiated {
+    /// The protocol version, such as `TLSv1.3`.
+    pub version: &'static str,
+    pub cipher: Option<&'static Cipher>,
+    pub key_exchange: Option<NamedGroup>,
+    pub resumed: bool,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-impl TlsClient {
-    /// A session with the server `server_name`, a DNS name or an IP address, which starts with the
-    /// client's handshake message in [`TlsClient::take_outgoing`].
-    pub fn new(server_name: &str) -> Result<Self, TlsError> {
-        Self::with_config(server_name, config()?)
+impl Session {
+    /// A client session that fails unless the certificate of `server_name`, a DNS name or an IP
+    /// address, is valid for it and leads to one of the default certificates.
+    pub fn connect_to(server_name: &str) -> Result<Self, TlsError> {
+        let context = Context::new(ContextOptions {
+            trust: TrustSource::default_certificates(),
+            identities: Vec::new(),
+            min_version: Version::Tls12,
+            max_version: Version::Tls13,
+            ciphers: None,
+            groups: None,
+        });
+        let name = ServerName::try_from(server_name.to_string()).map_err(|error| {
+            TlsError::Other(format!("invalid server name `{server_name}`: {error}"))
+        })?;
+        let options = ClientOptions {
+            server_name: Some(server_name.to_string()),
+            alpn: Vec::new(),
+            verify: Verify::ChainAndName,
+            resume: None,
+            key_log: false,
+            ocsp: false,
+        };
+        Self::connect(&context, options, name)
     }
 
-    fn with_config(server_name: &str, config: Arc<rustls::ClientConfig>) -> Result<Self, TlsError> {
-        let name = ServerName::try_from(server_name.to_string())
-            .map_err(|error| TlsError(format!("invalid server name `{server_name}`: {error}")))?;
-        let mut connection = rustls::ClientConnection::new(config, name)?;
+    /// A client session with `context`, which starts with the client's handshake message in
+    /// [`Session::take_outgoing`].
+    pub fn client(context: &Context, options: ClientOptions) -> Result<Self, TlsError> {
+        debug_assert_ne!(options.verify, Verify::ChainAndName);
+        // rustls needs a name even if it isn't sent.
+        let unnamed = || ServerName::from(std::net::IpAddr::from([0, 0, 0, 0]));
+        let name = options
+            .server_name
+            .as_ref()
+            .and_then(|name| ServerName::try_from(name.clone()).ok())
+            .unwrap_or_else(unnamed);
+        Self::connect(context, options, name)
+    }
+
+    fn connect(
+        context: &Context,
+        options: ClientOptions,
+        name: ServerName<'static>,
+    ) -> Result<Self, TlsError> {
+        let sessions = Arc::new(ClientSessions::default());
+        sessions.state().resume = options.resume;
+        let ocsp = options.ocsp.then(verify::OcspResponse::default);
+        let verifier = match &ocsp {
+            Some(ocsp) => context
+                .trust()
+                .verifier_with_ocsp(options.verify, Arc::clone(ocsp)),
+            None => context.trust().verifier(options.verify),
+        };
+        let mut config = ClientConfig::builder_with_provider(Arc::clone(&context.provider))
+            .with_protocol_versions(&context.versions)?
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_client_cert_resolver(context.certificates.clone());
+        config.alpn_protocols = options.alpn;
+        config.enable_sni = matches!(name, ServerName::DnsName(_));
+        config.resumption = Resumption::store(sessions.clone());
+        let key_log = options.key_log.then(Arc::<KeyLines>::default);
+        if let Some(key_log) = &key_log {
+            config.key_log = key_log.clone();
+        }
+        let mut connection = ClientConnection::new(Arc::new(config), name)?;
         connection.set_buffer_limit(None);
-        Ok(TlsClient { connection })
+        Ok(Session {
+            state: State::Connected(Box::new(connection.into())),
+            outgoing: Vec::new(),
+            sessions: Some(sessions),
+            key_log,
+            ocsp,
+        })
     }
 
-    /// Process `ciphertext`, the next bytes received from the server, and append the application
-    /// data they decrypt to `plaintext`. Returns whether the server closed the session with a
+    /// A server session, which waits for the client's first message. Once
+    /// [`Session::client_hello`] returns it, the session waits for [`Session::accept`].
+    pub fn server() -> Self {
+        Session {
+            state: State::Accepting(Box::default()),
+            outgoing: Vec::new(),
+            sessions: None,
+            key_log: None,
+            ocsp: None,
+        }
+    }
+
+    /// What the client asks for, while the session waits for [`Session::accept`].
+    pub fn client_hello(&self) -> Option<ClientHello> {
+        let State::Hello(accepted) = &self.state else {
+            return None;
+        };
+        let hello = accepted.client_hello();
+        Some(ClientHello {
+            server_name: hello.server_name().map(str::to_string),
+            alpn: hello
+                .alpn()
+                .into_iter()
+                .flatten()
+                .map(<[u8]>::to_vec)
+                .collect(),
+        })
+    }
+
+    /// Answer the client's first message with `context`. After an error,
+    /// [`Session::take_outgoing`] holds the alert for it.
+    pub fn accept(&mut self, context: &Context, options: ServerOptions) -> Result<(), TlsError> {
+        let State::Hello(accepted) = std::mem::replace(&mut self.state, State::Failed) else {
+            return Err(TlsError::Other("no client is waiting".to_string()));
+        };
+        let builder = ServerConfig::builder_with_provider(Arc::clone(&context.provider))
+            .with_protocol_versions(&context.versions)?;
+        let builder = match options.client_certificate {
+            Some(reject) => {
+                builder.with_client_cert_verifier(context.trust().client_verifier(reject))
+            }
+            None => builder.with_no_client_auth(),
+        };
+        let mut config = builder.with_cert_resolver(context.certificates.clone());
+        config.alpn_protocols = options.alpn;
+        config.session_storage = context.server_sessions(options.client_certificate == Some(true));
+        if options.key_log {
+            let key_log = Arc::<KeyLines>::default();
+            config.key_log = key_log.clone();
+            self.key_log = Some(key_log);
+        }
+        match accepted.into_connection(Arc::new(config)) {
+            Ok(mut connection) => {
+                connection.set_buffer_limit(None);
+                self.state = State::Connected(Box::new(connection.into()));
+                Ok(())
+            }
+            Err((error, mut alert)) => {
+                let _ = alert.write_all(&mut self.outgoing);
+                Err(error.into())
+            }
+        }
+    }
+
+    /// Process `ciphertext`, the next bytes received from the peer, and append the application
+    /// data they decrypt to `plaintext`. Returns whether the peer closed the session with a
     /// `close_notify` alert. Bytes after the alert are discarded. After an error,
-    /// [`TlsClient::take_outgoing`] holds the alert for the error.
+    /// [`Session::take_outgoing`] holds the alert for the error. As in OpenSSL, a peer whose first
+    /// bytes aren't TLS gets no alert.
     pub fn receive(
         &mut self,
         mut ciphertext: &[u8],
@@ -125,154 +388,194 @@ impl TlsClient {
     ) -> Result<bool, TlsError> {
         let mut closed = false;
         while !ciphertext.is_empty() {
-            let read = self
-                .connection
-                .read_tls(&mut ciphertext)
-                .map_err(|error| TlsError(error.to_string()))?;
-            // `read_tls` doesn't read any more once the session received a `close_notify` alert.
-            if read == 0 {
-                break;
-            }
-            let state = self.connection.process_new_packets()?;
-            let available = state.plaintext_bytes_to_read();
-            plaintext
-                .try_reserve(available)
-                .map_err(|_| TlsError("out of memory".to_string()))?;
-            let start = plaintext.len();
-            plaintext.resize(start + available, 0);
-            let mut filled = start;
-            while filled < plaintext.len() {
-                match std::io::Read::read(&mut self.connection.reader(), &mut plaintext[filled..]) {
-                    Ok(0) | Err(_) => break,
-                    Ok(count) => filled += count,
+            match &mut self.state {
+                State::Accepting(acceptor) => {
+                    acceptor
+                        .read_tls(&mut ciphertext)
+                        .map_err(|error| TlsError::Other(error.to_string()))?;
+                    match acceptor.accept() {
+                        Ok(None) => {}
+                        Ok(Some(accepted)) => self.state = State::Hello(Box::new(accepted)),
+                        Err((error, mut alert)) => {
+                            if !is_not_tls(&error) {
+                                let _ = alert.write_all(&mut self.outgoing);
+                            }
+                            self.state = State::Failed;
+                            return Err(error.into());
+                        }
+                    }
                 }
+                State::Connected(connection) => {
+                    let read = connection
+                        .read_tls(&mut ciphertext)
+                        .map_err(|error| TlsError::Other(error.to_string()))?;
+                    // `read_tls` doesn't read any more once the session received a `close_notify`
+                    // alert.
+                    if read == 0 {
+                        break;
+                    }
+                    match process(connection, plaintext) {
+                        Ok(ended) => closed |= ended,
+                        Err(TlsError::Session(error))
+                            if is_not_tls(&error) && connection.protocol_version().is_none() =>
+                        {
+                            self.state = State::Failed;
+                            return Err(error.into());
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                // A client only sends more after the server responded to its first message.
+                State::Hello(_) | State::Failed => break,
             }
-            plaintext.truncate(filled);
-            closed |= state.peer_has_closed();
         }
         Ok(closed)
     }
 
-    /// Encrypt `plaintext` for the server. Before the handshake completes, it is kept until then.
+    /// Encrypt `plaintext` for the peer. Before the handshake completes, it is kept until then.
     pub fn send(&mut self, plaintext: &[u8]) -> Result<(), TlsError> {
-        std::io::Write::write_all(&mut self.connection.writer(), plaintext)
-            .map_err(|error| TlsError(error.to_string()))
+        match &mut self.state {
+            State::Connected(connection) => connection
+                .writer()
+                .write_all(plaintext)
+                .map_err(|error| TlsError::Other(error.to_string())),
+            _ => Err(TlsError::Other("the session isn't connected".to_string())),
+        }
     }
 
     /// Queue the `close_notify` alert that ends the session.
     pub fn close(&mut self) {
-        self.connection.send_close_notify();
+        if let State::Connected(connection) = &mut self.state {
+            connection.send_close_notify();
+        }
     }
 
-    /// The bytes to send to the server, which are removed from the session.
+    /// The bytes to send to the peer, which are removed from the session.
     pub fn take_outgoing(&mut self) -> Vec<u8> {
-        let mut outgoing = Vec::new();
-        while self.connection.wants_write() {
-            if self.connection.write_tls(&mut outgoing).is_err() {
-                break;
+        let mut outgoing = std::mem::take(&mut self.outgoing);
+        if let State::Connected(connection) = &mut self.state {
+            while connection.wants_write() {
+                if connection.write_tls(&mut outgoing).is_err() {
+                    break;
+                }
             }
         }
         outgoing
     }
+
+    /// The connection, once the session has one.
+    fn connection(&self) -> Option<&rustls::Connection> {
+        match &self.state {
+            State::Connected(connection) => Some(connection),
+            _ => None,
+        }
+    }
+
+    /// Whether the handshake is still in progress.
+    pub fn is_handshaking(&self) -> bool {
+        self.connection()
+            .is_none_or(|connection| connection.is_handshaking())
+    }
+
+    /// The details of the session, once its handshake completed.
+    pub fn negotiated(&self) -> Option<Negotiated> {
+        let connection = self
+            .connection()
+            .filter(|connection| !connection.is_handshaking())?;
+        Some(Negotiated {
+            version: version_name(connection.protocol_version()?),
+            cipher: connection
+                .negotiated_cipher_suite()
+                .and_then(|suite| Cipher::of(suite.suite())),
+            key_exchange: connection
+                .negotiated_key_exchange_group()
+                .map(|group| group.name()),
+            resumed: connection.handshake_kind() == Some(HandshakeKind::Resumed),
+        })
+    }
+
+    /// The application protocol that was negotiated.
+    pub fn alpn_protocol(&self) -> Option<&[u8]> {
+        self.connection()?.alpn_protocol()
+    }
+
+    /// The name the client of a server session sent in the server name indication.
+    pub fn received_server_name(&self) -> Option<&str> {
+        match self.connection()? {
+            rustls::Connection::Server(connection) => connection.server_name(),
+            rustls::Connection::Client(_) => None,
+        }
+    }
+
+    /// The certificates the peer sent, starting with its own.
+    pub fn peer_certificates(&self) -> &[CertificateDer<'static>] {
+        self.connection()
+            .and_then(|connection| connection.peer_certificates())
+            .unwrap_or_default()
+    }
+
+    /// Verify the certificate chain the peer sent against `trust`.
+    pub fn verify_peer(&self, trust: &Trust) -> Result<(), VerifyError> {
+        let is_server = !matches!(self.connection(), Some(rustls::Connection::Server(_)));
+        trust
+            .verifier(Verify::Report)
+            .verify_chain(self.peer_certificates(), is_server)
+    }
+
+    /// The next session the server gave this client to resume later, which is removed.
+    pub fn take_resumable(&mut self) -> Option<Resumable> {
+        self.sessions.as_ref()?.state().received.pop_front()
+    }
+
+    /// The OCSP response the server sent, which is empty if it sent none, once: `None` before it
+    /// sent its certificate and after the first call that returned the response.
+    pub fn take_ocsp_response(&mut self) -> Option<Vec<u8>> {
+        let ocsp = self.ocsp.as_ref()?;
+        ocsp.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+
+    /// The lines of the key log since the last call.
+    pub fn take_key_log(&mut self) -> Vec<String> {
+        match &self.key_log {
+            Some(lines) => {
+                std::mem::take(&mut *lines.0.lock().unwrap_or_else(PoisonError::into_inner))
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// Fill `output` with keying material for `label` and `context`, as RFC 5705 defines it.
+    pub fn export_keying_material(
+        &self,
+        output: &mut [u8],
+        label: &[u8],
+        context: Option<&[u8]>,
+    ) -> Result<(), TlsError> {
+        let connection = self
+            .connection()
+            .ok_or_else(|| TlsError::Other("the session isn't connected".to_string()))?;
+        connection.export_keying_material(output, label, context)?;
+        Ok(())
+    }
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
-mod tests {
-    use super::*;
-    use rustls::pki_types::pem::PemObject;
-    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-    use std::io::Write;
-    use std::sync::mpsc;
-    use std::time::Duration;
-
-    const CA: &[u8] = include_bytes!("../tests/fixtures/tls/ca.pem");
-    const SERVER_CERTIFICATE: &[u8] = include_bytes!("../tests/fixtures/tls/server.pem");
-    const SERVER_KEY: &[u8] = include_bytes!("../tests/fixtures/tls/server.key");
-
-    /// A session with `localhost` that trusts the certificates issued by [`CA`].
-    fn client() -> TlsClient {
-        let mut roots = rustls::RootCertStore::empty();
-        roots
-            .add(CertificateDer::from_pem_slice(CA).unwrap())
-            .unwrap();
-        let config = client_config(roots).unwrap();
-        TlsClient::with_config("localhost", Arc::new(config)).unwrap()
-    }
-
-    fn server() -> rustls::ServerConnection {
-        let chain = vec![CertificateDer::from_pem_slice(SERVER_CERTIFICATE).unwrap()];
-        let key = PrivateKeyDer::from_pem_slice(SERVER_KEY).unwrap();
-        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(chain, key)
-        .unwrap();
-        rustls::ServerConnection::new(Arc::new(config)).unwrap()
-    }
-
-    /// The bytes `server` has queued for the client.
-    fn queued(server: &mut rustls::ServerConnection) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        while server.wants_write() {
-            server.write_tls(&mut bytes).unwrap();
+/// Process the bytes `connection` read, and append the application data to `plaintext`. Returns
+/// whether the peer closed the session.
+fn process(connection: &mut rustls::Connection, plaintext: &mut Vec<u8>) -> Result<bool, TlsError> {
+    let state = connection.process_new_packets()?;
+    let available = state.plaintext_bytes_to_read();
+    plaintext
+        .try_reserve(available)
+        .map_err(|_| TlsError::Other("out of memory".to_string()))?;
+    let start = plaintext.len();
+    plaintext.resize(start + available, 0);
+    let mut filled = start;
+    while filled < plaintext.len() {
+        match connection.reader().read(&mut plaintext[filled..]) {
+            Ok(0) | Err(_) => break,
+            Ok(count) => filled += count,
         }
-        bytes
     }
-
-    /// Pass the messages of the handshake between `client` and `server` until it completes or the
-    /// client fails.
-    fn handshake(
-        client: &mut TlsClient,
-        server: &mut rustls::ServerConnection,
-    ) -> Result<(), TlsError> {
-        let mut plaintext = Vec::new();
-        for _ in 0..10 {
-            let outgoing = client.take_outgoing();
-            server.read_tls(&mut outgoing.as_slice()).unwrap();
-            server.process_new_packets().unwrap();
-            let incoming = queued(server);
-            client.receive(&incoming, &mut plaintext)?;
-            if !server.is_handshaking() && outgoing.is_empty() && incoming.is_empty() {
-                return Ok(());
-            }
-        }
-        panic!("the handshake didn't complete");
-    }
-
-    #[test]
-    fn a_certificate_of_an_unknown_issuer_is_rejected() {
-        let mut client = TlsClient::new("localhost").unwrap();
-        let error = handshake(&mut client, &mut server()).unwrap_err();
-        assert!(error.to_string().contains("UnknownIssuer"), "{error}");
-    }
-
-    #[test]
-    fn bytes_after_close_notify_are_discarded() {
-        let mut client = client();
-        let mut server = server();
-        handshake(&mut client, &mut server).unwrap();
-
-        server.writer().write_all(b"hello").unwrap();
-        server.send_close_notify();
-        let mut incoming = queued(&mut server);
-        // `read_tls` reads at most 4096 bytes at a time, so these are left over after the alert.
-        incoming.resize(incoming.len() + 8192, 0);
-
-        let (sender, receiver) = mpsc::channel();
-        std::thread::spawn(move || {
-            let mut plaintext = Vec::new();
-            let closed = client.receive(&incoming, &mut plaintext).unwrap();
-            let again = client.receive(&[0; 16], &mut plaintext).unwrap();
-            let _ = sender.send((closed, again, plaintext));
-        });
-        let (closed, again, plaintext) = receiver
-            .recv_timeout(Duration::from_secs(10))
-            .expect("`receive` returned");
-        assert!(closed);
-        assert!(!again);
-        assert_eq!(plaintext, b"hello");
-    }
+    plaintext.truncate(filled);
+    Ok(state.peer_has_closed())
 }

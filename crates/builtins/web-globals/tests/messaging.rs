@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0-WITH-LLVM-exception
 
-//! Integration tests for `MessagePort` behavior that WPT doesn't cover, such as delivery across
-//! several event loops.
+//! Integration tests for `MessagePort` and `BroadcastChannel` behavior that WPT doesn't cover:
+//! delivery across several event loops, and the members that only Node.js mode has.
 
 // This file contains nothing platform-specific, so skip it on wasm32.
 #![cfg(not(target_arch = "wasm32"))]
@@ -12,7 +12,7 @@ use core_runtime::config::RuntimeConfig;
 use core_runtime::event_loop::{with_event_loop, StepOutcome};
 use core_runtime::invocation::{InvocationState, OwnedInvocation};
 use core_runtime::runtime::{self, Runtime};
-use core_runtime::test_util::eval_and_read_out;
+use core_runtime::test_util::{eval_and_read_out, eval_with_setup};
 use js::gc::scope::Scope;
 
 /// The script that creates a channel whose `port1` adds the messages it gets to `__out`.
@@ -133,4 +133,16 @@ fn closing_a_port_delivers_its_queued_messages() {
          for (const message of [2, 3, 4]) other.port2.postMessage(message);",
     );
     assert_eq!(run_tasks(&scope, &event_loop), "1,2,3,4");
+}
+
+#[test]
+fn ports_and_channels_have_no_node_methods() {
+    assert_eq!(
+        eval_with_setup(
+            setup,
+            "[MessagePort, BroadcastChannel].flatMap((type) =>
+                 ['ref', 'unref', 'hasRef'].filter((name) => name in type.prototype)).length"
+        ),
+        "0"
+    );
 }

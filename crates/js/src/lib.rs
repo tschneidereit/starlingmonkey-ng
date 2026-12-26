@@ -39,6 +39,7 @@
 //! | [`bigint`] | BigInt creation and conversion |
 //! | [`typedarray`] | Typed array creation and access |
 //! | [`collections`] | Map, Set, WeakMap and WeakSet operations |
+//! | [`weak_ref`] | WeakRef creation and dereferencing |
 //! | [`comparison`] | Value comparison (===, ==, Object.is) |
 //! | [`conversion`] | ECMAScript abstract type coercion and introspection |
 //! | [`iteration`] | Iteration protocol: async iterator records, iterator results |
@@ -47,11 +48,13 @@
 //! | [`date`] | Date object creation and queries |
 //! | [`compile`] | Script compilation and evaluation |
 //! | [`module`] | ES module compilation, linking, evaluation |
+//! | [`realm`] | New globals in the current compartment, and contextified globals |
 //! | [`gc`] | Garbage collection control |
 //! | [`exception`] | Pending exception management |
 //! | [`class`] | JSClass definition and standard classes |
 //! | [`stack`] | Stack capture and saved frame inspection |
 //! | [`context`] | Context options, callbacks, memory |
+//! | [`watchdog`] | Time limits for running JavaScript |
 //! | [`compartment`] | Cross-compartment wrappers |
 //! | [`id`] | Property key (jsid) operations |
 //! | [`jobs`] | Job queue (microtask) management |
@@ -93,6 +96,7 @@
 extern crate self as js;
 
 pub mod array;
+pub mod async_context;
 pub mod bigint;
 pub mod builtins;
 pub mod class;
@@ -121,6 +125,7 @@ pub mod module;
 pub mod object;
 pub mod prelude;
 pub mod promise;
+pub mod realm;
 pub mod regexp;
 pub mod stack;
 pub mod string;
@@ -130,6 +135,8 @@ mod tls;
 pub mod try_catch;
 pub mod typedarray;
 pub mod value;
+pub mod watchdog;
+pub mod weak_ref;
 pub mod webidl_enum;
 
 // ---------------------------------------------------------------------------
@@ -177,7 +184,7 @@ pub mod native {
     pub use mozjs::jsapi::{
         BigInt, CallArgs, ColumnNumberOneOrigin, ExceptionStackBehavior, GCContext,
         HandleValueArray, JSFunction, JSNative, JSObject, JSRuntime, JSScript, JSString, JSTracer,
-        PropertyDescriptor, SymbolCode, Value,
+        PropertyDescriptor, PropertyKey, SymbolCode, Value, JSFUN_CONSTRUCTOR,
     };
     pub use mozjs::rust::wrappers2::JS_GetRuntime;
     pub use mozjs::rust::{Handle, HandleId, HandleObject, MutableHandle, MutableHandleValue};
@@ -281,6 +288,9 @@ pub type Set<'s> = Stack<'s, collections::set::Set>;
 
 /// A scope-rooted handle to a JavaScript `WeakMap` object.
 pub type WeakMap<'s> = Stack<'s, collections::weak_map::WeakMap>;
+
+/// A scope-rooted handle to a JavaScript `WeakRef` object.
+pub type WeakRef<'s> = Stack<'s, weak_ref::WeakRef>;
 
 /// A scope-rooted handle to a JavaScript `WeakSet` object.
 pub type WeakSet<'s> = Stack<'s, collections::weak_set::WeakSet>;

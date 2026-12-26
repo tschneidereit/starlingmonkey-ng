@@ -120,7 +120,8 @@
     "status": "PASS"
   },
   "Underlying connection is closed when aborting after receiving response - no-cors": {
-    "status": "PASS"
+    "status": "PASS",
+    "wasm_status": "FAIL"
   },
   "Fetch aborted & connection closed when aborted after calling response.arrayBuffer()": {
     "status": "PASS"

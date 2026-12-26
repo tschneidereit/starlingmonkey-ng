@@ -9,11 +9,13 @@
 //! that is forwarded without being read is sent as received, with its `Content-Encoding`.
 
 use compression::{Codec, Flush, Format, Params};
-use platform::http::{BodyBytes, IncomingBody};
+use platform::http::BodyBytes;
 use web_streams::readable::native_byte_source::{ByteRead, ByteReader};
 
 use crate::algorithms::{get_decode_and_split, get_header_for_name};
+use crate::behavior::BodyError;
 use crate::headers::HeaderList;
+use crate::observe::ReceivedBody;
 
 /// The number of bytes that a decoding step reads and produces at most.
 const STEP_BYTES: usize = 64 * 1024;
@@ -57,16 +59,16 @@ pub(crate) fn content_codings(headers: &HeaderList) -> Vec<Coding> {
 /// A body as received from the host.
 pub(crate) struct HostBody {
     /// The body, which is still encoded.
-    pub(crate) body: IncomingBody,
+    pub(crate) body: ReceivedBody,
     /// The codings to decode when the body is read, in the order they were applied.
     pub(crate) codings: Vec<Coding>,
 }
 
 impl HostBody {
-    /// Read the whole body and decode it. The error describes why that failed.
-    pub(crate) async fn read_all(self) -> Result<BodyBytes, String> {
+    /// Read the whole body and decode it.
+    pub(crate) async fn read_all(self) -> Result<BodyBytes, BodyError> {
         if self.codings.is_empty() {
-            return self.body.read_all().await.map_err(|e| read_error(&e));
+            return self.body.read_all().await;
         }
         let mut reader = DecodingReader::new(self);
         let mut decoded = Vec::new();
@@ -74,7 +76,7 @@ impl HostBody {
             // A small body can decode to any number of bytes.
             decoded
                 .try_reserve(STEP_BYTES)
-                .map_err(|_| "there is no memory for the decoded body".to_string())?;
+                .map_err(|_| BodyError::NoMemory)?;
             if !reader.read_decoded(&mut decoded, STEP_BYTES).await? {
                 return Ok(decoded.into());
             }
@@ -82,14 +84,9 @@ impl HostBody {
     }
 }
 
-/// The message for a body that the host failed to deliver.
-fn read_error(error: &platform::http::Error) -> String {
-    format!("the body could not be read: {error}")
-}
-
 /// Reads a [`HostBody`] and decodes it.
 pub(crate) struct DecodingReader {
-    body: IncomingBody,
+    body: ReceivedBody,
     /// The decoder of each coding, in the order the codings were applied. The last one decodes the
     /// bytes from the host, and the first one produces the decoded body.
     stages: Vec<Stage>,
@@ -140,14 +137,18 @@ impl DecodingReader {
     }
 
     /// The body as received from the host. No bytes must have been read.
-    pub(crate) fn into_encoded(self) -> IncomingBody {
+    pub(crate) fn into_encoded(self) -> ReceivedBody {
         debug_assert!(self.stages.iter().all(|stage| stage.codec.is_none()));
         self.body
     }
 
     /// Append between 1 and `limit` decoded bytes to `output`, reading from the host until there
     /// are some. Returns `false` once the body ended.
-    async fn read_decoded(&mut self, output: &mut Vec<u8>, limit: usize) -> Result<bool, String> {
+    async fn read_decoded(
+        &mut self,
+        output: &mut Vec<u8>,
+        limit: usize,
+    ) -> Result<bool, BodyError> {
         loop {
             match decode(&mut self.stages, output, limit)? {
                 Decoded::Output => return Ok(true),
@@ -160,32 +161,34 @@ impl DecodingReader {
             match self.body.read_into(buffer).await {
                 Ok(Some(bytes)) => first.input = bytes,
                 Ok(None) => first.input_ended = true,
-                Err(error) => return Err(read_error(&error)),
+                Err(error) => return Err(error.into()),
             }
         }
     }
 }
 
 impl ByteReader for DecodingReader {
+    type Error = BodyError;
+
     async fn read(mut self, mut buf: Vec<u8>) -> ByteRead<Self> {
         let limit = buf.capacity();
         match self.read_decoded(&mut buf, limit).await {
             Ok(true) => ByteRead::Bytes(self, buf),
             Ok(false) => ByteRead::End,
-            Err(message) => ByteRead::Failed(message),
+            Err(error) => ByteRead::Failed(error),
         }
     }
 }
 
 /// Append at most `limit` bytes of the output of the first of `stages` to `output`. Its input is
 /// the output of the stages after it.
-fn decode(stages: &mut [Stage], output: &mut Vec<u8>, limit: usize) -> Result<Decoded, String> {
+fn decode(stages: &mut [Stage], output: &mut Vec<u8>, limit: usize) -> Result<Decoded, BodyError> {
     let (stage, sources) = stages.split_first_mut().expect("there is a coding");
     let start = output.len();
     loop {
         stage.create_codec();
         if let Some(codec) = &mut stage.codec {
-            // Truncated bodies are accepted, as browsers do, so the decoder isn't told
+            // Truncated bodies are accepted, as browsers and Node.js do, so the decoder isn't told
             // that its input ended. The zstd decoder doesn't produce output before that.
             let flush = if stage.input_ended && stage.coding == Coding::Zstd {
                 Flush::Finish
@@ -194,7 +197,7 @@ fn decode(stages: &mut [Stage], output: &mut Vec<u8>, limit: usize) -> Result<De
             };
             let progress = codec
                 .process(&stage.input[stage.consumed..], flush, limit, output)
-                .map_err(|error| format!("the body could not be decoded: {}", error.message))?;
+                .map_err(BodyError::Encoding)?;
             stage.consumed += progress.consumed;
             if progress.done {
                 stage.input.clear();

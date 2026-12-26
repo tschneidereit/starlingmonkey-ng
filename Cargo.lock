@@ -348,6 +348,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
 dependencies = [
  "cfg-if",
+ "cipher",
  "cpufeatures",
  "rand_core",
 ]
@@ -455,6 +456,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "commonjs-lexer"
+version = "0.3.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "compact_str"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -503,9 +511,13 @@ name = "core-runtime"
 version = "0.3.0"
 dependencies = [
  "clap",
+ "commonjs-lexer",
  "event-listener",
+ "futures-channel",
  "futures-lite",
+ "futures-util",
  "js",
+ "memchr",
  "oxc_resolver",
  "platform",
  "shlex 2.0.1",
@@ -716,7 +728,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6a996a108feb8b427a6e12fcf6af4aa83409b79d72c15337d7741368131ee004"
 dependencies = [
  "const-oid",
+ "der_derive",
+ "flagset",
  "zeroize",
+]
+
+[[package]]
+name = "der_derive"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "59600e2c2d636fde9b65e99cc6445ac770c63d3628195ff39932b8d6d7409903"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "des"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "916a94e407b54f9034d71dd748234cd1e516ced6284009906ae246f177eafe5a"
+dependencies = [
+ "cipher",
 ]
 
 [[package]]
@@ -937,8 +971,10 @@ version = "0.3.0"
 dependencies = [
  "core-runtime",
  "futures-lite",
+ "http",
  "js",
  "libstarling",
+ "platform",
  "tokio",
  "web-fetch",
  "web-globals",
@@ -986,6 +1022,12 @@ dependencies = [
  "smallvec",
  "writeable",
 ]
+
+[[package]]
+name = "flagset"
+version = "0.4.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b7ac824320a75a52197e8f2d787f6a38b6718bb6897a35142d749af3c0e8f4fe"
 
 [[package]]
 name = "flate2"
@@ -1118,15 +1160,9 @@ dependencies = [
 
 [[package]]
 name = "getrandom"
-version = "0.2.17"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff2abc00be7fca6ebc474524697ae276ad847ad0a6b3faa4bcb027e9a4614ad0"
+version = "0.2.999"
 dependencies = [
- "cfg-if",
- "js-sys",
- "libc",
- "wasi",
- "wasm-bindgen",
+ "getrandom 0.4.3",
 ]
 
 [[package]]
@@ -1888,6 +1924,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "keccak"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d8f198d1db720e4940b5a493201d199d9f24f568f8f746bd13706243a2f71598"
+dependencies = [
+ "cfg-if",
+ "cpufeatures",
+]
+
+[[package]]
 name = "leb128fmt"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2007,6 +2053,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "md-5"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69b6441f590336821bb897fb28fc622898ccceb1d6cea3fde5ea86b090c4de98"
+dependencies = [
+ "cfg-if",
+ "digest",
+]
+
+[[package]]
 name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2041,8 +2097,7 @@ dependencies = [
 
 [[package]]
 name = "mozjs"
-version = "0.26.1"
-source = "git+https://github.com/tschneidereit/mozjs.git?branch=main#77b58ae99b8a010743014bed52d21f8f464177ac"
+version = "0.29.2"
 dependencies = [
  "bindgen",
  "cc",
@@ -2055,8 +2110,7 @@ dependencies = [
 
 [[package]]
 name = "mozjs_collator_glue"
-version = "153.0.0"
-source = "git+https://github.com/tschneidereit/mozjs.git?branch=main#77b58ae99b8a010743014bed52d21f8f464177ac"
+version = "153.9.0"
 dependencies = [
  "arraystring",
  "arrayvec",
@@ -2071,8 +2125,7 @@ dependencies = [
 
 [[package]]
 name = "mozjs_icu_collator"
-version = "153.0.0"
-source = "git+https://github.com/tschneidereit/mozjs.git?branch=main#77b58ae99b8a010743014bed52d21f8f464177ac"
+version = "153.9.0"
 dependencies = [
  "displaydoc",
  "icu_locale_core",
@@ -2085,18 +2138,21 @@ dependencies = [
  "serde",
  "smallvec",
  "tinystr",
+ "utf_types",
  "zerovec",
 ]
 
 [[package]]
 name = "mozjs_icu_collections"
-version = "153.0.0"
-source = "git+https://github.com/tschneidereit/mozjs.git?branch=main#77b58ae99b8a010743014bed52d21f8f464177ac"
+version = "153.9.0"
 dependencies = [
  "displaydoc",
  "icu_casemap",
+ "mozjs_utf16_iter",
+ "mozjs_utf8_iter",
  "potential_utf",
  "serde",
+ "utf_types",
  "yoke",
  "zerofrom",
  "zerovec",
@@ -2104,8 +2160,7 @@ dependencies = [
 
 [[package]]
 name = "mozjs_icu_normalizer"
-version = "153.0.0"
-source = "git+https://github.com/tschneidereit/mozjs.git?branch=main#77b58ae99b8a010743014bed52d21f8f464177ac"
+version = "153.9.0"
 dependencies = [
  "displaydoc",
  "icu_properties",
@@ -2114,14 +2169,14 @@ dependencies = [
  "mozjs_utf16_iter",
  "serde",
  "smallvec",
+ "utf_types",
  "write16",
  "zerovec",
 ]
 
 [[package]]
 name = "mozjs_icu_provider_glue"
-version = "153.0.0"
-source = "git+https://github.com/tschneidereit/mozjs.git?branch=main#77b58ae99b8a010743014bed52d21f8f464177ac"
+version = "153.9.0"
 dependencies = [
  "icu_locale",
  "icu_provider",
@@ -2131,8 +2186,7 @@ dependencies = [
 
 [[package]]
 name = "mozjs_locale_glue"
-version = "153.0.0"
-source = "git+https://github.com/tschneidereit/mozjs.git?branch=main#77b58ae99b8a010743014bed52d21f8f464177ac"
+version = "153.9.0"
 dependencies = [
  "cbindgen",
  "icu_locale",
@@ -2141,8 +2195,7 @@ dependencies = [
 
 [[package]]
 name = "mozjs_normalizer_glue"
-version = "153.0.0"
-source = "git+https://github.com/tschneidereit/mozjs.git?branch=main#77b58ae99b8a010743014bed52d21f8f464177ac"
+version = "153.9.0"
 dependencies = [
  "cbindgen",
  "encoding_rs",
@@ -2154,8 +2207,7 @@ dependencies = [
 
 [[package]]
 name = "mozjs_properties_glue"
-version = "153.0.0"
-source = "git+https://github.com/tschneidereit/mozjs.git?branch=main#77b58ae99b8a010743014bed52d21f8f464177ac"
+version = "153.9.0"
 dependencies = [
  "cbindgen",
  "icu_casemap",
@@ -2166,8 +2218,7 @@ dependencies = [
 
 [[package]]
 name = "mozjs_sys"
-version = "153.0.0-2"
-source = "git+https://github.com/tschneidereit/mozjs.git?branch=main#77b58ae99b8a010743014bed52d21f8f464177ac"
+version = "153.9.0-starling.1"
 dependencies = [
  "bindgen",
  "cc",
@@ -2175,6 +2226,10 @@ dependencies = [
  "encoding_c_mem",
  "flate2",
  "icu_capi",
+ "icu_casemap",
+ "icu_locale_core",
+ "icu_properties",
+ "icu_provider",
  "libc",
  "libz-rs-sys",
  "mozjs_collator_glue",
@@ -2189,8 +2244,7 @@ dependencies = [
 
 [[package]]
 name = "mozjs_unicode_bidi_ffi"
-version = "153.0.0"
-source = "git+https://github.com/tschneidereit/mozjs.git?branch=main#77b58ae99b8a010743014bed52d21f8f464177ac"
+version = "153.9.0"
 dependencies = [
  "cbindgen",
  "icu_properties",
@@ -2201,18 +2255,16 @@ dependencies = [
 
 [[package]]
 name = "mozjs_utf16_iter"
-version = "153.0.0"
-source = "git+https://github.com/tschneidereit/mozjs.git?branch=main#77b58ae99b8a010743014bed52d21f8f464177ac"
+version = "153.9.0"
 dependencies = [
- "mozjs_icu_collections",
+ "utf_types",
 ]
 
 [[package]]
 name = "mozjs_utf8_iter"
-version = "153.0.0"
-source = "git+https://github.com/tschneidereit/mozjs.git?branch=main#77b58ae99b8a010743014bed52d21f8f464177ac"
+version = "153.9.0"
 dependencies = [
- "mozjs_icu_collections",
+ "utf_types",
 ]
 
 [[package]]
@@ -2460,16 +2512,29 @@ dependencies = [
  "futures-lite",
  "getrandom 0.4.3",
  "http",
+ "hyper",
  "libc",
  "reqwest",
  "rustls",
+ "rustls-webpki",
  "socket2",
+ "tempfile",
  "tokio",
- "url",
  "wasip2",
  "wasip3",
- "webpki-roots",
+ "webpki-root-certs",
  "wit-bindgen",
+ "x509-cert",
+]
+
+[[package]]
+name = "poly1305"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6e2d0073b297041425c7c3df6eb4792d598a15323fe63346852b092eca02904c"
+dependencies = [
+ "cpufeatures",
+ "universal-hash",
 ]
 
 [[package]]
@@ -2764,10 +2829,19 @@ checksum = "a4689e6c2294d81e88dc6261c768b63bc4fcdb852be6d1352498b114f61383b7"
 dependencies = [
  "cc",
  "cfg-if",
- "getrandom 0.2.17",
+ "getrandom 0.2.999",
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "ripemd"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4dd4211456b4172d7e44261920c25acf07367c4f04bb5f5d54fc21b090d9b159"
+dependencies = [
+ "digest",
 ]
 
 [[package]]
@@ -2824,6 +2898,7 @@ checksum = "0d41d731c7d2f962d1ccc364cec258de3c0e93b38c2fb3ba97ac74513048d634"
 dependencies = [
  "aws-lc-rs",
  "once_cell",
+ "ring",
  "rustls-pki-types",
  "rustls-webpki",
  "subtle",
@@ -3080,6 +3155,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "sha3"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "be176f1a57ce4e3d31c1a166222d9768de5954f811601fb7ca06fc8203905ce1"
+dependencies = [
+ "digest",
+ "keccak",
+]
+
+[[package]]
 name = "shlex"
 version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3090,6 +3175,16 @@ name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
+
+[[package]]
+name = "signal-hook-registry"
+version = "1.4.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e8688983a5d291cd2220e0f2823aa7b29a2c221ae7066b5815408ea3a3808a34"
+dependencies = [
+ "errno",
+ "libc",
+]
 
 [[package]]
 name = "signature"
@@ -3347,6 +3442,7 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
+ "signal-hook-registry",
  "socket2",
  "windows-sys 0.61.2",
 ]
@@ -3597,6 +3693,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "06abde3611657adf66d383f00b093d7faecc7fa57071cce2578660c9f1010821"
 
 [[package]]
+name = "utf_types"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
+
+[[package]]
 name = "value-trait"
 version = "0.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3788,6 +3890,8 @@ dependencies = [
  "compression",
  "core-runtime",
  "data-url",
+ "futures-channel",
+ "futures-lite",
  "js",
  "libstarling",
  "memchr",
@@ -3819,10 +3923,14 @@ dependencies = [
  "aes",
  "bitflags",
  "cbc",
+ "chacha20",
  "cipher",
  "core-runtime",
+ "crypto-bigint",
+ "crypto-primes",
  "ctr",
  "data-url",
+ "des",
  "digest",
  "ed25519-dalek",
  "ghash",
@@ -3831,6 +3939,7 @@ dependencies = [
  "js",
  "k256",
  "libstarling",
+ "md-5",
  "p256",
  "p384",
  "p521",
@@ -3838,11 +3947,14 @@ dependencies = [
  "pkcs1",
  "pkcs8",
  "platform",
+ "poly1305",
  "primeorder",
+ "ripemd",
  "rsa",
  "sec1",
  "sha1",
  "sha2",
+ "sha3",
  "smallvec",
  "url",
  "x25519-dalek",
@@ -3915,15 +4027,6 @@ name = "webpki-root-certs"
 version = "1.0.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b96554aa2acc8ccdb7e1c9a58a7a68dd5d13bccc69cd124cb09406db612a1c9b"
-dependencies = [
- "rustls-pki-types",
-]
-
-[[package]]
-name = "webpki-roots"
-version = "1.0.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
 dependencies = [
  "rustls-pki-types",
 ]
@@ -4316,6 +4419,17 @@ dependencies = [
  "curve25519-dalek",
  "rand_core",
  "zeroize",
+]
+
+[[package]]
+name = "x509-cert"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f475459b263c01a885f4bae7ebff1d4a936bc24a82e0e96188e4c4c70b92704d"
+dependencies = [
+ "const-oid",
+ "der",
+ "spki",
 ]
 
 [[package]]

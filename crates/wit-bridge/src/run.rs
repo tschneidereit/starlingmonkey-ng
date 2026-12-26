@@ -14,6 +14,7 @@ use std::task::Poll;
 
 use core_runtime::event_loop::{run_until, with_event_loop};
 use core_runtime::invocation::OwnedInvocation;
+use core_runtime::lifecycle;
 use js::conversion::FromJSVal;
 use js::gc::handle::RootedHeap;
 use js::gc::scope::Scope;
@@ -110,6 +111,9 @@ impl MainModule {
 /// Call the `run` function exported by `main` on the event loop of
 /// `invocation`, and run the loop until the returned promise settles. The loop
 /// is then run until the remaining async work is done (see `drain_async_work`).
+/// If `run` settled successfully, this ends with a call of the `before_exit`
+/// lifecycle hook, repeated while the hook starts more async work, and a call
+/// of the `exit` hook, which can end the instance.
 ///
 /// Returns [`RunOutcome::NoRunExport`] if `main` doesn't export `run`.
 ///
@@ -233,6 +237,23 @@ async fn run_undebugged(invocation: &OwnedInvocation, main: MainModule) -> RunOu
 
     // Phase 4: finish the remaining async work.
     drain_async_work(main.raw_cx(), invocation).await;
+
+    // Phase 5: call the lifecycle hooks.
+    if matches!(outcome, RunOutcome::Ok) {
+        let event_loop = invocation.state().event_loop();
+        loop {
+            let hooked = main.with_namespace(|scope, _ns| {
+                with_event_loop(event_loop, |_| lifecycle::before_exit(scope))
+            });
+            if !hooked || !(has_async_work(event_loop) || event_loop.has_pending_sends()) {
+                break;
+            }
+            drain_async_work(main.raw_cx(), invocation).await;
+        }
+        main.with_namespace(|scope, _ns| {
+            with_event_loop(event_loop, |_| lifecycle::exit(scope));
+        });
+    }
 
     outcome
 }

@@ -11,7 +11,7 @@ edition.workspace = true
 test = false
 
 [features]
-debugmozjs = ["libstarling/debugmozjs"]
+debugmozjs = []
 
 [lints]
 workspace = true

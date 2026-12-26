@@ -25,12 +25,12 @@
 //!
 //! # Byte access
 //!
-//! A buffer's bytes are borrowed only for the duration of a closure: `with_bytes` and
-//! `with_bytes_mut` on the handles, `with_slice` and `with_slice_mut` on typed arrays, and
-//! [`with_buffer_source_bytes`] for any `BufferSource`. The closure must be `Send`. A `Scope`, a
-//! rooted handle, a `Heap` and a borrow of a class's private data are not `Send`, so the closure
-//! can't capture them, and no GC, JS call or detach can happen while it runs. The slice can't
-//! outlive the closure. Closures that need a fallible copy use
+//! A buffer's bytes are borrowed only for the duration of a closure: `with_bytes`,
+//! `with_bytes_mut` and `with_bytes_pair` on the handles, `with_slice` and `with_slice_mut` on
+//! typed arrays, and [`with_buffer_source_bytes`] for any `BufferSource`. The closure must be
+//! `Send`. A `Scope`, a rooted handle, a `Heap` and a borrow of a class's private data are not
+//! `Send`, so the closure can't capture them, and no GC, JS call or detach can happen while it
+//! runs. The slice can't outlive the closure. Closures that need a fallible copy use
 //! [`try_copy`]. `copy_bytes` returns an owned copy and reports out of memory if allocating it
 //! fails.
 //!
@@ -399,9 +399,66 @@ impl<'s> Stack<'s, SharedArrayBuffer> {
         // SAFETY: `self` is a live `SharedArrayBuffer`, and `f` can't run a GC.
         f(unsafe { slice_from_parts(shared_array_buffer_length_and_data(self.as_raw())) })
     }
+
+    /// A copy of the buffer's bytes. Failing to allocate it reports out of memory.
+    pub fn copy_bytes(self, scope: &Scope<'_>) -> Result<Vec<u8>, ExnThrown> {
+        copy_or_report(scope, self.with_bytes(try_copy))
+    }
 }
 
 crate::gc::handle::deref_to_object!(SharedArrayBuffer);
+
+/// A buffer that typed arrays can view: an `ArrayBuffer` or a `SharedArrayBuffer`.
+pub trait ViewableBuffer<'b>: Copy {
+    /// The buffer object.
+    fn buffer_handle(self) -> mozjs::gc::Handle<'b, *mut JSObject>;
+    /// The buffer's length in bytes.
+    fn byte_length(self) -> usize;
+}
+
+impl<'b> ViewableBuffer<'b> for Stack<'b, ArrayBuffer> {
+    fn buffer_handle(self) -> mozjs::gc::Handle<'b, *mut JSObject> {
+        self.handle()
+    }
+
+    fn byte_length(self) -> usize {
+        Stack::<ArrayBuffer>::byte_length(self)
+    }
+}
+
+impl<'b> ViewableBuffer<'b> for Stack<'b, SharedArrayBuffer> {
+    fn buffer_handle(self) -> mozjs::gc::Handle<'b, *mut JSObject> {
+        self.handle()
+    }
+
+    fn byte_length(self) -> usize {
+        // SAFETY: `self` is a live `SharedArrayBuffer`.
+        unsafe { shared_array_buffer_length_and_data(self.as_raw()) }.1
+    }
+}
+
+/// The buffer of an [`ArrayBufferView`], from [`Stack::viewed_buffer_or_shared`].
+#[derive(Clone, Copy)]
+pub enum ViewedBuffer<'b> {
+    Unshared(Stack<'b, ArrayBuffer>),
+    Shared(Stack<'b, SharedArrayBuffer>),
+}
+
+impl<'b> ViewableBuffer<'b> for ViewedBuffer<'b> {
+    fn buffer_handle(self) -> mozjs::gc::Handle<'b, *mut JSObject> {
+        match self {
+            ViewedBuffer::Unshared(buffer) => buffer.buffer_handle(),
+            ViewedBuffer::Shared(buffer) => buffer.buffer_handle(),
+        }
+    }
+
+    fn byte_length(self) -> usize {
+        match self {
+            ViewedBuffer::Unshared(buffer) => ViewableBuffer::byte_length(buffer),
+            ViewedBuffer::Shared(buffer) => ViewableBuffer::byte_length(buffer),
+        }
+    }
+}
 
 crate::gc::handle::from_jsval_via_cast!(SharedArrayBuffer, c"Value isn't a SharedArrayBuffer");
 
@@ -518,6 +575,14 @@ impl<'s> Stack<'s, ArrayBufferView> {
         obj.cast::<Self>().ok()
     }
 
+    /// `value` as an `ArrayBufferView` handle if it is a typed array or `DataView`, otherwise
+    /// `None`.
+    pub fn from_value(scope: &'s Scope<'_>, value: HandleValue<'_>) -> Option<Self> {
+        Object::from_raw_value(scope, value.get())
+            .ok()
+            .and_then(Self::from_object)
+    }
+
     /// Get the byte length of this view.
     pub fn byte_length(self) -> usize {
         unsafe { mozjs::jsapi::JS_GetArrayBufferViewByteLength(self.as_raw()) }
@@ -541,18 +606,30 @@ impl<'s> Stack<'s, ArrayBufferView> {
     /// gets a buffer object on demand), so a context is required and the result
     /// is rooted.
     pub fn viewed_buffer(self, scope: &'s Scope<'_>) -> Result<Stack<'s, ArrayBuffer>, ExnThrown> {
-        if self.is_shared() {
-            return Err(crate::error::throw_type_error(
+        match self.viewed_buffer_or_shared(scope)? {
+            ViewedBuffer::Unshared(buffer) => Ok(buffer),
+            ViewedBuffer::Shared(_) => Err(crate::error::throw_type_error(
                 scope,
                 c"The view's buffer must not be a SharedArrayBuffer",
-            ));
+            )),
         }
+    }
+
+    /// Like [`Self::viewed_buffer`], but also returns the buffer if it is a `SharedArrayBuffer`.
+    pub fn viewed_buffer_or_shared(
+        self,
+        scope: &'s Scope<'_>,
+    ) -> Result<ViewedBuffer<'s>, ExnThrown> {
         let mut is_shared = false;
         // SAFETY: `self` is a live, rooted array buffer view.
         let obj = unsafe {
             wrappers2::JS_GetArrayBufferViewBuffer(scope.cx_mut(), self.handle(), &mut is_shared)
         };
-        root_or_throw(scope, obj)
+        if is_shared {
+            root_or_throw(scope, obj).map(ViewedBuffer::Shared)
+        } else {
+            root_or_throw(scope, obj).map(ViewedBuffer::Unshared)
+        }
     }
 
     /// The element kind of this view ([`ViewKind`]).
@@ -600,6 +677,21 @@ impl<'s> Stack<'s, ArrayBufferView> {
     pub fn with_bytes_mut<R>(self, f: impl FnOnce(&mut [u8]) -> R + Send) -> R {
         // SAFETY: as in `with_bytes`. No other reference to the bytes exists while `f` runs.
         f(unsafe { slice_from_parts_mut((self.data_ptr(), self.byte_length())) })
+    }
+
+    /// Call `f` with the bytes of this view and of `other`. See [`Self::with_bytes`].
+    pub fn with_bytes_pair<R>(
+        self,
+        other: Stack<'_, ArrayBufferView>,
+        f: impl FnOnce(&[u8], &[u8]) -> R + Send,
+    ) -> R {
+        // SAFETY: as in `with_bytes`. Both slices are shared, so they can overlap.
+        unsafe {
+            f(
+                slice_from_parts((self.data_ptr(), self.byte_length())),
+                slice_from_parts((other.data_ptr(), other.byte_length())),
+            )
+        }
     }
 
     /// A copy of the view's bytes. Failing to allocate it reports out of memory.
@@ -722,6 +814,21 @@ pub fn with_buffer_source_bytes<R>(
     unsafe { buffer_source_parts(obj.as_raw()) }.map(|parts| f(unsafe { slice_from_parts(parts) }))
 }
 
+/// Call `f` with the bytes of `a` and of `b` if both are `BufferSource`s, or return `None`. See
+/// [`with_buffer_source_bytes`].
+pub fn with_buffer_source_bytes_pair<R>(
+    a: Object<'_>,
+    b: Object<'_>,
+    f: impl FnOnce(&[u8], &[u8]) -> R + Send,
+) -> Option<R> {
+    // SAFETY: as in `with_buffer_source_bytes`. Both slices are shared, so they can overlap.
+    unsafe {
+        let a = buffer_source_parts(a.as_raw())?;
+        let b = buffer_source_parts(b.as_raw())?;
+        Some(f(slice_from_parts(a), slice_from_parts(b)))
+    }
+}
+
 /// A copy of the bytes of `obj` if it is a `BufferSource` (see [`is_buffer_source`]), or `None`.
 /// Failing to allocate the copy reports out of memory.
 pub fn copy_buffer_source_bytes(
@@ -732,6 +839,11 @@ pub fn copy_buffer_source_bytes(
         Some(copy) => copy_or_report(scope, copy).map(Some),
         None => Ok(None),
     }
+}
+
+/// A copy of `bytes`. Failing to allocate it reports out of memory.
+pub fn copy_slice_or_report(scope: &Scope<'_>, bytes: &[u8]) -> Result<Vec<u8>, ExnThrown> {
+    copy_or_report(scope, try_copy(bytes))
 }
 
 /// A copy of `bytes`, or `None` if allocating it fails.
@@ -866,23 +978,47 @@ impl<'s> Stack<'s, Uint8Array> {
     }
 
     /// Construct a `Uint8Array` viewing the region `[byte_offset,
-    /// byte_offset + length)` of `buffer`, without copying.
+    /// byte_offset + length)` of `buffer`, an `ArrayBuffer` or a `SharedArrayBuffer`, without
+    /// copying.
     ///
     /// This is the streams spec's `Construct(%Uint8Array%, « buffer, byteOffset,
     /// length »)`. The region must lie within `buffer`'s byte length.
-    pub fn with_buffer(
+    pub fn with_buffer<'b>(
         scope: &'s Scope<'_>,
-        buffer: Stack<'_, ArrayBuffer>,
+        buffer: impl ViewableBuffer<'b>,
         byte_offset: usize,
         length: usize,
     ) -> Result<Self, ExnThrown> {
-        // SAFETY: `buffer` is a live, rooted, non-detached `ArrayBuffer`.
+        // SAFETY: `buffer` is a live, rooted, non-detached buffer.
         let obj = unsafe {
             wrappers2::JS_NewUint8ArrayWithBuffer(
                 scope.cx_mut(),
-                buffer.handle(),
+                buffer.buffer_handle(),
                 byte_offset,
                 length as i64,
+            )
+        };
+        root_or_throw(scope, obj)
+    }
+
+    /// Construct a `Uint8Array` viewing `buffer`, an `ArrayBuffer` or a `SharedArrayBuffer`, from
+    /// `byte_offset` to its end, without copying.
+    ///
+    /// This is `new Uint8Array(buffer, byteOffset)`: for a resizable `buffer`, the view's length
+    /// follows the buffer's. `byte_offset` must be at most `buffer`'s byte length.
+    pub fn with_buffer_to_end<'b>(
+        scope: &'s Scope<'_>,
+        buffer: impl ViewableBuffer<'b>,
+        byte_offset: usize,
+    ) -> Result<Self, ExnThrown> {
+        // SAFETY: `buffer` is a live, rooted, non-detached buffer. A length of -1 views the buffer
+        // to its end.
+        let obj = unsafe {
+            wrappers2::JS_NewUint8ArrayWithBuffer(
+                scope.cx_mut(),
+                buffer.buffer_handle(),
+                byte_offset,
+                -1,
             )
         };
         root_or_throw(scope, obj)
@@ -1170,11 +1306,6 @@ unsafe fn slice_from_parts_mut<'a, T>((ptr, len): (*mut T, usize)) -> &'a mut [T
     } else {
         std::slice::from_raw_parts_mut(ptr, len)
     }
-}
-
-/// A copy of `bytes`. Failing to allocate it reports out of memory.
-pub fn copy_slice_or_report(scope: &Scope<'_>, bytes: &[u8]) -> Result<Vec<u8>, ExnThrown> {
-    copy_or_report(scope, try_copy(bytes))
 }
 
 /// Returns `copy`, or, if it is `None`, an out-of-memory error reported on `scope`.

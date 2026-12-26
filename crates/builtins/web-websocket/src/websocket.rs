@@ -8,11 +8,12 @@
 //! the events. While a read or write is in progress, its future holds that half of the
 //! connection. An open socket keeps the event loop alive, since a read is always in progress.
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 
 use core_runtime::event_loop::{with_active_event_loop, Task, TaskId};
-use core_runtime::{webidl_interface, webidl_methods, webidl_union};
-use js::conversion::{Clamp, ToJSVal};
+use core_runtime::{webidl_dictionary, webidl_interface, webidl_methods, webidl_union};
+use js::conversion::{Clamp, FromJSVal, ToJSVal};
 use js::error::ExnThrown;
 use js::gc::handle::{Heap, OptionHeapExt, RootedHeap};
 use js::gc::scope::Scope;
@@ -24,6 +25,7 @@ use js::{Object, Promise};
 use platform::net::{ConnectionReader, ConnectionWriter, NetError};
 use tungstenite::Message;
 use url::{Position, Url};
+use web_fetch::headers::HeadersInit;
 use web_files::blob::{Blob, BlobPart};
 use web_globals::dom_exception::throw_dom_exception;
 use web_globals::events::algorithms::ScriptStackState;
@@ -33,6 +35,18 @@ use web_globals::events::Event;
 
 use crate::close_event::CloseEvent;
 use crate::session::{self, Opening, Session};
+
+js::instance_local! {
+    /// Whether the constructor accepts Node.js's options. See [`set_node_compat`].
+    static NODE_COMPAT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Set whether the constructor accepts the options object of Node.js's `WebSocket` as its second
+/// argument, a `WebSocketInit` dictionary with `protocols` and `headers`, which it doesn't by
+/// default.
+pub fn set_node_compat(node_compat: bool) {
+    NODE_COMPAT.with(|cell| cell.set(node_compat));
+}
 
 js::webidl_enum! {
     /// <https://websockets.spec.whatwg.org/#enumdef-binarytype>
@@ -47,6 +61,14 @@ js::webidl_enum! {
 pub enum Protocols {
     Sequence(Vec<String>),
     String(String),
+}
+
+/// The options of Node.js's `WebSocket`.
+#[derive(Default)]
+#[webidl_dictionary]
+pub struct WebSocketInit {
+    pub protocols: Option<Protocols>,
+    pub headers: Option<HeadersInit>,
 }
 
 /// A connection and the protocol over it.
@@ -116,7 +138,7 @@ impl WebSocket {
         &self,
         scope: &Scope<'_>,
         url: String,
-        protocols: Option<Protocols>,
+        protocols: Option<HandleValue<'_>>,
     ) -> Result<(), ExnThrown> {
         if with_active_event_loop(|_| ()).is_none() {
             return Err(core_runtime::event_loop::throw_no_event_loop(
@@ -124,6 +146,7 @@ impl WebSocket {
                 "`WebSocket`",
             ));
         }
+        let (protocols, headers) = convert_protocols(scope, protocols)?;
         // Step 1: Let _baseURL_ be `this`'s `relevant settings object`'s `API base URL`.
         let base = web_globals::worker_location::current_location_url();
         // Step 2: Let _urlRecord_ be the result of `getting a URL record` given _url_ and
@@ -133,11 +156,6 @@ impl WebSocket {
             .map_err(|message| throw_dom_exception(scope, "SyntaxError", message))?;
         // Step 4: If _protocols_ is a string, set _protocols_ to a sequence consisting of just
         //     that string.
-        let protocols = match protocols {
-            None => Vec::new(),
-            Some(Protocols::Sequence(protocols)) => protocols,
-            Some(Protocols::String(protocol)) => vec![protocol],
-        };
         // Step 5: If any of the values in _protocols_ occur more than once or otherwise fail to
         //     match the requirements for elements that comprise the value of
         //     ``Sec-WebSocket-Protocol`` fields as defined by The WebSocket protocol, then throw a
@@ -180,20 +198,24 @@ impl WebSocket {
             .map(|base| base.origin())
             .filter(|origin| origin.is_tuple())
             .map(|origin| origin.ascii_serialization());
-        let authorization = match url_credentials(&url_record) {
-            Some(None) => {
+        let mut headers = headers;
+        let credentials = match web_fetch::algorithms::contains(&headers, "Authorization") {
+            true => None,
+            false => url_credentials(&url_record),
+        };
+        if let Some(authorization) = credentials {
+            let Some(authorization) = authorization else {
                 js::exception::report_out_of_memory(scope);
                 return Err(ExnThrown);
-            }
-            Some(authorization) => authorization,
-            None => None,
-        };
+            };
+            headers.push(("Authorization".to_string(), authorization));
+        }
         let session = Session::start(Opening {
             url: &url_record,
             host,
             protocols: &protocols,
             origin,
-            authorization,
+            headers: &headers,
         })
         .map_err(|message| throw_dom_exception(scope, "SyntaxError", &message))?;
         self.data_mut().link.session = Some(session);
@@ -720,7 +742,7 @@ impl<'s> WebSocket<'s> {
                         data.ready_state = WebSocketImpl::CLOSING;
                     }
                 }
-                // A connection that ended without the closing handshake is failed.
+                // A connection that ended without the closing handshake is failed, as in Node.js.
                 session::Event::Closed { clean } => {
                     self.end_link(scope, clean);
                     self.closed(scope, !clean, clean)?;
@@ -763,7 +785,7 @@ impl<'s> WebSocket<'s> {
         //     the result of applying `UTF-8 decode without BOM` to the WebSocket connection close
         //     reason.
         let event = CloseEvent::new_trusted(scope, clean, code, reason)?;
-        self.dispatch_trusted(scope, *event, ScriptStackState::Empty);
+        self.dispatch_trusted(scope, *event, ScriptStackState::Empty)?;
         Ok(())
     }
 
@@ -825,7 +847,7 @@ impl<'s> WebSocket<'s> {
     /// Fire a trusted event named `event_type` at the socket.
     fn fire(&self, scope: &Scope<'_>, event_type: &str) -> Result<(), ExnThrown> {
         let event = Event::new_trusted(scope, event_type.to_string(), None)?;
-        self.dispatch_trusted(scope, event, ScriptStackState::Empty);
+        self.dispatch_trusted(scope, event, ScriptStackState::Empty)?;
         Ok(())
     }
 
@@ -837,7 +859,7 @@ impl<'s> WebSocket<'s> {
         //     initialized to _dataForEvent_.
         let event = MessageEvent::new_trusted(scope, "message", data, &[])?;
         event.set_origin(&self.data().origin);
-        self.dispatch_trusted(scope, *event, ScriptStackState::Empty);
+        self.dispatch_trusted(scope, *event, ScriptStackState::Empty)?;
         Ok(())
     }
 
@@ -995,6 +1017,52 @@ fn get_url_record(url: &str, base: Option<&Url>) -> Result<Url, &'static str> {
     }
     // Step 7: Return _urlRecord_.
     Ok(url_record)
+}
+
+/// The subprotocols and the further headers of the opening handshake that the constructor's
+/// `protocols` argument gives. The headers are only given in Node.js's options object.
+fn convert_protocols(
+    scope: &Scope<'_>,
+    protocols: Option<HandleValue<'_>>,
+) -> Result<(Vec<String>, web_fetch::headers::HeaderList), ExnThrown> {
+    let Some(protocols) = protocols.filter(|value| !value.is_undefined()) else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+    // Node.js's second argument is `(DOMString or sequence<DOMString> or WebSocketInit)`, which
+    // takes an object that isn't iterable as the dictionary.
+    let init = NODE_COMPAT.with(Cell::get)
+        && protocols.is_object()
+        && !js::conversion::is_iterable_value(scope, protocols)
+            .map_err(|error| error.throw(scope))?;
+    let (protocols, headers) = match init {
+        false => (Protocols::from_jsval_throwing(scope, protocols, ())?, None),
+        true => {
+            let init = WebSocketInit::from_jsval_throwing(scope, protocols, ())?;
+            (
+                init.protocols.unwrap_or(Protocols::Sequence(Vec::new())),
+                init.headers,
+            )
+        }
+    };
+    let protocols = match protocols {
+        Protocols::Sequence(list) => list,
+        Protocols::String(text) => vec![text],
+    };
+    let headers = match headers {
+        Some(init) => {
+            let headers =
+                js::class::create_instance_with::<web_fetch::headers::HeadersImpl>(scope, |_| {
+                    web_fetch::headers::HeadersImpl::from_list(
+                        Vec::new(),
+                        web_fetch::headers::Guard::None,
+                    )
+                })?;
+            web_fetch::algorithms::fill_headers(scope, &headers, init)?;
+            headers.list()
+        }
+        None => Vec::new(),
+    };
+    Ok((protocols, headers))
 }
 
 /// The `Authorization` header value of basic authentication with the username and password of

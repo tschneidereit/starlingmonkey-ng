@@ -7,30 +7,251 @@
 //! queue.
 
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::ptr::NonNull;
 
-use crate::gc::handle::RootedHeap;
+use crate::async_context::Snapshot;
+use crate::conversion::ToJSVal;
+use crate::function::{Callback, CallbackArgs};
+use crate::gc::handle::{Heap, RootedHeap};
 use crate::gc::scope::{RootScope, Scope};
+use crate::macros::{jsclass, jsmethods, Traceable};
+use crate::native::Value;
 use mozjs::jsapi::{JSContext as RawJSContext, PromiseRejectionHandlingState};
 use mozjs::rust::wrappers2;
+use mozjs::rust::HandleValue;
 use mozjs_sys::jsval::ObjectValue;
 
 use super::error::ExnThrown;
 
 crate::instance_local! {
-    /// Promises rejected while no handler was attached, in rejection order, until
+    /// Promises rejected while no handler was attached, with the async context current when they
+    /// were rejected and their rejection ID, in rejection order, until
     /// [`take_unhandled_rejections`] takes them. A promise that gets a handler first is removed
     /// once no unhandled promise follows it.
-    static UNHANDLED_REJECTIONS: RefCell<Vec<RootedHeap<crate::promise::Promise>>> =
+    static UNHANDLED_REJECTIONS: RefCell<Vec<TrackedRejection>> =
         const { RefCell::new(Vec::new()) };
 
-    /// Jobs taken out of the job queue by [`hold_jobs_queued_during`], in queue order, until
-    /// [`run_jobs`] enqueues them again.
-    static HELD_JOBS: RefCell<Vec<RootedHeap<crate::object::Object>>> =
+    /// The number of promises rejected while no handler was attached.
+    static REJECTION_COUNT: Cell<u64> = const { Cell::new(0) };
+
+    /// A `WeakMap` from each promise [`take_unhandled_rejections`] took to its rejection ID, until
+    /// the promise gets a handler. Created by [`track_unhandled_rejections`], and traced by
+    /// [`trace_taken_rejections`].
+    static TAKEN_REJECTIONS: RefCell<Option<Heap<crate::collections::weak_map::WeakMap>>> =
+        const { RefCell::new(None) };
+
+    /// Promises that got a handler after [`take_unhandled_rejections`] took them, with their
+    /// rejection IDs, in the order they got it, until [`take_handled_rejections`] takes them.
+    static HANDLED_REJECTIONS: RefCell<Vec<(RootedHeap<crate::promise::Promise>, u64)>> =
         const { RefCell::new(Vec::new()) };
+
+    /// Jobs taken out of the job queue by [`hold_jobs_queued_during`], in queue order, with the
+    /// async contexts recorded for them, until [`run_jobs`] enqueues them again.
+    static HELD_JOBS: RefCell<Vec<HeldJob>> = const { RefCell::new(Vec::new()) };
 
     /// Set while [`hold_jobs_queued_during`] runs its closure.
     static HOLDING: Cell<bool> = const { Cell::new(false) };
+
+    /// The handler [`install_tick_queue`] installed.
+    static TICK_EXCEPTION_HANDLER: Cell<Option<fn(&Scope<'_>)>> = const { Cell::new(None) };
+
+    /// Set while [`run_ticks`] runs.
+    static RUNNING_TICKS: Cell<bool> = const { Cell::new(false) };
+
+    /// The number of ticks in the tick queues of all globals.
+    static QUEUED_TICKS: Cell<usize> = const { Cell::new(0) };
+
+    /// Set by [`stop_draining`], and cleared when [`run_jobs`] or [`run_microtasks`] starts.
+    static DRAIN_STOPPED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// A job taken out of the job queue, with the async context recorded for it.
+type HeldJob = (RootedHeap<crate::object::Object>, Snapshot);
+
+/// The tick queue: calls that [`run_jobs`] makes ahead of the microtask queue, in the order they
+/// were queued, such as Node.js's `process.nextTick` callbacks. Each global has one.
+#[jsclass(hidden)]
+struct TickQueue {
+    ticks: VecDeque<Tick>,
+}
+
+#[jsmethods]
+impl TickQueue<'_> {}
+
+/// A queued call: of `callback` with `args`, or of `native` with `callback` as its payload and
+/// `args`, with `context` as the current async context.
+#[crate::must_root]
+#[derive(Traceable)]
+struct Tick {
+    callback: Heap<Value>,
+    #[no_trace]
+    native: Option<Callback>,
+    args: Vec<Heap<Value>>,
+    #[no_trace]
+    context: Snapshot,
+}
+
+/// The key of the tick queue in the global's shared objects.
+static TICK_QUEUE_KEY: u8 = 0;
+
+/// Create the tick queue of `global`, the current global, and install `handle_exception` to
+/// handle the exception a tick throws, replacing a handler installed before. Without a handler,
+/// the exception is reported and cleared. Ticks can only be queued once the queue exists.
+pub fn install_tick_queue(
+    scope: &Scope<'_>,
+    global: crate::Object<'_>,
+    handle_exception: fn(&Scope<'_>),
+) -> Result<(), ExnThrown> {
+    TickQueue::add_to_global(scope, global);
+    let key = std::ptr::from_ref(&TICK_QUEUE_KEY).addr();
+    crate::class::get_or_init_shared_object(scope, key, |scope| {
+        let queue =
+            crate::class::create_instance_with::<TickQueueImpl>(scope, |_| TickQueueImpl {
+                ticks: VecDeque::new(),
+            })?;
+        Ok(*queue)
+    })?;
+    TICK_EXCEPTION_HANDLER.with(|cell| cell.set(Some(handle_exception)));
+    Ok(())
+}
+
+/// The current global's tick queue, if [`install_tick_queue`] created one.
+fn tick_queue<'s>(scope: &'s Scope<'_>) -> Option<TickQueue<'s>> {
+    let queue = crate::class::get_shared_object(scope, std::ptr::from_ref(&TICK_QUEUE_KEY).addr())?;
+    Some(
+        queue
+            .cast::<TickQueue>()
+            .expect("the tick queue is a `TickQueue`"),
+    )
+}
+
+/// Append a tick to the current global's tick queue.
+fn push_tick(
+    scope: &Scope<'_>,
+    callback: HandleValue<'_>,
+    native: Option<Callback>,
+    args: &[HandleValue<'_>],
+) -> Result<(), ExnThrown> {
+    let queue = tick_queue(scope)
+        .ok_or_else(|| crate::error::throw_type_error(scope, c"This global has no tick queue"))?;
+    queue.data_mut().ticks.push_back(Tick {
+        callback: Heap::from(callback.get()),
+        native,
+        args: args.iter().map(|arg| Heap::from(arg.get())).collect(),
+        context: Snapshot::capture(),
+    });
+    QUEUED_TICKS.set(QUEUED_TICKS.get() + 1);
+    Ok(())
+}
+
+/// Queue a call of `callback` with `args` and `undefined` as `this` in the tick queue, as
+/// Node.js's `process.nextTick` does. The call runs with the current async context.
+pub fn queue_tick(
+    scope: &Scope<'_>,
+    callback: HandleValue<'_>,
+    args: &[HandleValue<'_>],
+) -> Result<(), ExnThrown> {
+    push_tick(scope, callback, None, args)
+}
+
+/// Queue a call of `native` with `payload` and `args` in the tick queue, as [`queue_tick`] queues
+/// a function. `native` gets the arguments as [`CallbackArgs::from_values`] passes them, and its
+/// result is ignored.
+pub fn queue_native_tick<'s>(
+    scope: &'s Scope<'_>,
+    native: Callback,
+    payload: impl ToJSVal<'s>,
+    args: &[HandleValue<'_>],
+) -> Result<(), ExnThrown> {
+    let payload = payload.to_jsval_throwing(scope)?;
+    push_tick(scope, payload, Some(native), args)
+}
+
+/// Queue a tick that throws `error`, which the handler [`install_tick_queue`] installed then
+/// reports.
+pub fn queue_throw(scope: &Scope<'_>, error: HandleValue<'_>) -> Result<(), ExnThrown> {
+    queue_native_tick(
+        scope,
+        |scope, _args, error| {
+            let behavior = crate::native::ExceptionStackBehavior::Capture;
+            Err(crate::exception::set_pending(scope, error, behavior))
+        },
+        error,
+        &[],
+    )
+}
+
+/// Whether [`run_ticks`] would run a tick.
+fn has_pending_ticks(scope: &Scope<'_>) -> bool {
+    !RUNNING_TICKS.with(Cell::get)
+        && QUEUED_TICKS.get() > 0
+        && tick_queue(scope).is_some_and(|queue| !queue.data().ticks.is_empty())
+}
+
+/// Run the current global's ticks in order, including ticks queued while they run. An exception
+/// a tick throws goes to the handler [`install_tick_queue`] installed, and the ticks after
+/// it still run. A tick that fails without a pending exception returns `Err`, and the ticks after
+/// it stay queued. Nested calls do nothing.
+fn run_ticks(scope: &Scope<'_>) -> Result<(), ExnThrown> {
+    if !has_pending_ticks(scope) {
+        return Ok(());
+    }
+    RUNNING_TICKS.with(|running| running.set(true));
+    let mut result = Ok(true);
+    while let Ok(true) = result {
+        result = run_next_tick(&scope.inner_scope());
+    }
+    RUNNING_TICKS.with(|running| running.set(false));
+    result.map(|_| ())
+}
+
+/// Take the first tick out of the tick queue and run it as a callback with its async context
+/// current, which is also current while the exception it throws is handled. Returns whether
+/// there was a tick, or `Err` if the tick failed without a pending exception.
+fn run_next_tick(scope: &Scope<'_>) -> Result<bool, ExnThrown> {
+    let Some(queue) = tick_queue(scope) else {
+        return Ok(false);
+    };
+    // The tick's values are rooted while the traced queue still holds them, and the tick is
+    // dropped before anything can GC again.
+    let (callback, native, args, context) = {
+        let data = queue.data();
+        let Some(tick) = data.ticks.front() else {
+            return Ok(false);
+        };
+        let args: Vec<_> = tick.args.iter().map(|arg| arg.get(scope)).collect();
+        (
+            tick.callback.get(scope),
+            tick.native,
+            args,
+            tick.context.clone(),
+        )
+    };
+    drop(queue.data_mut().ticks.pop_front());
+    QUEUED_TICKS.set(QUEUED_TICKS.get().saturating_sub(1));
+    let previous = context.enter_callback(scope);
+    let result = match native {
+        Some(native) => native(scope, CallbackArgs::from_values(&args), callback).map(|_| ()),
+        None => crate::Function::call(scope, HandleValue::undefined(), callback, &args).map(|_| ()),
+    };
+    let uncatchable = result.is_err() && !crate::exception::is_pending(scope);
+    if result.is_err() && !uncatchable {
+        handle_tick_exception(scope);
+    }
+    previous.leave_callback(scope);
+    if uncatchable {
+        return Err(ExnThrown);
+    }
+    Ok(true)
+}
+
+/// Pass the pending exception to the tick exception handler, or report and clear it.
+fn handle_tick_exception(scope: &Scope<'_>) {
+    match TICK_EXCEPTION_HANDLER.with(Cell::get) {
+        Some(handler) => handler(scope),
+        None => crate::exception::report_and_clear(scope, "tick"),
+    }
 }
 
 /// Enable SpiderMonkey's built-in internal job queue.
@@ -47,38 +268,97 @@ pub fn use_internal_job_queues(scope: &Scope<'_>) -> Result<(), ExnThrown> {
 /// FIFO the engine uses for promise reactions.
 ///
 /// The queue holds only engine-internal job records, so `job` is enqueued as a
-/// fulfillment reaction on an already-resolved promise. It is therefore called
-/// with one argument, that promise's `undefined` result. An exception it throws
-/// rejects a promise the engine allocates for the reaction, which counts as an
+/// fulfillment reaction on a resolved promise. It is therefore called with one
+/// argument, that promise's `undefined` result. An exception it throws rejects
+/// a promise the engine allocates for the reaction, which counts as an
 /// unhandled rejection. Observing that requires the embedding to install a
 /// promise rejection tracker.
+///
+/// With [`crate::async_context::install_job_queue`]'s queue and a current async context, the
+/// promise is a new one resolved after `job` is added, so that the reaction captures the context.
+/// The engine doesn't capture it for reactions to settled promises.
 pub fn queue_microtask(scope: &Scope<'_>, job: &crate::Function<'_>) -> Result<(), ExnThrown> {
+    if crate::async_context::has_current() && crate::async_context::is_installed(scope) {
+        let promise = crate::Promise::new_pending(scope)?;
+        promise.add_reactions(scope, Some(**job), None)?;
+        return promise.resolve(scope, scope.root_value(mozjs::jsval::UndefinedValue()));
+    }
     let resolved = crate::Promise::shared_resolved_undefined(scope)?;
     resolved.add_reactions(scope, Some(**job), None)
 }
 
-/// Drain the job queue, executing all pending microtasks.
+/// Drain the tick queue and the job queue, executing all pending callbacks and microtasks.
 ///
-/// This runs all queued promise reactions and other microtasks until the
-/// queue is empty. Before draining, the jobs held by
-/// [`hold_jobs_queued_during`] are appended to the queue after the jobs already
-/// in it, unless its closure is running. Jobs held while the queue drains are
-/// enqueued and run in the same call.
-pub fn run_jobs(scope: &Scope<'_>) {
+/// The tick queue runs first. Then all queued promise
+/// reactions and other microtasks run until the job queue is empty. Ticks
+/// queued by microtasks run after that, followed by the microtasks they
+/// queue, until both queues are empty.
+///
+/// The jobs held by [`hold_jobs_queued_during`] are appended to the job queue
+/// after the jobs already in it, unless its closure is running. Jobs held
+/// while the queue drains are enqueued and run in the same call.
+///
+/// A tick or job that fails without a pending exception, such as one a time limit terminated (see
+/// [`crate::watchdog`]), stops the draining, and the ticks and jobs after it stay queued. Returns
+/// `false` if that happened.
+pub fn run_jobs(scope: &Scope<'_>) -> bool {
+    DRAIN_STOPPED.set(false);
     loop {
-        let stuck = !enqueue_held_jobs(scope);
-        unsafe { wrappers2::RunJobs(scope.cx_mut()) }
-        if stuck || !has_held_jobs() {
-            return;
+        if run_ticks(scope).is_err() {
+            stop_draining();
+            return false;
+        }
+        if !drain_microtasks(scope) {
+            return false;
+        }
+        if !has_pending_ticks(scope) {
+            return true;
         }
     }
 }
 
-/// Returns whether [`run_jobs`] would run anything: a promise reaction or
-/// other microtask is pending in the job queue, or a held job would be
-/// enqueued.
+/// Run the job queue's microtasks and the held jobs until none are left, without running the tick
+/// queue. A job that fails without a pending exception stops the draining, as in [`run_jobs`].
+/// Returns `false` if that happened.
+pub fn run_microtasks(scope: &Scope<'_>) -> bool {
+    DRAIN_STOPPED.set(false);
+    drain_microtasks(scope)
+}
+
+/// [`run_microtasks`], without clearing the record of a stopped drain.
+fn drain_microtasks(scope: &Scope<'_>) -> bool {
+    loop {
+        let stuck = !enqueue_held_jobs(scope);
+        unsafe { wrappers2::RunJobs(scope.cx_mut()) }
+        crate::async_context::drop_unused_contexts(scope);
+        if DRAIN_STOPPED.get() {
+            return false;
+        }
+        if stuck || !has_held_jobs() {
+            return true;
+        }
+    }
+}
+
+/// Record that draining stopped at a call that failed without a pending exception, and left the
+/// ticks and jobs after it queued. [`drain_stopped`] returns `true` until the next drain starts.
+pub fn stop_draining() {
+    DRAIN_STOPPED.set(true);
+}
+
+/// Whether the last drain stopped at a call that failed without a pending exception, or
+/// [`stop_draining`] was called after it.
+pub fn drain_stopped() -> bool {
+    DRAIN_STOPPED.get()
+}
+
+/// Returns whether [`run_jobs`] would run anything: a tick is queued, a
+/// promise reaction or other microtask is pending in the job queue, or a held
+/// job would be enqueued.
 pub fn has_pending_jobs(scope: &Scope<'_>) -> bool {
-    has_held_jobs() || unsafe { wrappers2::HasJobsPending(scope.cx_mut()) }
+    has_pending_ticks(scope)
+        || has_held_jobs()
+        || unsafe { wrappers2::HasJobsPending(scope.cx_mut()) }
 }
 
 /// Whether [`enqueue_held_jobs`] would enqueue a job.
@@ -92,24 +372,29 @@ fn has_held_jobs() -> bool {
 ///
 /// Must be called inside a `Debugger` hook. The engine runs a hook with a
 /// separate job queue and drains it when the hook returns. Held jobs run in
-/// the debuggee's queue instead. Called outside a hook, this also takes the
-/// jobs queued before `f`.
+/// the debuggee's queue instead, with the async context current when they were
+/// queued. Called outside a hook, this also takes the jobs queued before `f`.
 pub fn hold_jobs_queued_during<R>(scope: &Scope<'_>, f: impl FnOnce() -> R) -> R {
     let holding = HOLDING.with(|holding| holding.replace(true));
+    let debuggee_contexts = crate::async_context::SavedContexts::take(scope);
     let result = f();
     HOLDING.with(|cell| cell.set(holding));
     let mut jobs = take_queued_jobs(scope);
     HELD_JOBS.with(|held| held.borrow_mut().append(&mut jobs));
+    if let Some(contexts) = debuggee_contexts {
+        contexts.restore();
+    }
     result
 }
 
 /// Take every regular microtask out of the job queue, in queue order.
-fn take_queued_jobs(scope: &Scope<'_>) -> Vec<RootedHeap<crate::object::Object>> {
+fn take_queued_jobs(scope: &Scope<'_>) -> Vec<HeldJob> {
     let mut jobs = Vec::new();
     // SAFETY: the context is valid while `scope` is.
     while unsafe { wrappers2::HasRegularMicroTasks(scope.cx()) } {
         // SAFETY: as above. The job is rooted below before anything can GC.
         let job = unsafe { wrappers2::DequeueNextRegularMicroTask(scope.cx()) };
+        let context = crate::async_context::regular_microtask_dequeued();
         // The internal job queue holds only job objects.
         debug_assert!(job.is_object(), "a regular microtask is an object");
         if !job.is_object() {
@@ -117,7 +402,7 @@ fn take_queued_jobs(scope: &Scope<'_>) -> Vec<RootedHeap<crate::object::Object>>
         }
         // SAFETY: `job` is a live object the queue held until now.
         if let Some(job) = unsafe { crate::Object::from_raw(scope, job.to_object()) } {
-            jobs.push(RootedHeap::new(job));
+            jobs.push((RootedHeap::new(job), context));
         }
     }
     jobs
@@ -134,7 +419,8 @@ fn enqueue_held_jobs(scope: &Scope<'_>) -> bool {
     HELD_JOBS.with(|held| {
         let mut held = held.borrow_mut();
         let mut enqueued = 0;
-        for job in held.iter() {
+        for (job, context) in held.iter() {
+            crate::async_context::record_next_job(scope, context.clone());
             // SAFETY: `EnqueueMicroTask` can't GC: it only appends `job` to a queue in
             // malloc'd memory. `held` roots the job until it is drained below.
             let job = ObjectValue(unsafe { job.as_ptr() });
@@ -151,9 +437,10 @@ fn enqueue_held_jobs(scope: &Scope<'_>) -> bool {
 }
 
 /// Drop the queued and held jobs of the compartment of `scope`'s realm without running them, and
-/// the promises of that compartment recorded for [`take_unhandled_rejections`]. The jobs and
-/// promises of other compartments are kept in their order, with the held jobs after the queued
-/// ones.
+/// the promises of that compartment recorded for [`take_unhandled_rejections`] and
+/// [`take_handled_rejections`]. The jobs and promises of other compartments are kept in their
+/// order, with the held jobs after the queued ones. Ticks are kept: only drains of their own
+/// global run them.
 ///
 /// Call it when the event loop of the compartment's global has ended. Its jobs would otherwise
 /// run in the next drain, on the event loop of whichever global drains the queue. Must not be
@@ -163,13 +450,17 @@ pub fn forget(scope: &Scope<'_>) {
     HELD_JOBS.with(|held| {
         let mut held = held.borrow_mut();
         jobs.append(&mut held);
-        jobs.retain(|job| !job_in_compartment(job, scope));
+        jobs.retain(|(job, _)| !job_in_compartment(job, scope));
         *held = jobs;
     });
     enqueue_held_jobs(scope);
     UNHANDLED_REJECTIONS.with(|list| {
         list.borrow_mut()
-            .retain(|promise| !promise_in_compartment(promise, scope));
+            .retain(|(promise, _, _)| !promise_in_compartment(promise, scope));
+    });
+    HANDLED_REJECTIONS.with(|list| {
+        list.borrow_mut()
+            .retain(|(promise, _)| !promise_in_compartment(promise, scope));
     });
 }
 
@@ -198,14 +489,6 @@ pub fn clear_held_jobs() {
     HELD_JOBS.with(|held| held.borrow_mut().clear());
 }
 
-/// Stop draining the job queue.
-///
-/// After calling this, [`run_jobs`] becomes a no-op until the queue is
-/// re-enabled.
-pub fn stop_draining(scope: &Scope<'_>) {
-    unsafe { wrappers2::StopDrainingJobQueue(scope.cx()) }
-}
-
 /// Clear the weak references kept alive for the current turn.
 ///
 /// This implements the host hook for WeakRef liveness semantics. Should be
@@ -214,9 +497,19 @@ pub fn clear_kept_objects(scope: &Scope<'_>) {
     unsafe { wrappers2::ClearKeptObjects(scope.cx()) }
 }
 
+/// A promise rejected while no handler was attached, the async context current when it was
+/// rejected, and its rejection ID.
+type TrackedRejection = (RootedHeap<crate::promise::Promise>, Snapshot, u64);
+
 /// Track promises that are rejected while no handler is attached, for
-/// [`take_unhandled_rejections`]. Call once per context.
-pub fn track_unhandled_rejections(scope: &Scope<'_>) {
+/// [`take_unhandled_rejections`], and those that get a handler after it took them, for
+/// [`take_handled_rejections`]. Call once per context, with `scope` in the realm that holds the
+/// record of the promises [`take_unhandled_rejections`] took. Promises of other compartments are
+/// never reported to [`take_handled_rejections`].
+pub fn track_unhandled_rejections(scope: &Scope<'_>) -> Result<(), ExnThrown> {
+    let taken = crate::WeakMap::new(scope)?;
+    crate::gc::add_root_tracer(trace_taken_rejections);
+    TAKEN_REJECTIONS.with(|cell| *cell.borrow_mut() = Some(Heap::from(taken)));
     // SAFETY: `track_rejection` has the callback signature, and takes no data.
     unsafe {
         wrappers2::SetPromiseRejectionTrackerCallback(
@@ -225,10 +518,20 @@ pub fn track_unhandled_rejections(scope: &Scope<'_>) {
             std::ptr::null_mut(),
         )
     }
+    Ok(())
 }
 
-/// The engine's rejection tracker: records a promise rejected with no handler, and forgets it
-/// again once a handler is attached and no unhandled promise follows it.
+/// The record of the promises [`take_unhandled_rejections`] took, if it is in the compartment of
+/// `scope`.
+fn taken_rejections<'s>(scope: &'s Scope<'_>) -> Option<crate::WeakMap<'s>> {
+    let taken = TAKEN_REJECTIONS.with(|cell| cell.borrow().as_ref().map(|map| map.get(scope)))?;
+    let raw = taken.as_non_null()?;
+    crate::compartment::is_object_in_context_compartment(raw, scope).then_some(taken)
+}
+
+/// The engine's rejection tracker: records a promise rejected with no handler, with the next
+/// rejection ID. Once a handler is attached, it forgets the promise again, or records it for
+/// [`take_handled_rejections`] if [`take_unhandled_rejections`] took it.
 unsafe extern "C" fn track_rejection(
     cx: *mut RawJSContext,
     _muted_errors: bool,
@@ -249,41 +552,132 @@ unsafe extern "C" fn track_rejection(
     else {
         return;
     };
-    UNHANDLED_REJECTIONS.with(|list| {
+    if state == PromiseRejectionHandlingState::Unhandled {
+        let id = REJECTION_COUNT.with(|count| count.get() + 1);
+        REJECTION_COUNT.with(|count| count.set(id));
+        let tracked = (RootedHeap::new(promise), Snapshot::capture(), id);
+        UNHANDLED_REJECTIONS.with(|list| list.borrow_mut().push(tracked));
+        return;
+    }
+    // The handled promises at the end of the list are removed. The engine marks `promise` as
+    // handled after this call.
+    let removed = UNHANDLED_REJECTIONS.with(|list| {
         let mut list = list.borrow_mut();
-        if state == PromiseRejectionHandlingState::Unhandled {
-            list.push(RootedHeap::new(promise));
-            return;
-        }
-        // The handled promises at the end of the list are removed. The engine marks `promise` as
-        // handled after this call.
-        while let Some(tracked) = list.last() {
-            if *tracked != promise && !tracked.get(&scope).is_handled() {
+        let mut removed = false;
+        while let Some((tracked, _, _)) = list.last() {
+            if *tracked == promise {
+                removed = true;
+            } else if !tracked.get(&scope).is_handled() {
                 break;
             }
             list.pop();
         }
+        removed
     });
+    if removed {
+        return;
+    }
+    // The engine also reports a handler for promises it never reported as rejected with no
+    // handler, so only the promises recorded as taken count.
+    let Some(taken) = taken_rejections(&scope) else {
+        return;
+    };
+    let in_compartment = promise
+        .as_non_null()
+        .is_some_and(|raw| crate::compartment::is_object_in_context_compartment(raw, &scope));
+    if !in_compartment {
+        return;
+    }
+    let key = scope.root_value(ObjectValue(promise.as_raw()));
+    let Ok(id) = taken.lookup(&scope, key) else {
+        crate::exception::clear(&scope);
+        return;
+    };
+    if !id.is_number() {
+        return;
+    }
+    let id = id.to_number() as u64;
+    if taken.insert(&scope, key, HandleValue::undefined()).is_err() {
+        crate::exception::clear(&scope);
+    }
+    HANDLED_REJECTIONS.with(|list| list.borrow_mut().push((RootedHeap::new(promise), id)));
+}
+
+/// A promise [`take_unhandled_rejections`] returns.
+pub struct UnhandledRejection<'s> {
+    pub promise: crate::Promise<'s>,
+    /// The async context current when the promise was rejected.
+    pub context: Snapshot,
+    /// The number of promises rejected with no handler attached up to and including this one.
+    pub id: u64,
 }
 
 /// The promises of the compartment of `scope`'s realm that were rejected with no handler attached
-/// since the last call for that compartment, and still have none, in rejection order. The promises
-/// of other compartments stay recorded.
-pub fn take_unhandled_rejections<'s>(scope: &'s Scope<'_>) -> Vec<crate::Promise<'s>> {
-    let taken: Vec<_> = UNHANDLED_REJECTIONS.with(|list| {
+/// since the last call for that compartment, and still have none, in rejection order. A promise
+/// that gets a handler later is returned by [`take_handled_rejections`]. The promises of other
+/// compartments stay recorded.
+pub fn take_unhandled_rejections<'s>(scope: &'s Scope<'_>) -> Vec<UnhandledRejection<'s>> {
+    let tracked: Vec<_> = UNHANDLED_REJECTIONS.with(|list| {
         list.borrow_mut()
-            .extract_if(.., |promise| promise_in_compartment(promise, scope))
+            .extract_if(.., |(promise, _, _)| promise_in_compartment(promise, scope))
+            .collect()
+    });
+    let taken = taken_rejections(scope);
+    let mut rejections = Vec::new();
+    for (promise, context, id) in tracked {
+        let promise = promise.get(scope);
+        if !promise.is_rejected() || promise.is_handled() {
+            continue;
+        }
+        if let Some(taken) = taken {
+            let key = scope.root_value(ObjectValue(promise.as_raw()));
+            let value = scope.root_value(mozjs::jsval::DoubleValue(id as f64));
+            if taken.insert(scope, key, value).is_err() {
+                crate::exception::clear(scope);
+            }
+        }
+        rejections.push(UnhandledRejection {
+            promise,
+            context,
+            id,
+        });
+    }
+    rejections
+}
+
+/// The promises of the compartment of `scope`'s realm that got a handler after
+/// [`take_unhandled_rejections`] took them, since the last call for that compartment, in the order
+/// they got it, each with its rejection ID. The promises of other compartments stay recorded.
+pub fn take_handled_rejections<'s>(scope: &'s Scope<'_>) -> Vec<(crate::Promise<'s>, u64)> {
+    let taken: Vec<_> = HANDLED_REJECTIONS.with(|list| {
+        list.borrow_mut()
+            .extract_if(.., |(promise, _)| promise_in_compartment(promise, scope))
             .collect()
     });
     taken
-        .iter()
-        .map(|tracked| tracked.get(scope))
-        .filter(|promise| promise.is_rejected() && !promise.is_handled())
+        .into_iter()
+        .map(|(promise, id)| (promise.get(scope), id))
         .collect()
+}
+
+/// Trace the `WeakMap` of [`TAKEN_REJECTIONS`].
+///
+/// # Safety
+///
+/// `trc` must be the tracer the root tracers are called with.
+unsafe fn trace_taken_rejections(trc: *mut crate::native::JSTracer) {
+    // GC runs with JS execution paused, so a borrow held by interrupted code isn't in use.
+    TAKEN_REJECTIONS.with(|cell| {
+        if let Some(taken) = unsafe { &*cell.as_ptr() } {
+            unsafe { crate::heap::Trace::trace(taken, trc) };
+        }
+    });
 }
 
 /// Forget every tracked rejection. The tracked promises are rooted, so this must run before the
 /// context is destroyed.
 pub fn clear_unhandled_rejections() {
     UNHANDLED_REJECTIONS.with(|list| list.borrow_mut().clear());
+    HANDLED_REJECTIONS.with(|list| list.borrow_mut().clear());
+    TAKEN_REJECTIONS.with(|cell| *cell.borrow_mut() = None);
 }

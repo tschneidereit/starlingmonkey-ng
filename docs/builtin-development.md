@@ -2,7 +2,9 @@
 
 This guide is an attempt to capture all the key considerations that must go into adding or making
 changes to StarlingMonkey builtins. It collects the practices that keep builtins consistent, fast
-and correct. GC rooting has a dedicated guide, [`rooting.md`](rooting.md).
+and correct. GC rooting has a dedicated guide, [`rooting.md`](rooting.md), and the
+[implementation rules](node-compat.md#implementation-rules) in `node-compat.md` cover the Node.js
+builtins specifically.
 
 ## Use what exists
 
@@ -23,23 +25,26 @@ What to use for capabilities that builtins often need:
 | Capability | Use |
 |---|---|
 | Interned property names | `&'static CStr` names with `get_property`, `set_property`, `define_property`, which intern through `js::class::get_or_init_property_id`. `js::class::static_property_name` makes such a name from a runtime string of a bounded set. The `*_by_name` variants atomize other runtime names on each call. |
+| The public own properties an object is created with | A `js::object::PropertyTemplate` static, registered at global setup, and `Object::property_writer`. `PropertyInit::Define` is for objects the builtin created itself, which no JavaScript can reach before the writer finishes: the writer adds their properties in one call. `PropertyInit::Assign` is for objects a constructor was given. A class's `templates = "..."` option gives its instances fixed slots for the templates' keys, and `Object::new_plain_with_template` creates a plain object with a template's properties |
+| Interned strings, such as event names | `js::class::get_or_init_atom` |
 | Symbols | `js::symbol::get_well_known` for well-known symbols, and `new_symbol` rather than `get_symbol_for` unless the spec registers the symbol |
 | Intrinsics (`Object`, `Error`, `Promise`, `RegExp`, …) | `js::class::get_class_object`, never a lookup on the global object |
 | The runtime's own builtins | Direct Rust calls, per-global shared objects (`js::class::get_or_init_shared_object`), or a class's prototype (`js::class::get_prototype_object_for`), never a lookup by name |
 | Per-global Rust state | `js::class::global_state` |
 | Callback state | The value itself as the payload, or a `#[jsclass(hidden)]` instance read with `js::function::cast_payload` |
 | The arguments of a native function as a list | A `RestArgs<T>` parameter |
+| Work for the next tick | `js::jobs::queue_native_tick` with a payload and arguments |
 | Timers | The `EventLoop` timer methods, such as `queue_timer`, not the global `setTimeout` |
 | Promise reactions whose derived promise is unused | `Promise::react` with a payload, or `Promise::add_reactions` for existing functions, not `then` |
 | A promise that a Rust future settles | `Promise::spawn_new` with a closure that gets a scope and the future's output, or `PromiseFuture::with_settle` for an existing promise |
 | Abort algorithms | `web_globals::signals::algorithms::add_native_abort_algorithm` with a payload |
-| Error values | `js::error::new_error`, not throwing and taking the pending exception |
+| Error values | `NodeError::to_value` or `js::error::new_error`, not throwing and taking the pending exception |
 | Brand checks | Engine predicates (`cast`, `Array::is_array`), not `Symbol.toStringTag` or probe calls |
 | Property descriptors | `Object::get_own_property_descriptor`, not a JS call to `Object.getOwnPropertyDescriptor` |
 | Array contents | `js::Array::{with_contents, length, set_length}` |
 | Iterators | `js::iteration` |
 | Fallible byte buffers | `js::typedarray::{try_copy, try_append, try_zeroed}` |
-| UTF-8 and UTF-16 conversion | The `JSString` helpers (`from_str`, `from_latin1`, `from_utf16`, `to_utf8`) |
+| UTF-8 and UTF-16 conversion | The `JSString` helpers (`from_str`, `from_latin1`, `from_utf16`, `to_utf8`, `to_utf8_bytes`) |
 
 Do an audit for duplicated functionality before opening a PR, and remove any duplication you find.
 
@@ -60,6 +65,12 @@ That rules out each of these:
 - hidden objects stored in properties to hold state;
 - WeakMaps or other side tables keyed by the instance;
 - separate reserved slots per kind of state.
+
+A property that the JavaScript ecosystem reads and writes directly is part of the API, whatever
+the original implementation intended. `EventEmitter`'s `_events` is one: libraries change it in
+place, so it stays a plain own data property. Decide such cases from what real code does with the
+property. The [accepted exceptions](node-compat.md#accepted-exceptions) list them, and a new
+exception needs a strong reason and an explicit decision.
 
 ## Register classes eagerly
 
@@ -123,14 +134,33 @@ the process takes down every request an instance serves, and no JavaScript `try`
 - **Instances are reused.** A wasm instance serves many requests, concurrently when requests wait
   on I/O. Nothing may assume a fresh instance per request, and per-instance caches must not grow
   without bound.
+- **Synchronous host I/O blocks only in the CLI.** In serve mode and in components it is refused
+  unless explicitly allowed.
 - **Top-level code runs at snapshot time.** Applications snapshotted with Wizer evaluate their top
   level during snapshotting, with no lazy deferral. State that can't be snapshotted, such as a host
   resource, is created when a request needs it.
 
+## Matching Node.js
+
+- **Compare with the pinned oracle.** `deps/node-bin` holds the Node.js release the tests come
+  from. Check claims about Node's behavior or object shapes against that release, not against
+  memory or a newer version.
+- **Match the shape that code can observe.** That means whether a member is an own data property
+  or a prototype accessor, whether it is enumerable, and whether the constructor is a `class` or an
+  ES5 function. These differences affect `Object.keys`, `util.inspect`, `hasOwnProperty` and
+  subclassing.
+- **Port the behavior that Node's documentation doesn't describe.** Argument validation order,
+  event order and error codes often come only from Node's implementation. Port that code's
+  behavior and use the differential fuzzer to confirm it.
+- **Use real APIs, not public globals.** Building a value through a public JS API can bring along
+  restrictions meant for content code: a response built with the global `Response` constructor
+  passes its headers through a guard that drops `Set-Cookie` under
+  `--web-security-restrictions`. Native builtins call each other's Rust APIs.
+
 ## Writing tests
 
-- **Don't repeat WPT.** Behavior checked by a WPT test with a passing expectation needs no
-  in-tree test. In-tree tests cover what WPT doesn't reach: Starling-specific APIs, error paths, GC
+- **Don't repeat WPT or the Node.js suite.** Behavior checked by a WPT or Node.js test with a
+  passing expectation needs no in-tree test. In-tree tests cover what those suites don't reach: Starling-specific APIs, error paths, GC
   and rooting, and regressions for specific bugs.
 - **Count wasm test binaries.** In each wasm CI job, every test binary that links the engine takes
   about 10 seconds to compile, however many tests it holds. Gate test files that are pure Rust
@@ -167,6 +197,7 @@ at once exhaust memory, and their timings are meaningless.
 
 For performance work, measure server CPU time per request rather than requests per second alone,
 alternate the old and new binaries, and repeat each measurement. Profile before optimizing.
+[`express-benchmarks.md`](express-benchmarks.md) has a profile of a served request.
 
 ## Comments and commits
 

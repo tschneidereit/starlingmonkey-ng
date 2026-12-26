@@ -567,6 +567,21 @@ pub struct ComponentizeOptions<'a> {
     /// If this isn't set, [`finalize::WasiApiSet::Sockets`] is disabled, except
     /// for the `wasi:sockets` interfaces the world imports itself.
     pub debug: bool,
+    /// Whether the runtime has Node.js compatibility enabled: the `node:` builtin
+    /// modules, the Node.js globals and CommonJS modules. Needs a runtime built
+    /// for WASIp3.
+    pub node_compat: bool,
+    /// Whether synchronous host I/O, such as `fs.readFileSync`, may block while
+    /// the component serves requests. Needs a runtime built for WASIp3.
+    pub allow_blocking_host_io: bool,
+    /// The environment variables the application's top level gets while it is
+    /// initialized, as names and values. The component's instances get those of
+    /// their host.
+    pub init_env: &'a [(String, String)],
+    /// The host directories preopened read-write while the application's top
+    /// level is initialized, with the guest paths at which they are preopened.
+    /// The component's instances get the preopens of their host.
+    pub init_dirs: &'a [(PathBuf, String)],
     /// Whether to cache the compiled component in wasmtime's global
     /// compilation cache.
     pub cache: bool,
@@ -582,6 +597,10 @@ impl Default for ComponentizeOptions<'_> {
             insecure_seed: None,
             init_location: None,
             debug: false,
+            node_compat: false,
+            allow_blocking_host_io: false,
+            init_env: &[],
+            init_dirs: &[],
             cache: true,
         }
     }
@@ -622,6 +641,10 @@ pub async fn componentize(
         insecure_seed,
         init_location,
         debug,
+        node_compat,
+        allow_blocking_host_io,
+        init_env,
+        init_dirs,
         cache,
     } = *options;
     check_runtime_interface(runtime)?;
@@ -630,6 +653,12 @@ pub async fn componentize(
         anyhow::bail!(
             "the runtime is built for WASIp2, which has no debugger. A debuggable component \
              needs a runtime built for WASIp3."
+        );
+    }
+    if (node_compat || allow_blocking_host_io) && wasi_version == WasiVersion::P2 {
+        anyhow::bail!(
+            "the runtime is built for WASIp2, which has no Node.js compatibility. `--node-compat` \
+             and `--allow-blocking-host-io` need a runtime built for WASIp3."
         );
     }
     let (mut resolve, world) = load_world(wit, world, features, all_features)?;
@@ -763,6 +792,13 @@ pub async fn componentize(
         // `init` only reads the application's dependency modules.
         wasi.preopened_dir(dir, "/", FsPerms::ReadOnly)?;
     }
+    for (host, guest) in init_dirs {
+        wasi.preopened_dir(host, guest, FsPerms::ReadWrite)
+            .map_err(|error| anyhow::anyhow!("unable to preopen `{}`: {error}", host.display()))?;
+    }
+    for (name, value) in init_env {
+        wasi.env(name, value);
+    }
     let wasi = wasi
         .stdin(MemoryInputPipe::new(Bytes::new()))
         .stdout(stdout.clone())
@@ -840,6 +876,8 @@ pub async fn componentize(
                                 init_location,
                                 debug,
                                 !disabled.contains(&finalize::WasiApiSet::Filesystem),
+                                node_compat,
+                                allow_blocking_host_io,
                             )
                             .await
                     })
@@ -1579,9 +1617,10 @@ mod tests {
         );
     }
 
-    /// A debuggable component is refused for a runtime built for WASIp2.
+    /// The options that only a runtime built for WASIp3 supports are refused for
+    /// one built for WASIp2.
     #[tokio::test]
-    async fn debug_is_refused_for_a_wasip2_runtime() {
+    async fn wasip3_options_are_refused_for_a_wasip2_runtime() {
         let init = init_interface_name();
         let version = init.rsplit_once('@').unwrap().1;
         let runtime = runtime(&format!(
@@ -1591,25 +1630,42 @@ mod tests {
              package starling:componentize@{version} {{ interface init {{ init: func(); }} }}\n"
         ));
         assert_eq!(runtime.wasi_version(), WasiVersion::P2);
-        let error = componentize(
-            Wit::<PathBuf>::String("package t:w;\nworld w {}\n"),
-            Some("w"),
-            "",
-            &runtime,
-            &ComponentizeOptions {
-                debug: true,
-                ..Default::default()
-            },
-        )
-        .await
-        .err()
-        .expect("`debug` with a WASIp2 runtime must be refused");
-        assert!(
-            error
-                .to_string()
-                .contains("the runtime is built for WASIp2, which has no debugger"),
-            "{error:#}"
-        );
+        let no_node_compat = "the runtime is built for WASIp2, which has no Node.js compatibility";
+        for (options, expected) in [
+            (
+                ComponentizeOptions {
+                    debug: true,
+                    ..Default::default()
+                },
+                "the runtime is built for WASIp2, which has no debugger",
+            ),
+            (
+                ComponentizeOptions {
+                    node_compat: true,
+                    ..Default::default()
+                },
+                no_node_compat,
+            ),
+            (
+                ComponentizeOptions {
+                    allow_blocking_host_io: true,
+                    ..Default::default()
+                },
+                no_node_compat,
+            ),
+        ] {
+            let error = componentize(
+                Wit::<PathBuf>::String("package t:w;\nworld w {}\n"),
+                Some("w"),
+                "",
+                &runtime,
+                &options,
+            )
+            .await
+            .err()
+            .expect("the option must be refused for a WASIp2 runtime");
+            assert!(error.to_string().contains(expected), "{error:#}");
+        }
     }
 
     /// A fresh directory under the system temp directory, named after `name`

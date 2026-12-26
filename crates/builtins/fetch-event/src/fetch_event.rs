@@ -15,12 +15,100 @@ use js::gc::scope::Scope;
 use js::native::Value;
 use js::prelude::{HandleValue, OptionHeapExt};
 use js::{value, Promise, PromiseOf};
+use std::net::SocketAddr;
 use std::ops::Deref;
 use web_fetch::request::{Request, RequestImpl};
 use web_fetch::response::{Response, ResponseImpl};
 use web_globals::dom_exception::{DOMException, DOMExceptionError};
 use web_globals::events::algorithms::ScriptStackState;
 use web_globals::events::EventTarget;
+
+/// The header fields of a response that are sent, and the body length its `Content-Length` header
+/// declares.
+///
+/// The transport frames the response, so `Content-Length`, `Transfer-Encoding` and `Connection` are
+/// left out of the fields. Fields that would let a response split into two on the wire are left out
+/// too: those with a name that isn't a token or a value that includes a control character. The
+/// headers JavaScript sets were validated, but those of a proxied `fetch()` response weren't.
+#[derive(Debug, Default)]
+pub struct ResponseHeaders {
+    fields: http::HeaderMap,
+    /// The `Content-Length` headers appended.
+    lengths: usize,
+    /// The length the first of them declares, if it consists of digits and fits.
+    declared_length: Option<u64>,
+}
+
+impl ResponseHeaders {
+    /// Append the header `name` with `value`, whose characters each stand for a byte. At most
+    /// 32,768 fields are kept.
+    pub fn append(&mut self, name: &str, value: &str) {
+        if name.eq_ignore_ascii_case("content-length") {
+            self.lengths += 1;
+            if self.lengths == 1 && value.bytes().all(|byte| byte.is_ascii_digit()) {
+                self.declared_length = value.parse().ok();
+            }
+            return;
+        }
+        if name.eq_ignore_ascii_case("transfer-encoding") || name.eq_ignore_ascii_case("connection")
+        {
+            return;
+        }
+        // Values are `ByteString`s, one code unit per wire byte, so they are isomorphic-encoded
+        // rather than UTF-8-encoded. That doesn't change ASCII.
+        let value = if value.is_ascii() {
+            http::HeaderValue::from_bytes(value.as_bytes())
+        } else {
+            http::HeaderValue::from_bytes(&platform::http::isomorphic_encode(value))
+        };
+        if let (Ok(name), Ok(value)) = (http::HeaderName::from_bytes(name.as_bytes()), value) {
+            let _ = self.fields.try_append(name, value);
+        }
+    }
+
+    /// Whether there is a field `name`, in lowercase.
+    pub fn contains(&self, name: &str) -> bool {
+        self.fields.contains_key(name)
+    }
+
+    /// The length the `Content-Length` header declares, if there is exactly one and its value is a
+    /// number of digits up to `u64::MAX`. RFC 9112 §6.3 would permit several with identical values.
+    pub fn declared_length(&self) -> Option<u64> {
+        self.declared_length.filter(|_| self.lengths == 1)
+    }
+
+    /// The fields.
+    pub fn into_fields(self) -> http::HeaderMap {
+        self.fields
+    }
+}
+
+impl From<Vec<(String, String)>> for ResponseHeaders {
+    fn from(headers: Vec<(String, String)>) -> Self {
+        let mut result = ResponseHeaders {
+            fields: http::HeaderMap::with_capacity(headers.len().min(1024)),
+            ..Default::default()
+        };
+        for (name, value) in &headers {
+            result.append(name, value);
+        }
+        result
+    }
+}
+
+/// A response that native code gives to a fetch event, without `respondWith`.
+// An event holds at most one, so the size of the variant isn't worth an allocation.
+#[allow(clippy::large_enum_variant)]
+pub enum NativeResponse {
+    /// A response with a status, headers and a body.
+    Response {
+        status: u16,
+        headers: ResponseHeaders,
+        body: platform::http::OutgoingBody,
+    },
+    /// A `500` response.
+    Error,
+}
 
 /// <https://w3c.github.io/ServiceWorker/#dictdef-fetcheventinit>
 // Note: the other members are omitted, so their values are not converted.
@@ -61,6 +149,15 @@ pub struct FetchEvent {
     wait_to_respond: bool,
     /// <https://w3c.github.io/ServiceWorker/#fetchevent-respond-with-error-flag>
     respond_with_error: bool,
+    /// The response [`FetchEvent::respond_native`] was given.
+    #[no_trace]
+    native_response: Option<NativeResponse>,
+    /// The URL the request was received with, before it was parsed.
+    #[no_trace]
+    received_url: String,
+    /// The address of the client that sent the request, if the transport provides it.
+    #[no_trace]
+    client_address: Option<SocketAddr>,
     // Note: `preloadResponse` and `replacesClientId` are not implemented, and `resultingClientId`
     // is always empty.
 }
@@ -89,6 +186,9 @@ impl FetchEvent {
             respond_with_entered: false,
             wait_to_respond: false,
             respond_with_error: false,
+            native_response: None,
+            received_url: String::new(),
+            client_address: None,
         })
     }
 
@@ -124,6 +224,9 @@ impl FetchEvent {
             respond_with_entered: false,
             wait_to_respond: false,
             respond_with_error: false,
+            native_response: None,
+            received_url: String::new(),
+            client_address: None,
         }
         // The event is platform-created, so it is trusted; `respondWith` and
         // `waitUntil` refuse to run on an event that isn't.
@@ -154,13 +257,32 @@ impl FetchEvent {
         request: Request,
         script_stack_state: ScriptStackState,
     ) -> Result<FetchEvent<'s>, ExnThrown> {
+        Self::dispatch_from(scope, request, script_stack_state, String::new(), None)
+    }
+
+    /// [`FetchEvent::dispatch`], with the URL the request was received with, which the event's
+    /// [`received_url`](FetchEvent::received_url) returns, and the address of the client that sent
+    /// it, if the transport provides it, which [`client_address`](FetchEvent::client_address)
+    /// returns.
+    pub fn dispatch_from(
+        scope: &'s Scope,
+        request: Request,
+        script_stack_state: ScriptStackState,
+        received_url: String,
+        client_address: Option<SocketAddr>,
+    ) -> Result<FetchEvent<'s>, ExnThrown> {
         let event = FetchEvent::create_for_request(scope, request)?;
+        {
+            let mut data = event.data_mut();
+            data.received_url = received_url;
+            data.client_address = client_address;
+        }
         // Step 17.4.13: `Dispatch` _e_ at _activeWorker_’s `global object`.
         let target = scope
             .global()
             .cast::<EventTarget>()
             .expect("The global is an event target");
-        target.dispatch_trusted(scope, **event, script_stack_state);
+        target.dispatch_trusted(scope, **event, script_stack_state)?;
         // Step 17.4.14: Invoke `Update Service Worker Extended Events Set` with _activeWorker_ and
         //     _e_.
         // n/a lifetime tracking is handled using `InterestHandle` instead.
@@ -204,24 +326,8 @@ impl FetchEvent {
         r: PromiseOf<'_, Response<'_>>,
     ) -> Result<(), ExnThrown> {
         // Step 1: Let _event_ be `this`.
-        // Step 2: If _event_’s `dispatch flag` is unset, `throw` an "`InvalidStateError`"
-        //     `DOMException`.
-        if !self.is_dispatching() {
-            return Err(DOMExceptionError::new(
-                "InvalidStateError",
-                "respondWith must be called during fetch event dispatch",
-            )
-            .throw(scope));
-        }
-        // Step 3: If _event_’s `respond-with entered flag` is set, `throw` an
-        //     "`InvalidStateError`" `DOMException`.
-        if self.data().respond_with_entered {
-            return Err(DOMExceptionError::new(
-                "InvalidStateError",
-                "respondWith has already been called on this FetchEvent",
-            )
-            .throw(scope));
-        }
+        // Steps 2–3:
+        self.check_can_respond(scope)?;
         // Step 4: `Add lifetime promise` _r_ to _event_.
         //     Spec note: Note: `event.respondWith(r)` extends the lifetime of the event by default
         //     as if `event.waitUntil(r)` is called.
@@ -241,24 +347,8 @@ impl FetchEvent {
             Some(on_respond_fulfilled),
             Some(on_respond_rejected),
         )?;
-        // [inlined `add lifetime promise`] Step 3: Add _promise_ to _event_’s `extend lifetime
-        //     promises`.
-        self.data_mut().respond_interest = Some(
-            with_active_event_loop(|el| el.acquire_interest_handle())
-                .expect("event loop is active"),
-        );
-        // [inlined `add lifetime promise`] Step 4: Increment _event_’s `pending promises count` by
-        //     one.
-        self.note_lifetime_promise_pending();
-        // Step 5: Set _event_’s `stop propagation flag` and `stop immediate propagation flag`.
-        self.stop_immediate_propagation();
-        // Step 6: Set _event_’s `respond-with entered flag`.
-        // Step 7: Set _event_’s `wait to respond flag`.
-        {
-            let mut data = self.data_mut();
-            data.respond_with_entered = true;
-            data.wait_to_respond = true;
-        }
+        // [inlined `add lifetime promise`] Steps 3–4, and steps 5–7:
+        self.enter_respond_with();
         // Step 8: Let _targetRealm_ be _event_’s `relevant Realm`.
         // (Only used by step 10.2.5's body copy, see `on_respond_fulfilled`.)
         Ok(())
@@ -364,6 +454,81 @@ fn describe_rejection(scope: &Scope<'_>, reason: HandleValue<'_>) -> String {
 }
 
 impl<'s> FetchEvent<'s> {
+    /// Steps 2 and 3 of `respondWith`, which throw if the event can't be responded to.
+    fn check_can_respond(&self, scope: &Scope<'_>) -> Result<(), ExnThrown> {
+        // Step 2: If _event_’s `dispatch flag` is unset, `throw` an "`InvalidStateError`"
+        //     `DOMException`.
+        if !self.is_dispatching() {
+            return Err(DOMExceptionError::new(
+                "InvalidStateError",
+                "respondWith must be called during fetch event dispatch",
+            )
+            .throw(scope));
+        }
+        // Step 3: If _event_’s `respond-with entered flag` is set, `throw` an
+        //     "`InvalidStateError`" `DOMException`.
+        if self.data().respond_with_entered {
+            return Err(DOMExceptionError::new(
+                "InvalidStateError",
+                "respondWith has already been called on this FetchEvent",
+            )
+            .throw(scope));
+        }
+        Ok(())
+    }
+
+    /// Steps 5 to 7 of `respondWith`, and steps 3 and 4 of the `add lifetime promise` it inlines.
+    fn enter_respond_with(&self) {
+        // [inlined `add lifetime promise`] Step 3: Add _promise_ to _event_’s `extend lifetime
+        //     promises`.
+        self.data_mut().respond_interest = Some(
+            with_active_event_loop(|el| el.acquire_interest_handle())
+                .expect("event loop is active"),
+        );
+        // [inlined `add lifetime promise`] Step 4: Increment _event_’s `pending promises count` by
+        //     one.
+        self.note_lifetime_promise_pending();
+        // Step 5: Set _event_’s `stop propagation flag` and `stop immediate propagation flag`.
+        self.stop_immediate_propagation();
+        // Step 6: Set _event_’s `respond-with entered flag`.
+        // Step 7: Set _event_’s `wait to respond flag`.
+        let mut data = self.data_mut();
+        data.respond_with_entered = true;
+        data.wait_to_respond = true;
+    }
+
+    /// Announce a response from native code, which [`respond_native`](Self::respond_native) gives
+    /// later. Throws as `respondWith` does if the event can't be responded to.
+    pub fn defer_response(&self, scope: &Scope<'_>) -> Result<(), ExnThrown> {
+        self.check_can_respond(scope)?;
+        self.enter_respond_with();
+        Ok(())
+    }
+
+    /// Respond with `response` after [`defer_response`](Self::defer_response). Returns the
+    /// interest in the event's loop that the pending response held, or `None` without doing
+    /// anything if the event isn't waiting for a response.
+    pub fn respond_native(&self, response: NativeResponse) -> Option<InterestHandle> {
+        let interest = {
+            let mut data = self.data_mut();
+            if !std::mem::take(&mut data.wait_to_respond) {
+                return None;
+            }
+            data.native_response = Some(response);
+            data.respond_interest.take()
+        };
+        self.note_lifetime_promise_settled();
+        if let Some(interest) = &interest {
+            interest.wake();
+        }
+        interest
+    }
+
+    /// Take the response given to [`respond_native`](Self::respond_native).
+    pub fn take_native_response(&self) -> Option<NativeResponse> {
+        self.data_mut().native_response.take()
+    }
+
     /// Whether the `respond-with entered flag` is set: `Create Fetch Event and Dispatch` step
     /// 17.4.15, which decides at step 21 whether the event answered the request at all.
     pub fn respond_with_entered(&self) -> bool {
@@ -435,6 +600,18 @@ impl<'s> FetchEvent<'s> {
     /// settles.
     pub fn wait_to_respond_set(&self) -> bool {
         self.data().wait_to_respond
+    }
+
+    /// The address of the client that sent the request, if the transport provides it. Native
+    /// serving provides it, and `wasi:http` doesn't.
+    pub fn client_address(&self) -> Option<SocketAddr> {
+        self.data().client_address
+    }
+
+    /// The URL the request was received with, before it was parsed, or an empty string for an
+    /// event that wasn't dispatched with [`dispatch_from`](FetchEvent::dispatch_from).
+    pub fn received_url(&self) -> Ref<'_, str> {
+        Ref::map(self.data(), |data| data.received_url.as_str())
     }
 
     /// Drop the event loop interest for the `respondWith` promise.

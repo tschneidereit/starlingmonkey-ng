@@ -55,21 +55,19 @@ mod js_proto_tests {
         );
     }
 
-    /// `#[jsclass]` accessors are non-enumerable. A call of the constructor without `new` throws
-    /// the same `TypeError` as a JS class constructor.
+    /// `#[jsclass]` accessors are non-enumerable. A call of the constructor without `new` throws a
+    /// `TypeError` naming the class, with V8's message.
     #[test]
     fn jsclass_accessors_are_not_enumerable_and_constructors_require_new() {
         assert_eq!(
             eval(
-                "class Plain {}
-                 const error = (f) => {
+                "const error = (f) => {
                      try { f(); return 'no throw'; } catch (e) { return `${e.constructor.name}: ${e.message}`; }
                  };
-                 const own = error(() => CustomError('x'));
                  [Object.getOwnPropertyDescriptor(CustomError.prototype, 'detail').enumerable,
-                  own, own === error(() => Plain())].join('|')"
+                  error(() => CustomError('x'))].join('|')"
             ),
-            "false|TypeError: class constructors must be invoked with 'new'|true"
+            "false|TypeError: Class constructor CustomError cannot be invoked without 'new'"
         );
     }
 

@@ -8,8 +8,10 @@ use super::headers::{Guard, HeaderList, Headers, HeadersImpl, HeadersInit};
 use super::incoming_body::HostBackedBodyOwner;
 use super::request::RequestRedirect;
 use crate::abort::AbortFetchState;
+use crate::behavior::RequestEvent;
 use crate::content_coding::{DecodingReader, HostBody};
 use crate::incoming_body::materialize_host_body;
+use crate::observe::{report, ObservedBody, ReceivedBody};
 use core_runtime::webidl_methods;
 use core_runtime::{webidl_dictionary, webidl_interface};
 use js::class::Ref;
@@ -549,7 +551,8 @@ pub(crate) fn response_from_data_url<'r>(
 /// Build a `Response` object from a transport response and the request's URL.
 ///
 /// Used by `fetch`: the response is given the `basic` type and an `immutable`
-/// headers guard and its header list populated from the transport headers.
+/// headers guard and its header list populated from the transport headers. The response
+/// and its end are reported to `observer`, the observer of the request.
 pub(crate) fn response_from_platform<'r>(
     scope: &'r Scope<'_>,
     response: platform::http::Response,
@@ -557,7 +560,20 @@ pub(crate) fn response_from_platform<'r>(
     method: &str,
     redirect_mode: RequestRedirect,
     tainting: crate::transport::ResponseTainting,
+    observer: Option<js::Object<'_>>,
 ) -> Result<Response<'r>, ExnThrown> {
+    let without_body = |scope: &Scope<'_>| match observer {
+        Some(observer) => report(scope, observer, RequestEvent::Completed(&Vec::new())),
+        None => Ok(()),
+    };
+    if let Some(observer) = observer {
+        let event = RequestEvent::Response {
+            status: response.status,
+            reason: &response.reason,
+            headers: &response.headers,
+        };
+        report(scope, observer, event)?;
+    }
     // [inlined `HTTP fetch`](https://fetch.spec.whatwg.org/#concept-http-fetch) Step 6.3
     //     "`manual`".2: Otherwise, set _response_ to an `opaque-redirect filtered response` whose
     //     `internal response` is _internalResponse_.
@@ -573,6 +589,7 @@ pub(crate) fn response_from_platform<'r>(
         && redirect_mode == RequestRedirect::Manual
         && is_redirect_status(response.status)
     {
+        without_body(scope)?;
         let record = ResponseRecord {
             response_type: ResponseType::Opaqueredirect,
             status: 0,
@@ -596,6 +613,7 @@ pub(crate) fn response_from_platform<'r>(
     // "`opaque`", `URL list` « », status 0, status message empty, header list « », body null.
     // The platform response body is dropped here, closing the connection.
     if tainting == crate::transport::ResponseTainting::Opaque {
+        without_body(scope)?;
         let record = ResponseRecord {
             response_type: ResponseType::Opaque,
             status: 0,
@@ -616,13 +634,17 @@ pub(crate) fn response_from_platform<'r>(
     // "`basic`" strips only forbidden response headers, which we deliberately expose, and "`cors`"
     // would narrow the headers to the CORS-safelisted set. Since we don't have a CORS model, there
     // is no `Access-Control-Expose-Headers` to honor, so both are returned unfiltered as "`basic`".
+    let url = observer.and(url_list.last().cloned());
     let record = ResponseRecord {
         response_type: ResponseType::Basic,
         status: response.status,
-        // Not available in the platform response, so we leave it as always empty, as browsers
-        // do for HTTP/2,3.
+        // Empty by default, as browsers do for HTTP/2,3.
         // See note at https://fetch.spec.whatwg.org/#concept-response-status-message
-        status_message: String::new(),
+        status_message: if crate::behavior::behavior().reason_phrases {
+            response.reason
+        } else {
+            String::new()
+        },
         url_list,
         aborted: false,
     };
@@ -649,12 +671,17 @@ pub(crate) fn response_from_platform<'r>(
     )?;
     if has_body {
         let codings = algorithms::content_codings(scope, &response_object);
+        let body = match (observer, url) {
+            (Some(observer), Some(url)) => {
+                ReceivedBody::Observed(ObservedBody::new(scope, response.body, observer, url)?)
+            }
+            _ => ReceivedBody::Host(response.body),
+        };
         let mut data = response_object.data_mut();
         data.body.codings = codings.clone();
-        data.body.host = Some(HostBody {
-            body: response.body,
-            codings,
-        });
+        data.body.host = Some(HostBody { body, codings });
+    } else {
+        without_body(scope)?;
     }
     Ok(response_object)
 }
@@ -717,14 +744,14 @@ impl Response<'_> {
     /// The response's body as a [`platform::http::OutgoingBody`] for sending on the wire, on the
     /// serve path. An in-memory byte source is sent as-is; an unread host network body (a `fetch`
     /// response used directly as the reply) is handed straight through; a materialized body stream
-    /// is sent as an outgoing request's is, or is canceled without sending if `start_reading` is
-    /// false (see [`crate::outgoing_body::consume_outgoing_body`]).
+    /// is sent as an outgoing request's is, or is canceled without sending if `start_reading` is false (see
+    /// [`crate::outgoing_body::consume_outgoing_body`]).
     pub fn take_send_body(
         &self,
         scope: &Scope<'_>,
         start_reading: bool,
     ) -> platform::http::OutgoingBody {
-        crate::outgoing_body::consume_outgoing_body(scope, self, start_reading)
+        crate::outgoing_body::consume_outgoing_body(scope, self, start_reading, None)
     }
 
     /// <https://fetch.spec.whatwg.org/#body-unusable>

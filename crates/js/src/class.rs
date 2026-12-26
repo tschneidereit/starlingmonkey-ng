@@ -24,7 +24,9 @@ use crate::class_spec::{
     JS_ResolveStandardClass,
 };
 use crate::conversion::{ConversionBehavior, ConversionError, FromJSVal, ToJSVal};
-use crate::error::{capture_stack_from_error, ExnThrown};
+use crate::error::{
+    capture_stack_from_error, throw_binding_error, BindingError, BindingSite, ExnThrown, MemberKind,
+};
 use crate::function::Callback;
 use crate::gc::handle::Stack;
 use crate::gc::scope::{RootScope, Scope};
@@ -405,6 +407,113 @@ pub trait HasParent: ClassDef {
 /// a parent class creates a direct derivation relationship.
 pub trait DerivedFrom<T: ClassDef>: ClassDef {}
 
+/// The Rust state of the instances of a `#[jsfunction_class(state = ...)]`.
+///
+/// `#[jsclass]` implements it for each class's stack newtype, whose instances hold the state as
+/// their private data. A state that the instances of several classes hold implements it by hand,
+/// such as an enum over those classes.
+pub trait InstanceState<'s>: Sized {
+    /// The class of the instances, and of the handles, that the constructor creates. Their data
+    /// starts out as its default.
+    #[must_root]
+    type Class: ClassDef + Default;
+
+    /// The state `instance` holds as its private data, if it holds this state.
+    fn of_instance(instance: Object<'s>) -> Option<Self>;
+}
+
+/// The key under which an object that a function-style class's constructor initialized without
+/// creating it, as in `Base.call(obj)`, holds a handle: an instance of the class's
+/// [`InstanceState::Class`] that holds the object's state. It is a private name symbol, so
+/// JavaScript can't read, list, copy or delete the property.
+pub static STATE_HANDLE_KEY: crate::symbol::CachedSymbol =
+    crate::symbol::CachedSymbol::private_name(c"kHandle");
+
+/// The maximum number of proxies that a walk along a prototype chain passes. A chain can only be a
+/// cycle if it passes through a `Proxy`.
+const MAX_PROXY_STEPS: u32 = 10_000;
+
+/// Count a step to a `Proxy` in a walk along a prototype chain in `steps`. Throws SpiderMonkey's
+/// `InternalError` "too much recursion" after [`MAX_PROXY_STEPS`].
+pub fn count_proxy_step(scope: &Scope<'_>, steps: &mut u32) -> Result<(), ExnThrown> {
+    if *steps == MAX_PROXY_STEPS {
+        return Err(crate::error::throw_internal_error(
+            scope,
+            c"too much recursion",
+        ));
+    }
+    *steps += 1;
+    Ok(())
+}
+
+/// The state `S` of `this`, or `None` if it holds none. Runs no JavaScript. Allocates, and so can
+/// run a GC, only if `this` doesn't hold the state as its own private data.
+///
+/// The state is the private data of `this`, or else that of the handle `this` holds as an own
+/// data property under [`STATE_HANDLE_KEY`]. For a `Proxy`, the lookup continues with its target.
+/// It returns `None` for a revoked proxy. With `inherited`, an object that holds neither continues
+/// the lookup with its prototype, as a property lookup would. Throws an `InternalError` if the
+/// lookup passes too many proxies, as in a prototype chain that is a cycle.
+pub fn find_instance_state<'s, S: InstanceState<'s>>(
+    scope: &'s Scope<'_>,
+    this: crate::Object<'s>,
+    inherited: bool,
+) -> Result<Option<S>, ExnThrown> {
+    let mut object = this;
+    let mut proxy_steps = 0;
+    loop {
+        if let Some(state) = S::of_instance(object) {
+            return Ok(Some(state));
+        }
+        if object.is_proxy() {
+            count_proxy_step(scope, &mut proxy_steps)?;
+            let Some(target) = object.proxy_target(scope) else {
+                return Ok(None);
+            };
+            object = target;
+            continue;
+        }
+        let key = STATE_HANDLE_KEY.id(scope)?;
+        if let Some(own) = object.own_property_descriptor(scope, key)? {
+            let handle = own
+                .value
+                .and_then(|value| crate::Object::from_value(scope, value).ok());
+            return Ok(handle.and_then(S::of_instance));
+        }
+        if !inherited {
+            return Ok(None);
+        }
+        match object.get_prototype(scope)? {
+            Some(proto) => object = proto,
+            None => return Ok(None),
+        }
+    }
+}
+
+/// Give `this` the state of `handle` by defining the handle under [`STATE_HANDLE_KEY`], replacing
+/// a handle `this` holds. For a `Proxy`, the handle is defined on its innermost target, the object
+/// whose state [`find_instance_state`] finds for the proxy. Throws a `TypeError` for a revoked
+/// proxy. Runs no JavaScript.
+pub fn set_state_handle(
+    scope: &Scope<'_>,
+    this: crate::Object<'_>,
+    handle: crate::Object<'_>,
+) -> Result<(), ExnThrown> {
+    let key = STATE_HANDLE_KEY.id(scope)?;
+    let mut object = this;
+    while object.is_proxy() {
+        object = object.proxy_target(scope).ok_or_else(|| {
+            crate::error::throw_type_error(
+                scope,
+                c"Cannot perform 'defineProperty' on a proxy that has been revoked",
+            )
+        })?;
+    }
+    // No JavaScript can name the private key, so the property needs no attributes that protect
+    // it.
+    object.define_value_by_id(scope, key, handle, 0)
+}
+
 /// Trait implemented by all generated stack newtype wrappers (e.g. `Dog<'s>`).
 ///
 /// Enables type-checked [`cast`](StackType::cast) between stack newtypes
@@ -691,6 +800,27 @@ pub struct RefMut<'a, T: ?Sized> {
     flag: &'a Cell<BorrowFlag>,
 }
 
+impl<'a, T: ?Sized> RefMut<'a, T> {
+    /// Narrow a guard to part of what it borrows, as [`Ref::map`] does for shared borrows.
+    #[inline]
+    pub fn map<U: ?Sized>(
+        orig: Self,
+        project: impl FnOnce(&'a mut T) -> &'a mut U,
+    ) -> RefMut<'a, U> {
+        // The projection inherits the borrow rather than taking a second one, so the original
+        // guard must not run its `Drop` and release it.
+        let orig = std::mem::ManuallyDrop::new(orig);
+        // SAFETY: `orig` is never used or dropped again, so the `&'a mut T` it holds moves out
+        // of it exactly once.
+        let value = unsafe { std::ptr::read(&orig.value) };
+        RefMut {
+            value: project(value),
+            #[cfg(debug_assertions)]
+            flag: orig.flag,
+        }
+    }
+}
+
 impl<T: ?Sized> std::ops::Deref for RefMut<'_, T> {
     type Target = T;
     #[inline]
@@ -829,6 +959,10 @@ pub unsafe fn drop_private<T: 'static>(obj: *mut JSObject) {
 /// Note: SpiderMonkey global objects have their first 5 reserved slots available for embedder use.
 const CLASS_REGISTRY_SLOT: u32 = MIN_CLASS_RESERVED_SLOTS + 1;
 
+/// Reserved slot index for the sandbox proxy of a contextified global (see
+/// [`realm::contextify`](crate::realm::contextify)).
+pub(crate) const SANDBOX_SLOT: u32 = CLASS_REGISTRY_SLOT + 1;
+
 /// Per-global map from `TypeId` to class prototype.
 ///
 /// Stored as private data in [`CLASS_REGISTRY_SLOT`] of the global object, and traced by the
@@ -846,12 +980,21 @@ struct ClassRegistry {
     shared_objects: FxHashMap<usize, Box<MozHeap<*mut JSObject>>>,
     /// Per-global Rust state that holds no GC things, keyed by its type (see [`global_state`]).
     state: FxHashMap<TypeId, std::rc::Rc<dyn std::any::Any>>,
-    /// Per-global keys of interned property names, keyed by the address of their
-    /// `&'static CStr`. Traced like prototypes.
+    /// Per-global shared objects keyed by an arbitrary `usize` and a name, for objects that a
+    /// family of names each has one of. Traced like prototypes.
+    named_shared_objects: FxHashMap<usize, FxHashMap<Box<str>, Box<MozHeap<*mut JSObject>>>>,
+    /// Per-global property keys keyed by the address of a `static` unique to each: interned
+    /// property names keyed by their `&'static CStr`, and symbols keyed by the
+    /// [`CachedSymbol`](crate::symbol::CachedSymbol) that describes each. Traced like prototypes.
     property_ids: FxHashMap<usize, Box<MozHeap<mozjs::jsapi::jsid>>>,
-    /// The last entries of `property_ids` that were looked up, each at the index that
-    /// [`id_cache_index`] returns for its key. The cells live as long as the registry.
+    /// The entries of `property_ids` that were looked up last, at the index [`id_cache_index`]
+    /// gives their key. The cells live as long as the registry.
     id_cache: Box<[Cell<(usize, *const mozjs::jsapi::jsid)>; ID_CACHE_SIZE]>,
+    /// Per-global keys of each [`PropertyTemplate`](crate::object::PropertyTemplate), keyed by the
+    /// template's address: the addresses of the cells in `property_ids` that hold them, in the
+    /// template's order. The cells are traced through `property_ids` and live as long as the
+    /// registry.
+    template_keys: FxHashMap<usize, Box<[*const mozjs::jsapi::jsid]>>,
     /// Type-erased GC glue for the global's private data,
     /// installed by [`set_global_private`].
     ///
@@ -881,8 +1024,10 @@ impl ClassRegistry {
             map: FxHashMap::default(),
             shared_objects: FxHashMap::default(),
             state: FxHashMap::default(),
+            named_shared_objects: FxHashMap::default(),
             property_ids: FxHashMap::default(),
             id_cache: Box::new([const { Cell::new((0, ptr::null())) }; ID_CACHE_SIZE]),
+            template_keys: FxHashMap::default(),
             global_private: None,
         }
     }
@@ -918,6 +1063,13 @@ impl ClassRegistry {
             heap.trace(trc);
         }
         for heap in self.shared_objects.values() {
+            heap.trace(trc);
+        }
+        for heap in self
+            .named_shared_objects
+            .values()
+            .flat_map(|names| names.values())
+        {
             heap.trace(trc);
         }
         for heap in self.property_ids.values() {
@@ -998,8 +1150,8 @@ fn get_prototype<T: 'static>(global: Object) -> Option<*mut JSObject> {
 
 /// The object [`register_realm_object`] registered for the marker type `T` in the current realm.
 ///
-/// Objects that aren't the constructor or prototype of a [`ClassDef`], such as a singleton instance
-/// or an intrinsic function, are cached this way.
+/// Classes that are plain constructor functions rather than [`ClassDef`]s, such as the
+/// `#[jsfunction_class]` ones, cache their constructor this way.
 pub fn realm_object<'s, T: 'static>(scope: &'s Scope<'_>) -> Option<Object<'s>> {
     // SAFETY: the registry holds live objects, which the global's trace keeps alive.
     get_prototype::<T>(scope.global()).and_then(|object| unsafe { Object::from_raw(scope, object) })
@@ -1027,18 +1179,25 @@ pub static STARLING_GLOBAL_CLASS: JSClass = JSClass {
     oOps: ptr::null(),
 };
 
-static STARLING_GLOBAL_OPS: JSClassOps = JSClassOps {
-    addProperty: None,
-    delProperty: None,
-    enumerate: Some(JS_EnumerateStandardClasses),
-    newEnumerate: None,
-    resolve: Some(JS_ResolveStandardClass),
-    mayResolve: Some(JS_MayResolveStandardClass),
-    finalize: Some(finalize_starling_global),
-    call: None,
-    construct: None,
-    trace: Some(JS_GlobalObjectTraceHook),
-};
+static STARLING_GLOBAL_OPS: JSClassOps = starling_global_ops(None);
+
+/// The class ops of [`STARLING_GLOBAL_CLASS`], with `add_property` as the `addProperty` hook. A
+/// global of a class with these ops resolves the standard classes lazily, and its per-global
+/// [`ClassRegistry`] is dropped when it is finalized.
+pub const fn starling_global_ops(add_property: mozjs::jsapi::JSAddPropertyOp) -> JSClassOps {
+    JSClassOps {
+        addProperty: add_property,
+        delProperty: None,
+        enumerate: Some(JS_EnumerateStandardClasses),
+        newEnumerate: None,
+        resolve: Some(JS_ResolveStandardClass),
+        mayResolve: Some(JS_MayResolveStandardClass),
+        finalize: Some(finalize_starling_global),
+        call: None,
+        construct: None,
+        trace: Some(JS_GlobalObjectTraceHook),
+    }
+}
 
 /// Destructor for Starling's global class — drops the global's
 /// class's private data (if any) and the class registry.
@@ -1390,8 +1549,19 @@ pub trait ClassDef: Sized + Trace + 'static {
     const PROTOTYPE_CALL_ERROR: &'static CStr;
 
     /// The message of the `TypeError` a call of the constructor without `new` throws.
-    /// `#[jsclass]` overrides it with the message SpiderMonkey throws for a JS class constructor.
+    /// `#[jsclass]` overrides it with the message of a JS class constructor.
     const CALL_WITHOUT_NEW_ERROR: &'static CStr = c"Constructor must be called with 'new'";
+
+    /// Throw the error for the member at `site` called on a `this` that isn't an initialized
+    /// instance, with `message` describing the problem. The default throws the
+    /// [`BindingError::InvalidThis`] error. `#[jsclass(invalid_this = "path")]` overrides it.
+    fn throw_invalid_this(
+        scope: &Scope<'_>,
+        site: &BindingSite,
+        message: &'static CStr,
+    ) -> ExnThrown {
+        throw_binding_error(scope, site, BindingError::InvalidThis { message })
+    }
 
     /// Return the `JSClass` descriptor for this type.
     ///
@@ -1414,6 +1584,14 @@ pub trait ClassDef: Sized + Trace + 'static {
     /// private Rust data).  Override to request additional user-defined slots
     /// beyond this one.
     const RESERVED_SLOTS: u32 = MIN_CLASS_RESERVED_SLOTS;
+
+    /// The number of own properties an instance gets when it is created. [`create_instance_with`]
+    /// gives instances fixed slots for them, up to SpiderMonkey's maximum number of fixed slots.
+    /// `#[jsclass(templates = "...")]` sets it to the number of keys of those
+    /// [`PropertyTemplate`](crate::object::PropertyTemplate)s. The default is 0.
+    fn property_count() -> usize {
+        0
+    }
 
     /// Construct a new instance from JavaScript constructor arguments.
     ///
@@ -1764,6 +1942,24 @@ fn spec_tables_for<T: ClassDef>() -> SpecTables {
     })
 }
 
+/// The result of a `class_constructor` function the class macros generate: the constructor, or
+/// an exception if creating it failed.
+pub trait IntoConstructor<'s> {
+    fn into_constructor(self) -> Result<Object<'s>, ExnThrown>;
+}
+
+impl<'s> IntoConstructor<'s> for Object<'s> {
+    fn into_constructor(self) -> Result<Object<'s>, ExnThrown> {
+        Ok(self)
+    }
+}
+
+impl<'s> IntoConstructor<'s> for Result<Object<'s>, ExnThrown> {
+    fn into_constructor(self) -> Result<Object<'s>, ExnThrown> {
+        self
+    }
+}
+
 /// The registry key of the constructor of class `T`.
 struct ConstructorOf<T>(PhantomData<T>);
 
@@ -1912,6 +2108,20 @@ pub unsafe fn register_class<'s, T: ClassDef>(
     proto
 }
 
+/// The [`BindingSite`] of `T`'s constructor.
+pub fn constructor_site<T: ClassDef>() -> BindingSite {
+    member_site::<T>("constructor", MemberKind::Constructor)
+}
+
+/// The [`BindingSite`] of `T`'s member `member` of kind `kind`.
+pub fn member_site<T: ClassDef>(member: &'static str, kind: MemberKind) -> BindingSite {
+    BindingSite {
+        interface: T::NAME,
+        member,
+        kind,
+    }
+}
+
 /// Generic constructor callback for all ClassDef types.
 ///
 /// This is the `JSNative` that gets called when `new MyClass(...)` is invoked in JS.
@@ -1925,12 +2135,19 @@ unsafe extern "C" fn generic_constructor<T: ClassDef>(
     let args = CallArgs::from_vp(vp, argc);
 
     if !args.is_constructing() {
-        crate::error::throw_type_error(&scope, T::CALL_WITHOUT_NEW_ERROR);
+        let error = BindingError::CallWithoutNew {
+            message: T::CALL_WITHOUT_NEW_ERROR,
+        };
+        throw_binding_error(&scope, &constructor_site::<T>(), error);
         return false;
     }
 
     if !T::has_js_constructor() {
-        crate::error::throw_type_error(&scope, c"Illegal constructor");
+        throw_binding_error(
+            &scope,
+            &constructor_site::<T>(),
+            BindingError::IllegalConstructor,
+        );
         return false;
     }
 
@@ -2016,23 +2233,46 @@ pub unsafe extern "C" fn generic_class_trace<T: ClassDef>(trc: *mut JSTracer, ob
 /// - `args` must be from a valid JSNative call.
 unsafe fn extract_arg<'s, 'v, T: FromJSVal<'s, 'v>>(
     scope: &'s Scope<'s>,
+    site: &BindingSite,
     args: &CallArgs,
     index: u32,
     required: bool,
     config: T::Config,
 ) -> Result<T, ExnThrown> {
     if required && index >= args.argc_ {
-        return Err(crate::error::throw_type_error(
-            scope,
-            c"Not enough arguments",
-        ));
+        return Err(missing_argument(scope, site, args, index));
     }
     // `CallArgs::get` yields `undefined` for an out-of-range index.
     let val = crate::native::Handle::from_raw(args.get(index));
     T::from_jsval(scope, val, config).map_err(|e| match e {
         ConversionError::ExnPending => ExnThrown,
-        ConversionError::Failure(msg) => crate::error::throw_type_error(scope, &msg),
+        ConversionError::Failure(message) => throw_binding_error(
+            scope,
+            site,
+            BindingError::InvalidArgument {
+                index,
+                value: val,
+                message: &message,
+            },
+        ),
     })
+}
+
+/// Throw the [`BindingError::MissingArgument`] error for the argument at `index`.
+fn missing_argument(
+    scope: &Scope<'_>,
+    site: &BindingSite,
+    args: &CallArgs,
+    index: u32,
+) -> ExnThrown {
+    throw_binding_error(
+        scope,
+        site,
+        BindingError::MissingArgument {
+            index,
+            given: args.argc_,
+        },
+    )
 }
 
 /// Extract an argument from CallArgs and convert it to the desired Rust type.
@@ -2045,10 +2285,11 @@ unsafe fn extract_arg<'s, 'v, T: FromJSVal<'s, 'v>>(
 /// - `args` must be from a valid JSNative call.
 pub unsafe fn get_arg<'s, 'v, T: FromJSVal<'s, 'v, Config = ()>>(
     scope: &'s Scope<'s>,
+    site: &BindingSite,
     args: &CallArgs,
     index: u32,
 ) -> Result<T, ExnThrown> {
-    extract_arg(scope, args, index, true, ())
+    extract_arg(scope, site, args, index, true, ())
 }
 
 /// Extract an argument like [`get_arg`], but treat a missing argument as
@@ -2064,13 +2305,15 @@ pub unsafe fn get_arg<'s, 'v, T: FromJSVal<'s, 'v, Config = ()>>(
 /// - `args` must be from a valid JSNative call.
 pub unsafe fn get_arg_or_undefined<'s, 'v, T: FromJSVal<'s, 'v, Config = ()>>(
     scope: &'s Scope<'s>,
+    site: &BindingSite,
     args: &CallArgs,
     index: u32,
 ) -> Result<T, ExnThrown> {
-    extract_arg(scope, args, index, false, ())
+    extract_arg(scope, site, args, index, false, ())
 }
 
-/// Extract an integer argument with configurable conversion behavior.
+/// Extract an integer argument with configurable conversion behavior. A missing argument throws
+/// "Not enough arguments" if `required` is set, and converts as `undefined` otherwise.
 ///
 /// # Safety
 ///
@@ -2078,11 +2321,13 @@ pub unsafe fn get_arg_or_undefined<'s, 'v, T: FromJSVal<'s, 'v, Config = ()>>(
 /// - `args` must be from a valid JSNative call.
 pub unsafe fn get_int_arg<'s, 'v, T: FromJSVal<'s, 'v, Config = ConversionBehavior>>(
     scope: &'s Scope<'s>,
+    site: &BindingSite,
     args: &CallArgs,
     index: u32,
+    required: bool,
     behavior: ConversionBehavior,
 ) -> Result<T, ExnThrown> {
-    extract_arg(scope, args, index, true, behavior)
+    extract_arg(scope, site, args, index, required, behavior)
 }
 
 /// Extract an argument with an explicit conversion config.
@@ -2090,7 +2335,7 @@ pub unsafe fn get_int_arg<'s, 'v, T: FromJSVal<'s, 'v, Config = ConversionBehavi
 /// Used for container types like `Vec<T>` and `Record<V>` whose
 /// `FromJSVal::Config` forwards the inner type's config. When the inner
 /// type is an integer, the config is `ConversionBehavior`; for other
-/// inner types it is `()`.
+/// inner types it is `()`. A missing argument is handled as in [`get_int_arg`].
 ///
 /// # Safety
 ///
@@ -2099,18 +2344,20 @@ pub unsafe fn get_int_arg<'s, 'v, T: FromJSVal<'s, 'v, Config = ConversionBehavi
 #[doc(hidden)]
 pub unsafe fn get_arg_with_config<'s, 'v, T: FromJSVal<'s, 'v>>(
     scope: &'s Scope<'s>,
+    site: &BindingSite,
     args: &CallArgs,
     index: u32,
+    required: bool,
     config: T::Config,
 ) -> Result<T, ExnThrown> {
-    extract_arg(scope, args, index, true, config)
+    extract_arg(scope, site, args, index, required, config)
 }
 
 /// Extract a WebIDL `Promise<T>` argument from CallArgs.
 ///
-/// Performs an eager argc check that throws on missing arguments, and then
-/// registers a type check for `T` on the value to which a promise resolved
-/// with the argument resolves.
+/// A missing argument throws "Not enough arguments" if `required` is set, and
+/// is `undefined` otherwise. A type check for `T` is then registered on the
+/// value a promise resolved with the argument resolves to.
 ///
 /// # Safety
 ///
@@ -2119,11 +2366,13 @@ pub unsafe fn get_arg_with_config<'s, 'v, T: FromJSVal<'s, 'v>>(
 #[doc(hidden)]
 pub unsafe fn get_checked_promise_arg<'s, T>(
     scope: &'s Scope<'s>,
+    site: &BindingSite,
     args: &CallArgs,
     index: u32,
+    required: bool,
     check: Callback,
 ) -> Result<PromiseOf<'s, T>, ExnThrown> {
-    let value = promise_arg_value(scope, args, index)?;
+    let value = promise_arg_value(scope, site, args, index, required)?;
     PromiseOf::new(scope, value, check)
 }
 
@@ -2137,24 +2386,26 @@ pub unsafe fn get_checked_promise_arg<'s, T>(
 #[doc(hidden)]
 pub unsafe fn get_unchecked_promise_arg<'s>(
     scope: &'s Scope<'s>,
+    site: &BindingSite,
     args: &CallArgs,
     index: u32,
+    required: bool,
 ) -> Result<crate::Promise<'s>, ExnThrown> {
-    let value = promise_arg_value(scope, args, index)?;
+    let value = promise_arg_value(scope, site, args, index, required)?;
     crate::Promise::new_resolved_with_value(scope, value)
 }
 
-/// The raw value a `Promise<T>` argument wraps, or a "Not enough arguments" exception.
+/// The raw value a `Promise<T>` argument wraps: `undefined` for a missing argument that isn't
+/// `required`, and a "Not enough arguments" exception for a missing one that is.
 unsafe fn promise_arg_value<'s>(
     scope: &'s Scope<'s>,
+    site: &BindingSite,
     args: &CallArgs,
     index: u32,
+    required: bool,
 ) -> Result<mozjs::gc::HandleValue<'s>, ExnThrown> {
-    if index >= args.argc_ {
-        return Err(crate::error::throw_type_error(
-            scope,
-            c"Not enough arguments",
-        ));
+    if required && index >= args.argc_ {
+        return Err(missing_argument(scope, site, args, index));
     }
     Ok(Handle::from_raw(args.get(index)))
 }
@@ -2172,8 +2423,9 @@ unsafe fn promise_arg_value<'s>(
 ///
 /// - `args` must be from a valid `JSNative` call.
 #[inline]
-unsafe fn resolve_webidl_this(
+unsafe fn resolve_webidl_this<T: ClassDef>(
     scope: &Scope<'_>,
+    site: &BindingSite,
     args: &CallArgs,
     target_tag: usize,
 ) -> Result<*mut JSObject, ExnThrown> {
@@ -2187,10 +2439,50 @@ unsafe fn resolve_webidl_this(
             return Ok(global);
         }
     }
-    Err(crate::error::throw_type_error(
+    Err(T::throw_invalid_this(
         scope,
+        site,
         c"'this' is not an object",
     ))
+}
+
+/// A function that returns whether the members of the class with a JS name accept a `Proxy` of an
+/// instance as `this`. Installed with [`set_proxy_receiver_hook`].
+pub type ProxyReceiverHook = fn(&str) -> bool;
+
+crate::instance_local! {
+    static PROXY_RECEIVER_HOOK: std::cell::Cell<Option<ProxyReceiverHook>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Install `hook`, which is called for each member called on a `Proxy`. If it returns `true` for the
+/// member's class, the member runs on the proxy's target. Without a hook, a `Proxy` is an invalid
+/// `this`, as WebIDL specifies. `None` removes the hook.
+pub fn set_proxy_receiver_hook(hook: Option<ProxyReceiverHook>) {
+    PROXY_RECEIVER_HOOK.with(|cell| cell.set(hook));
+}
+
+/// The instance of `T` that `obj` is a `Proxy` of, directly or through other proxies, if the
+/// [`ProxyReceiverHook`] accepts it.
+#[cold]
+fn proxied_instance<T: ClassDef>(scope: &Scope<'_>, obj: *mut JSObject) -> Option<*mut JSObject> {
+    let hook = PROXY_RECEIVER_HOOK.with(std::cell::Cell::get)?;
+    let mut object = scope.root_object(NonNull::new(obj)?);
+    let mut steps = 0;
+    loop {
+        // SAFETY: `object` is a rooted object.
+        let current = unsafe { Stack::<crate::object::Object>::from_handle_unchecked(object) };
+        if !current.is_proxy() {
+            // SAFETY: `current` is a rooted object.
+            let class = unsafe { crate::object::get_object_class(current.as_raw()) };
+            return (steps > 0 && is_derived_from::<T>(class as usize)).then(|| current.as_raw());
+        }
+        if steps == MAX_PROXY_STEPS || !hook(T::NAME) {
+            return None;
+        }
+        steps += 1;
+        object = current.proxy_target(scope)?.handle();
+    }
 }
 
 /// Extract the `this` object's private data in a method callback.
@@ -2203,11 +2495,13 @@ unsafe fn resolve_webidl_this(
 /// - The `this` object must have private data of type `T`.
 pub unsafe fn get_this_data<'a, T: ClassDef>(
     scope: &'a Scope<'_>,
+    site: &BindingSite,
     args: &CallArgs,
 ) -> Result<Ref<'a, T>, ExnThrown> {
-    let obj = resolve_webidl_this(scope, args, class_tag::<T>())?;
+    let obj = resolve_webidl_this::<T>(scope, site, args, class_tag::<T>())?;
     unsafe { borrow::<T>(obj) }
-        .ok_or_else(|| crate::error::throw_type_error(scope, T::NOT_TYPE_ERROR))
+        .or_else(|| unsafe { borrow::<T>(proxied_instance::<T>(scope, obj)?) })
+        .ok_or_else(|| T::throw_invalid_this(scope, site, T::NOT_TYPE_ERROR))
 }
 
 /// Extract the `this` object's private data mutably.
@@ -2219,11 +2513,13 @@ pub unsafe fn get_this_data<'a, T: ClassDef>(
 /// Same as [`get_this_data`], plus no other references to the data may exist.
 pub unsafe fn get_this_data_mut<'a, T: ClassDef>(
     scope: &'a Scope<'_>,
+    site: &BindingSite,
     args: &CallArgs,
 ) -> Result<RefMut<'a, T>, ExnThrown> {
-    let obj = resolve_webidl_this(scope, args, class_tag::<T>())?;
+    let obj = resolve_webidl_this::<T>(scope, site, args, class_tag::<T>())?;
     unsafe { borrow_mut::<T>(obj) }
-        .ok_or_else(|| crate::error::throw_type_error(scope, T::NOT_TYPE_ERROR))
+        .or_else(|| unsafe { borrow_mut::<T>(proxied_instance::<T>(scope, obj)?) })
+        .ok_or_else(|| T::throw_invalid_this(scope, site, T::NOT_TYPE_ERROR))
 }
 
 /// Extract the `this` object as a rooted stack newtype in a method callback.
@@ -2239,24 +2535,24 @@ pub unsafe fn get_this_data_mut<'a, T: ClassDef>(
 #[inline]
 pub unsafe fn get_this<'s, T: StackType<'s>>(
     scope: &'s Scope<'s>,
+    site: &BindingSite,
     args: &CallArgs,
 ) -> Result<T, ExnThrown>
 where
     T::Inner: ClassDef,
 {
-    let obj = resolve_webidl_this(scope, args, class_tag::<T::Inner>())?;
+    let mut obj = resolve_webidl_this::<T::Inner>(scope, site, args, class_tag::<T::Inner>())?;
     if !is_derived_from::<T::Inner>(crate::object::get_object_class(obj) as usize) {
-        return Err(crate::error::throw_type_error(
-            scope,
-            T::Inner::NOT_TYPE_ERROR,
-        ));
+        obj = proxied_instance::<T::Inner>(scope, obj)
+            .ok_or_else(|| T::Inner::throw_invalid_this(scope, site, T::Inner::NOT_TYPE_ERROR))?;
     }
     // The prototype object shares the same JSClass as instances but has no
     // private data (set_private is only called during construction). Reject
     // it here so callers can use data()/data_mut(), which panic on missing private data.
     if get_private::<T::Inner>(obj).is_none() {
-        return Err(crate::error::throw_type_error(
+        return Err(T::Inner::throw_invalid_this(
             scope,
+            site,
             T::Inner::PROTOTYPE_CALL_ERROR,
         ));
     }
@@ -2513,30 +2809,59 @@ pub fn try_create_instance_with<'s, T: ClassDef>(
     init: impl FnOnce(Object<'s>) -> Result<T, ExnThrown>,
 ) -> Result<T::Rooted<'s>, ExnThrown> {
     let proto = registered_prototype::<T>(scope)?;
-    create_instance_in(scope, proto, init)
+    create_instance_in(scope, proto, T::property_count(), init)
 }
 
-/// Like [`create_instance_with`], for an object whose prototype is `proto` instead of `T`'s
-/// registered prototype.
+/// Like [`create_instance_with`], but the object's prototype is `proto` instead of `T`'s
+/// registered prototype, and the object gets fixed slots for `property_count` own properties
+/// instead of [`ClassDef::property_count`] of them, up to SpiderMonkey's maximum number of fixed
+/// slots.
 pub fn create_instance_with_proto<'s, T: ClassDef>(
     scope: &'s Scope<'_>,
     proto: Object<'s>,
+    property_count: usize,
     init: impl FnOnce(Object<'s>) -> T,
 ) -> Result<T::Rooted<'s>, ExnThrown> {
-    create_instance_in(scope, proto, |obj| Ok(init(obj)))
+    create_instance_in(scope, proto, property_count, |obj| Ok(init(obj)))
 }
 
 fn create_instance_in<'s, T: ClassDef>(
     scope: &'s Scope<'_>,
     proto: Object<'s>,
+    property_count: usize,
     init: impl FnOnce(Object<'s>) -> Result<T, ExnThrown>,
 ) -> Result<T::Rooted<'s>, ExnThrown> {
-    let obj = Object::new_with_proto(scope, T::class(), proto)?;
+    let obj =
+        Object::new_with_property_capacity(scope, Some(T::class()), Some(proto), property_count)?;
     T::install_unforgeable(scope, obj)?;
     let data = init(obj)?;
     unsafe {
         set_private(obj.as_raw(), data);
     }
+    // SAFETY: The handle points to a just-created object backed by `T`.
+    let stack = unsafe { Stack::<T>::from_handle_unchecked(obj.handle()) };
+    Ok(T::Rooted::from(stack))
+}
+
+/// Create a JS object backed by `data` for the constructor call `args`. Its prototype is the
+/// `prototype` of `args`' `new.target`, as for an instance that the class's own constructor
+/// creates, so a constructor function that isn't `T`'s can create instances of `T` for the
+/// subclasses that extend it. A `property_count` other than 0 gives it fixed slots for that many
+/// own properties, as [`create_instance_with_proto`] does.
+pub fn create_instance_for_constructor<'s, T: ClassDef>(
+    scope: &'s Scope<'_>,
+    args: &CallArgs,
+    data: T,
+    property_count: usize,
+) -> Result<T::Rooted<'s>, ExnThrown> {
+    let obj = if property_count == 0 {
+        Object::new_for_constructor(scope, T::class(), args)?
+    } else {
+        Object::new_with_capacity_for_constructor(scope, Some(T::class()), args, property_count)?
+    };
+    T::install_unforgeable(scope, obj)?;
+    // SAFETY: `obj` was just created with `T`'s class, which finalizes private data of type `T`.
+    unsafe { set_private(obj.as_raw(), data) };
     // SAFETY: The handle points to a just-created object backed by `T`.
     let stack = unsafe { Stack::<T>::from_handle_unchecked(obj.handle()) };
     Ok(T::Rooted::from(stack))
@@ -2602,18 +2927,124 @@ pub fn static_property_name(name: &str) -> &'static CStr {
     interned
 }
 
+/// The per-global shared object [`get_or_init_shared_object`] created for `key`, if it did.
+pub fn get_shared_object<'s>(scope: &'s Scope<'_>, key: usize) -> Option<Object<'s>> {
+    // SAFETY: the registry belongs to the current global, which is alive.
+    let cached =
+        unsafe { get_class_registry(scope.global_ptr()).and_then(|r| r.get_shared_object(key)) }?;
+    // SAFETY: `cached` is a live object cached for this global and kept alive by the registry's
+    // tracer.
+    unsafe { Object::from_raw(scope, cached) }
+}
+
+/// Get a per-global shared object, keyed by `key` and `name`, creating it via `init` and caching
+/// it on first use. `key` is by convention the address of a `static` unique to the call site, and
+/// `name` distinguishes the objects of that call site, such as one prototype per error code.
+///
+/// The cached object is traced and finalized with the global, as with
+/// [`get_or_init_shared_object`], whose keys are separate from these.
+pub fn get_or_init_named_shared_object<'s>(
+    scope: &'s Scope<'_>,
+    key: usize,
+    name: &str,
+    init: impl FnOnce(&'s Scope<'_>) -> Result<Object<'s>, ExnThrown>,
+) -> Result<Object<'s>, ExnThrown> {
+    // Scope the registry borrow to the lookup so nothing under `init` can cause a second borrow.
+    let cached = unsafe {
+        get_class_registry(scope.global_ptr()).and_then(|registry| {
+            let names = registry.named_shared_objects.get(&key)?;
+            names.get(name).map(|heap| heap.get())
+        })
+    };
+    if let Some(object) = cached {
+        // SAFETY: `object` is a live object cached for this global and kept alive by the
+        // registry's tracer.
+        if let Some(object) = unsafe { Object::from_raw(scope, object) } {
+            return Ok(object);
+        }
+    }
+    let object = init(scope)?;
+    // SAFETY: the registry belongs to the current global, which is alive.
+    let registry = unsafe { get_or_init_class_registry(scope.global_ptr()) };
+    registry
+        .named_shared_objects
+        .entry(key)
+        .or_default()
+        .entry(name.into())
+        .or_insert_with(|| MozHeap::boxed(ptr::null_mut()))
+        .set(object.as_raw());
+    Ok(object)
+}
+
 /// Return, and create on the first call in a given global, an interned property key for `name`.
 ///
 /// # Panics
 ///
 /// Panics if `name` is an array index, whose property key is an integer rather than a string, or
 /// isn't UTF-8.
-#[crate::allow_unrooted]
 pub fn get_or_init_property_id<'s>(
     scope: &'s Scope<'_>,
     name: &'static CStr,
 ) -> Result<crate::native::HandleId<'s>, ExnThrown> {
-    let key = ptr::from_ref(name).addr();
+    get_or_init_cached_id(scope, ptr::from_ref(name).addr(), |scope| {
+        let text = name.to_str().expect("names are UTF-8");
+        let string = crate::string::Str::from_str(scope, text)?;
+        let id = crate::id::string_to_id(scope, string.handle())?;
+        assert!(id.is_string(), "property name `{text}` is an array index");
+        Ok(id)
+    })
+}
+
+/// Return, and create on the first call in a given global, the keys of `template`, as the addresses
+/// of the traced cells that [`get_or_init_property_id`] and
+/// [`CachedSymbol::id`](crate::symbol::CachedSymbol::id) store them in. The cells live as long as
+/// the global. The returned flag is whether the keys existed before the call.
+pub(crate) fn get_or_init_template_keys(
+    scope: &Scope<'_>,
+    template: &'static crate::object::PropertyTemplate,
+) -> Result<(*const [*const mozjs::jsapi::jsid], bool), ExnThrown> {
+    let key = ptr::from_ref(template).addr();
+    // SAFETY: the registry belongs to the current global, which is alive.
+    let cached = unsafe { get_class_registry(scope.global_ptr()) }
+        .and_then(|registry| registry.template_keys.get(&key));
+    if let Some(keys) = cached {
+        return Ok((ptr::from_ref(&**keys), true));
+    }
+    let mut keys = Vec::with_capacity(template.keys().len());
+    for template_key in template.keys() {
+        let id = match *template_key {
+            crate::object::TemplateKey::Name(name) => get_or_init_property_id(scope, name)?,
+            crate::object::TemplateKey::Symbol(symbol) => symbol.id(scope)?,
+        };
+        keys.push(ptr::from_ref(&*id));
+    }
+    // SAFETY: as above.
+    let registry = unsafe { get_or_init_class_registry(scope.global_ptr()) };
+    let keys = registry
+        .template_keys
+        .entry(key)
+        .or_insert(keys.into_boxed_slice());
+    Ok((ptr::from_ref(&**keys), false))
+}
+
+/// Return, and create with `init` on the first call in a given global, the symbol property key
+/// cached under `key`.
+pub(crate) fn get_or_init_symbol_id<'s>(
+    scope: &'s Scope<'_>,
+    key: usize,
+    init: impl FnOnce(&'s Scope<'_>) -> Result<mozjs::jsapi::jsid, ExnThrown>,
+) -> Result<crate::native::HandleId<'s>, ExnThrown> {
+    get_or_init_cached_id(scope, key, init)
+}
+
+/// Return, and create with `init` on the first call in a given global, the property key cached
+/// under `key`, the address of a `static` unique to it.
+#[crate::allow_unrooted]
+fn get_or_init_cached_id<'s>(
+    scope: &'s Scope<'_>,
+    key: usize,
+    init: impl FnOnce(&'s Scope<'_>) -> Result<mozjs::jsapi::jsid, ExnThrown>,
+) -> Result<crate::native::HandleId<'s>, ExnThrown> {
     // SAFETY: the registry belongs to the current global, which is alive.
     let registry = unsafe { get_class_registry(scope.global_ptr()) };
     if let Some(registry) = registry {
@@ -2631,10 +3062,7 @@ pub fn get_or_init_property_id<'s>(
             return Ok(unsafe { crate::native::HandleId::from_marked_location(cell) });
         }
     }
-    let text = name.to_str().expect("names are UTF-8");
-    let string = crate::string::Str::from_str(scope, text)?;
-    let id = crate::id::string_to_id(scope, string.handle())?;
-    assert!(id.is_string(), "property name `{text}` is an array index");
+    let id = init(scope)?;
     // SAFETY: the registry belongs to the current global, which is alive.
     let registry = unsafe { get_or_init_class_registry(scope.global_ptr()) };
     let slot = registry.property_ids.entry(key).or_insert_with(|| {
@@ -2650,6 +3078,18 @@ pub fn get_or_init_property_id<'s>(
     Ok(unsafe {
         crate::native::HandleId::from_marked_location(slot.get_unsafe() as *const mozjs::jsapi::jsid)
     })
+}
+
+/// The string `name` as a value, interned once per global as [`get_or_init_property_id`] interns
+/// it.
+///
+/// `name` must not be an array index.
+pub fn get_or_init_atom<'s>(
+    scope: &'s Scope<'_>,
+    name: &'static CStr,
+) -> Result<crate::native::Handle<'s, crate::native::Value>, ExnThrown> {
+    let id = get_or_init_property_id(scope, name)?;
+    crate::id::id_to_value(scope, id.get())
 }
 
 /// Get a per-global shared function, keyed by `key` (typically the native

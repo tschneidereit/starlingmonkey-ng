@@ -51,13 +51,7 @@ TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 ARCHIVE="$TMP/$(basename "$URL")"
 curl --fail --silent --show-error --location -o "$ARCHIVE" "$URL"
-ACTUAL="$(sha256sum "$ARCHIVE" | cut -d' ' -f1)"
-if [[ "$ACTUAL" != "$SHA256" ]]; then
-    echo "SHA-256 mismatch for $URL:" >&2
-    echo "  expected $SHA256" >&2
-    echo "  got      $ACTUAL" >&2
-    exit 1
-fi
+"$(dirname "$0")/../../../scripts/check-sha256.sh" "$ARCHIVE" "$SHA256"
 
 case "$TOOL" in
     just)

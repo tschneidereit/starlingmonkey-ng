@@ -3,7 +3,8 @@
 //! <https://encoding.spec.whatwg.org/#textdecoder>
 
 use core_runtime::{webidl_dictionary, webidl_interface, webidl_methods};
-use js::error::{ExnThrown, RangeError};
+use js::class::{constructor_site, member_site};
+use js::error::{ExnThrown, MemberKind, OperationError};
 use js::gc::scope::Scope;
 use js::JSString;
 
@@ -38,12 +39,12 @@ impl TextDecoder<'_> {
         &self,
         label: Option<String>,
         options: Option<TextDecoderOptions>,
-    ) -> Result<(), RangeError> {
+    ) -> Result<(), OperationError> {
         let options = options.unwrap_or_default();
 
         // Step 1: Let _encoding_ be the result of `getting an encoding` from _label_.
         // Step 2: If _encoding_ is failure or `replacement`, then `throw` a ``RangeError``.
-        let encoding = get_encoding(label.as_deref())?;
+        let encoding = get_encoding(label.as_deref(), constructor_site::<TextDecoderImpl>())?;
 
         let mut data = self.data_mut();
         // Step 3: Set `this`'s `encoding` to _encoding_.
@@ -113,7 +114,10 @@ impl TextDecoder<'_> {
             None => decode(&[]),
         };
         drop(data);
-        decoded.into_js_string(scope)
+        decoded.into_js_string(
+            scope,
+            member_site::<TextDecoderImpl>("decode", MemberKind::Method),
+        )
     }
 }
 

@@ -33,6 +33,12 @@ interface init {
   /// `wasi:filesystem` functions. If it is `false`, the debugger doesn't read
   /// source map files.
   ///
+  /// `node-compat` enables Node.js compatibility, as the CLI's `--node-compat`
+  /// does.
+  ///
+  /// `allow-blocking-host-io` lets synchronous host I/O block while the component
+  /// serves requests, as the CLI's `--allow-blocking-host-io` does.
+  ///
   /// `init` returns once the main module's top level, including a top-level
   /// `await`, has finished evaluating.
   init: async func(
@@ -44,6 +50,8 @@ interface init {
     init-location: option<string>,
     debug: bool,
     filesystem: bool,
+    node-compat: bool,
+    allow-blocking-host-io: bool,
   ) -> result<bool, string>;
 }
 

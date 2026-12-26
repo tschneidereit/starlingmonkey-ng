@@ -323,7 +323,7 @@ pub fn exit_if_terminated() {
 #[cfg(target_arch = "wasm32")]
 fn exit_terminated() -> ! {
     finish(&Ok(()));
-    crate::wasm::exit(0)
+    platform::process::exit(0)
 }
 
 /// The debugger's event loop, created and registered with `runtime` for tracing on the first
@@ -405,6 +405,7 @@ fn start(runtime: &Runtime, debug: &DebugConfig) -> Result<(), String> {
         refused: RefCell::new(Vec::new()),
     });
     SESSION.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&session)));
+    platform::process::set_exit_hook(finish_on_exit);
     STARTED_SINCE_EXPORT.with(|started| started.set(true));
     debugger_loop(runtime);
     let wait = matches!(debug.transport, DebugTransport::Listen { wait: true, .. });
@@ -1278,10 +1279,10 @@ impl Client {
     }
 
     /// End the session: answer the requests that arrived and weren't passed to the adapter, send
-    /// `result`'s error as output, then `exited` and `terminated`, and close the connection once
-    /// they are written. A `terminate` or `disconnect` request is answered with success, and any
+    /// `error` as output, then `exited` with `exit_code` and `terminated`, and close the connection
+    /// once they are written. A `terminate` or `disconnect` request is answered with success, and any
     /// other request with an error saying that the debuggee exited.
-    fn end(&self, result: &Result<(), String>) {
+    fn end(&self, error: Option<&str>, exit_code: i32) {
         forward_output(false);
         let mut last = Vec::with_capacity(3);
         self.collect_arrived();
@@ -1303,10 +1304,9 @@ impl Client {
                 _ => error_response(&request, "The debuggee exited"),
             });
         }
-        if let Err(message) = result {
+        if let Some(message) = error {
             last.push(output_event("stderr", &format!("{message}\n")));
         }
-        let exit_code = i32::from(result.is_err());
         last.push(
             json!({ "type": "event", "event": "exited", "body": { "exitCode": exit_code } })
                 .to_string(),
@@ -1381,14 +1381,29 @@ pub(crate) fn terminate() {
     };
     let client = session.client.borrow_mut().take();
     if let Some(client) = client {
-        client.end(&Ok(()));
+        client.end(None, 0);
     }
     session.wake_client_waker();
 }
 
 /// End the session: send `result`'s error as output, then `exited` and `terminated`, and wait
-/// until they are written. Does nothing without a session.
+/// until they are written. `exited` reports exit code 1 for an error and 0 otherwise. Does nothing
+/// without a session.
 pub fn finish(result: &Result<(), String>) {
+    end_session(
+        result.as_ref().err().map(String::as_str),
+        i32::from(result.is_err()),
+    );
+}
+
+/// The exit hook a session sets: end the session with the code the process exits with.
+fn finish_on_exit(code: u8) {
+    end_session(None, code.into());
+}
+
+/// End the session: send `error` as output, then `exited` with `exit_code` and `terminated`, and
+/// wait until they are written. Does nothing without a session.
+fn end_session(error: Option<&str>, exit_code: i32) {
     #[cfg(not(target_arch = "wasm32"))]
     crate::native::threads::set_interrupt_handle(None);
     let Some(session) = SESSION.with(|slot| slot.borrow_mut().take()) else {
@@ -1396,7 +1411,7 @@ pub fn finish(result: &Result<(), String>) {
     };
     let client = session.client.borrow_mut().take();
     if let Some(client) = client {
-        client.end(result);
+        client.end(error, exit_code);
     }
 }
 
@@ -1475,8 +1490,9 @@ fn diagnostics_sink(message: &str) {
     }
 }
 
-/// Forwards console messages as `output` events. `warn` and `error` keep the prefixes the
-/// console prints without a session. `group` and `groupCollapsed` start a group of events, with
+/// Forwards console messages as `output` events. The messages of `warn` and `error` have the
+/// prefixes the console prints, if it prints them (see
+/// [`cpp_builtins::set_console_level_prefixes`]). `group` and `groupCollapsed` start a group of events, with
 /// the label as the output, and `groupEnd` ends one. The adapter sends each event, located at the
 /// position of the console call. If the adapter can't be called, the event is sent without a
 /// location.
@@ -1491,6 +1507,11 @@ fn console_sink(cx: *mut js::native::RawJSContext, level: ConsoleLevel, message:
     };
     let Some(client) = current_client() else {
         return;
+    };
+    let prefix = if cpp_builtins::console_level_prefixes() {
+        prefix
+    } else {
+        ""
     };
     let output = if level == ConsoleLevel::GroupEnd {
         String::new()

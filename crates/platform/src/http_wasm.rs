@@ -26,6 +26,9 @@ pub(crate) trait HostBodyWriter {
     /// Whether the host still reads the body, as far as it can tell. Can wait until the host has
     /// room for more.
     async fn is_open(&mut self) -> bool;
+
+    /// Set the trailers sent once the body was sent whole.
+    fn set_trailers(&mut self, trailers: crate::http::Trailers);
 }
 
 /// How a body's send ended, reported through [`BodyDone`].
@@ -108,7 +111,9 @@ pub(crate) async fn write_owned_body(
             BodySendOutcome::Sent
         }
         OutgoingBody::Stream(mut receiver) => {
-            write_stream_body(writer, &mut receiver, abandoned, &mut remaining).await
+            let outcome = write_stream_body(writer, &mut receiver, abandoned, &mut remaining).await;
+            writer.set_trailers(receiver.trailers());
+            outcome
         }
         OutgoingBody::Host(body) => writer.send_host_body(body, &mut remaining).await,
         OutgoingBody::Consumed => BodySendOutcome::Sent,
@@ -246,22 +251,22 @@ pub(crate) struct UrlParts {
 }
 
 impl UrlParts {
+    /// The parts of `url` as they are written, without its credentials and fragment.
     pub(crate) fn parse(url: &str) -> Result<Self, crate::http::Error> {
-        let parsed =
-            url::Url::parse(url).map_err(|e| crate::http::Error(format!("invalid URL: {e}")))?;
-        let authority = match (parsed.host_str(), parsed.port()) {
-            (Some(host), Some(port)) => Some(format!("{host}:{port}")),
-            (Some(host), None) => Some(host.to_string()),
-            (None, _) => None,
+        let Some((scheme, rest)) = url.split_once("://") else {
+            return Err(crate::http::Error::new("invalid URL: it has no authority"));
         };
-        let path_with_query = match parsed.query() {
-            Some(query) => format!("{}?{}", parsed.path(), query),
-            None => parsed.path().to_string(),
-        };
+        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let (authority, target) = rest.split_at(end);
+        let authority = authority
+            .rsplit_once('@')
+            .map_or(authority, |(_, authority)| authority);
+        let target = target.split('#').next().unwrap_or_default();
+        let slash = if target.starts_with('/') { "" } else { "/" };
         Ok(UrlParts {
-            scheme: parsed.scheme().to_string(),
-            authority,
-            path_with_query,
+            scheme: scheme.to_string(),
+            authority: (!authority.is_empty()).then(|| authority.to_string()),
+            path_with_query: format!("{slash}{target}"),
         })
     }
 }
@@ -301,17 +306,87 @@ pub(crate) fn request_header_entries(request: &Request) -> Vec<(String, Vec<u8>)
     entries
 }
 
+/// The header or trailer pairs of the `wasi:http` field entries `entries`, with values
+/// [`isomorphic_decode`](crate::http::isomorphic_decode)d.
+pub(crate) fn decoded_fields(entries: Vec<(String, Vec<u8>)>) -> Vec<(String, String)> {
+    entries
+        .into_iter()
+        .map(|(name, value)| (name, crate::http::isomorphic_decode(&value)))
+        .collect()
+}
+
 /// Define the conversions between this crate's HTTP types and the `wasi:http` types of one
-/// version, whose shapes are the same in every version: `method` and `scheme` variants, `fields`,
-/// and the outgoing `request` and `response` resources.
+/// version, whose shapes are the same in every version: `method`, `scheme` and `error` variants,
+/// `fields`, and the outgoing `request` and `response` resources. `entries` is the method of
+/// `fields` that returns its entries.
 macro_rules! wasi_http_conversions {
     (
         method: $method:ty,
         scheme: $scheme:ty,
         fields: $fields:ty,
+        entries: $entries:ident,
         request: $request:ty,
-        response: $response:ty $(,)?
+        response: $response:ty,
+        error: $error:ty $(,)?
     ) => {
+        /// The error `code` of a request or of a body, with `context` in front of its message.
+        fn transport_error(context: &str, code: &$error) -> crate::http::Error {
+            use crate::http::Operation::{Connect, Handshake, Lookup, Transfer};
+            type E = $error;
+            let cause = match code {
+                E::DnsTimeout => Some((Lookup, "EAI_AGAIN")),
+                E::DnsError(_) | E::DestinationNotFound => Some((Lookup, "ENOTFOUND")),
+                E::DestinationUnavailable => Some((Connect, "EHOSTUNREACH")),
+                E::DestinationIpUnroutable => Some((Connect, "ENETUNREACH")),
+                E::DestinationIpProhibited | E::HttpRequestDenied => Some((Connect, "EACCES")),
+                E::ConnectionRefused => Some((Connect, "ECONNREFUSED")),
+                E::ConnectionTimeout => Some((Connect, "ETIMEDOUT")),
+                E::ConnectionLimitReached => Some((Connect, "EMFILE")),
+                E::TlsProtocolError | E::TlsAlertReceived(_) => Some((Handshake, "EPROTO")),
+                E::TlsCertificateError => Some((Handshake, "UNABLE_TO_VERIFY_LEAF_SIGNATURE")),
+                // wasmtime also reports a connection that the server closed before its response as
+                // `HTTP-protocol-error`.
+                E::ConnectionTerminated | E::HttpResponseIncomplete | E::HttpProtocolError => {
+                    Some((Transfer, "ECONNRESET"))
+                }
+                E::ConnectionReadTimeout | E::ConnectionWriteTimeout | E::HttpResponseTimeout => {
+                    Some((Transfer, "ETIMEDOUT"))
+                }
+                E::HttpResponseHeaderSectionSize(_) | E::HttpResponseHeaderSize(_) => {
+                    Some((Transfer, "HPE_HEADER_OVERFLOW"))
+                }
+                E::HttpResponseTransferCoding(_) => {
+                    Some((Transfer, "HPE_INVALID_TRANSFER_ENCODING"))
+                }
+                _ => None,
+            };
+            crate::http::Error {
+                message: format!("{context}: {code:?}"),
+                cause: cause.map(|(operation, code)| crate::http::Cause { operation, code }),
+            }
+        }
+
+        /// The fields of `trailers`.
+        fn trailers_of_fields(trailers: Option<$fields>) -> crate::http::Trailers {
+            let Some(trailers) = trailers else {
+                return Vec::new();
+            };
+            crate::http_wasm::decoded_fields(trailers.$entries())
+        }
+
+        /// `wasi:http` fields with `trailers`, or `None` without trailers. A trailer the host
+        /// refuses is left out.
+        fn fields_of_trailers(trailers: &crate::http::Trailers) -> Option<$fields> {
+            if trailers.is_empty() {
+                return None;
+            }
+            let fields = <$fields>::new();
+            for (name, value) in trailers {
+                let _ = fields.append(name, &crate::http::isomorphic_encode(value));
+            }
+            Some(fields)
+        }
+
         /// Map a method name onto a `wasi:http` method, case-sensitively, so `patch` stays
         /// `patch`. Anything unrecognized is passed through as `Other`.
         fn method_of_string(method: &str) -> $method {
@@ -365,15 +440,20 @@ macro_rules! wasi_http_conversions {
         }
 
         /// `wasi:http` fields with the headers of `request` (see
-        /// [`request_header_entries`](crate::http_wasm::request_header_entries)). Fails naming
-        /// the first header the host refuses.
+        /// [`request_header_entries`](crate::http_wasm::request_header_entries)). A header the
+        /// host refuses is left out if the request asks for that, and otherwise fails with an
+        /// error that names it.
         fn request_fields(request: &crate::http::Request) -> Result<$fields, crate::http::Error> {
             // Appended one at a time rather than with the all-or-nothing `Fields::from_list`, so
             // that the error names the header the host refuses.
             let fields = <$fields>::new();
             for (name, value) in &crate::http_wasm::request_header_entries(request) {
-                fields.append(name, value).map_err(|e| {
-                    crate::http::Error(format!(
+                let appended = fields.append(name, value);
+                if request.refused_headers == crate::http::RefusedHeaders::Omit {
+                    continue;
+                }
+                appended.map_err(|e| {
+                    crate::http::Error::new(format!(
                         "the host refused the request header `{name}`: {e:?}"
                     ))
                 })?;
@@ -409,7 +489,7 @@ macro_rules! wasi_http_conversions {
                 "https" => S::Https,
                 _ => S::Other(url.scheme.clone()),
             };
-            let invalid = |part: &str| crate::http::Error(format!("invalid request {part}"));
+            let invalid = |part: &str| crate::http::Error::new(format!("invalid request {part}"));
             request
                 .set_method(&method_of_string(method))
                 .map_err(|()| invalid("method"))?;

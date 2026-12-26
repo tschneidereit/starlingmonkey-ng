@@ -23,7 +23,9 @@ use mozjs::jsapi::{
     DelazificationOption, EnvironmentChain, JSFunction, JSScript, ReadOnlyCompileOptions,
     SourceText,
 };
-use mozjs::rust::{transform_str_to_source_text, wrappers2, CompileOptionsWrapper};
+use mozjs::rust::{transform_str_to_source_text, wrappers2};
+
+pub use mozjs::rust::CompileOptionsWrapper;
 
 use super::error::ExnThrown;
 
@@ -100,6 +102,22 @@ fn evaluate_with_options<'s>(
 /// Returns `filename` as a C string, or `<unknown>` if it contains a NUL.
 fn filename_or_unknown(filename: &str) -> CString {
     CString::new(filename).unwrap_or_else(|_| c"<unknown>".into())
+}
+
+/// Returns an environment chain of the objects of `env`, the innermost first, with a global on
+/// it through the proxy [`realm::environment_object`](crate::realm::environment_object) creates.
+fn environment_chain(
+    scope: &Scope<'_>,
+    env: &[crate::Object<'_>],
+) -> Result<mozjs::rust::EnvironmentChain, ExnThrown> {
+    let chain = mozjs::rust::EnvironmentChain::new(
+        scope.cx_mut(),
+        mozjs::jsapi::JS::SupportUnscopables::No,
+    );
+    for &object in env {
+        chain.append(crate::realm::environment_object(scope, object)?.as_raw());
+    }
+    Ok(chain)
 }
 
 /// Evaluate a UTF-16 script and return its completion value.
@@ -243,6 +261,42 @@ pub fn execute_script_no_rval(scope: &Scope<'_>, script: HandleScript) -> Result
     ExnThrown::check(ok)
 }
 
+/// Execute `script`, which was compiled with the `nonSyntacticScope` option, with the objects of
+/// `env` on its environment chain, the innermost first, and return its completion value. A
+/// global is on the chain through a proxy that forwards to it, as
+/// [`realm::environment_object`](crate::realm::environment_object) creates it.
+///
+/// Names resolve to the properties of the objects of `env` before the global's. `var` and
+/// function declarations define properties of the innermost object, which is also the top-level
+/// `this`. `let` and `const` declarations persist across executions with the same innermost
+/// object in the same realm.
+pub fn execute_script_with_env<'s>(
+    scope: &'s Scope<'_>,
+    script: HandleScript,
+    env: &[crate::Object<'_>],
+) -> Result<HandleValue<'s>, ExnThrown> {
+    let chain = environment_chain(scope, env)?;
+    let mut rval = scope.root_value_mut(crate::value::undefined());
+    // SAFETY: the chain roots its objects, and the script and result are rooted.
+    let ok = unsafe {
+        wrappers2::JS_ExecuteScript2(scope.cx_mut(), chain.get(), script, rval.reborrow())
+    };
+    ExnThrown::check(ok)?;
+    Ok(rval.handle())
+}
+
+/// Compile the UTF-16 script `source` with `options` into a `JSScript` of the current realm,
+/// without executing it.
+pub fn compile_utf16<'s>(
+    scope: &'s Scope<'_>,
+    source: &[u16],
+    options: &CompileOptionsWrapper,
+) -> Result<Handle<'s, *mut JSScript>, ExnThrown> {
+    let mut source = mozjs::rust::transform_u16_to_source_text(source);
+    // SAFETY: the options and the source are valid.
+    unsafe { compile_utf16_raw(scope, options.ptr, &mut source) }
+}
+
 /// Compile a function from UTF-16 source.
 ///
 /// # Safety
@@ -271,32 +325,72 @@ pub unsafe fn compile_function_utf16_raw<'s>(
         .ok_or(ExnThrown)
 }
 
-/// Compile a function from UTF-8 source.
-///
-/// # Safety
-///
-/// `env_chain`, `options`, `name`, `argnames`, and `src_buf` must be valid.
-pub unsafe fn compile_function_raw<'s>(
+/// Compile `body` as the body of a function named `name` with the parameters `params`, in the
+/// current global's scope, with filename `filename`. The function's one-line header is line
+/// `lineno`, so `body` starts at line `lineno + 1`. `name` must be ASCII, and `params` UTF-8.
+pub fn compile_function<'s>(
     scope: &'s Scope<'_>,
-    env_chain: *const EnvironmentChain,
-    options: *const ReadOnlyCompileOptions,
-    name: *const std::os::raw::c_char,
-    nargs: std::os::raw::c_uint,
-    argnames: *const *const std::os::raw::c_char,
-    src_buf: *mut SourceText<Utf8Unit>,
-) -> Result<Handle<'s, *mut JSFunction>, ExnThrown> {
-    let fun = wrappers2::CompileFunction1(
-        scope.cx_mut(),
-        env_chain,
-        options,
-        name,
-        nargs,
-        argnames,
-        src_buf,
-    );
-    NonNull::new(fun)
-        .map(|p| scope.root_function(p))
-        .ok_or(ExnThrown)
+    name: &std::ffi::CStr,
+    params: &[&std::ffi::CStr],
+    body: &str,
+    filename: &str,
+    lineno: u32,
+) -> Result<crate::Function<'s>, ExnThrown> {
+    let filename = CString::new(filename.replace('\0', "")).expect("NULs were removed");
+    let options = options(scope, filename, lineno);
+    let units: Vec<u16> = body.encode_utf16().collect();
+    compile_function_with_env(scope, &[], name, params, &units, &options)
+}
+
+/// Compile the UTF-16 `body` as the body of a function named `name` with the parameters
+/// `params`, with `options`, in the current realm. Names in it resolve to the properties of the
+/// objects of `env`, the innermost first, before the global's. The function's one-line header is
+/// the line `options` starts at, so `body` starts at the line after it. `name` must be ASCII, and
+/// `params` UTF-8. In the function's source text, characters of `params` above U+00FF are Unicode
+/// escapes.
+pub fn compile_function_with_env<'s>(
+    scope: &'s Scope<'_>,
+    env: &[crate::Object<'_>],
+    name: &std::ffi::CStr,
+    params: &[&std::ffi::CStr],
+    body: &[u16],
+    options: &CompileOptionsWrapper,
+) -> Result<crate::Function<'s>, ExnThrown> {
+    let chain = environment_chain(scope, env)?;
+    let params: Vec<CString> = params.iter().map(|param| latin1_source(param)).collect();
+    let argnames: Vec<*const std::os::raw::c_char> = params.iter().map(|p| p.as_ptr()).collect();
+    let mut source = mozjs::rust::transform_u16_to_source_text(body);
+    // SAFETY: the chain, options, names and source are live locals.
+    let fun = unsafe {
+        compile_function_utf16_raw(
+            scope,
+            chain.get(),
+            options.ptr,
+            name.as_ptr(),
+            argnames.len() as std::os::raw::c_uint,
+            argnames.as_ptr(),
+            &mut source,
+        )
+    }?;
+    // SAFETY: a compiled function has a function object, which `fun` keeps alive.
+    unsafe {
+        crate::Function::from_mozjs_rval(scope, mozjs::jsapi::JS_GetFunctionObject(fun.get()))
+    }
+}
+
+/// Returns the UTF-8 source text `source` in Latin-1, the encoding in which the engine reads the
+/// parameters of a compiled function. Characters above U+00FF become Unicode escapes, which
+/// identifiers and string literals can contain.
+fn latin1_source(source: &std::ffi::CStr) -> CString {
+    let mut latin1 = Vec::with_capacity(source.count_bytes());
+    for c in source.to_string_lossy().chars() {
+        match u32::from(c) {
+            code @ 0..=0xFF => latin1.push(code as u8),
+            code @ 0x100..=0xFFFF => latin1.extend(format!("\\u{code:04X}").bytes()),
+            code => latin1.extend(format!("\\u{{{code:X}}}").bytes()),
+        }
+    }
+    CString::new(latin1).expect("a C string contains no NUL")
 }
 
 /// Decompile a script to source text.

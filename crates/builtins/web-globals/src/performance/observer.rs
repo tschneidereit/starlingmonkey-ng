@@ -6,7 +6,8 @@
 //! [Performance Timeline]: https://w3c.github.io/performance-timeline/
 
 use core_runtime::{webidl_dictionary, webidl_interface, webidl_methods};
-use js::error::{throw_type_error, ExnThrown};
+use js::conversion::ToJSVal;
+use js::error::{BindingError, ExnThrown, ThrowException};
 use js::gc::handle::Heap;
 use js::gc::scope::Scope;
 use js::prelude::HandleValue;
@@ -70,7 +71,7 @@ impl PerformanceObserverImpl {
 impl PerformanceObserver {
     /// <https://w3c.github.io/performance-timeline/#dom-performanceobserver-constructor>
     #[constructor]
-    fn create(callback: Callable<'_>) -> Self {
+    pub fn create(callback: Callable<'_>) -> Self {
         // Step 1: Create a new PerformanceObserver object, with its observer callback set to
         //         callback.
         PerformanceObserverImpl {
@@ -85,10 +86,11 @@ impl PerformanceObserver {
 
     /// <https://w3c.github.io/performance-timeline/#dom-performanceobserver-observe>
     ///
-    /// Deviates from the specification as the Web Platform Tests expect: `buffered` is ignored with
-    /// `entryTypes` rather than rejected.
+    /// Deviates from the specification as Node.js does: `buffered` is ignored with `entryTypes`
+    /// rather than rejected, and `entryTypes` without any supported type disconnects the
+    /// observer.
     #[method]
-    fn observe(
+    pub fn observe(
         &self,
         scope: &Scope<'_>,
         options: Option<PerformanceObserverInit>,
@@ -97,18 +99,36 @@ impl PerformanceObserver {
         // Step 2: If options's entryTypes and type members are both omitted, then throw a
         //         TypeError.
         if options.entry_types.is_none() && options.kind.is_none() {
-            return Err(throw_type_error(
-                scope,
-                c"PerformanceObserver.observe needs entryTypes or type",
-            ));
+            return Err(js::error::OperationError {
+                site: js::class::member_site::<PerformanceObserverImpl>(
+                    "observe",
+                    js::error::MemberKind::Method,
+                ),
+                kind: js::error::JSExnType::JSEXN_TYPEERR,
+                message: "PerformanceObserver.observe needs entryTypes or type".into(),
+                code: "ERR_MISSING_ARGS",
+                args: vec!["options.entryTypes".into(), "options.type".into()],
+            }
+            .throw(scope));
         }
         // Step 3: If options's entryTypes is present and any other member is also present, then
         //         throw a TypeError.
-        if options.entry_types.is_some() && options.kind.is_some() {
-            return Err(throw_type_error(
-                scope,
-                c"PerformanceObserver.observe can't take both entryTypes and type",
-            ));
+        if let (Some(entry_types), Some(_)) = (&options.entry_types, &options.kind) {
+            let error = BindingError::Operation {
+                kind: js::error::JSExnType::JSEXN_TYPEERR,
+                message: c"PerformanceObserver.observe can't take both entryTypes and type",
+                code: "ERR_INVALID_ARG_VALUE",
+                args: &[
+                    "options.entryTypes",
+                    "options.entryTypes can not set with options.type together",
+                ],
+                value: Some(entry_types.to_jsval_throwing(scope)?),
+            };
+            let site = js::class::member_site::<PerformanceObserverImpl>(
+                "observe",
+                js::error::MemberKind::Method,
+            );
+            return Err(js::error::throw_binding_error(scope, &site, error));
         }
         // Step 4: Update or check this's observer type by running these steps:
         let observer_type = self.data().observer_type;
@@ -147,7 +167,7 @@ impl PerformanceObserver {
         }
         // Step 5: Set this's requires dropped entries to true.
         self.data_mut().requires_dropped_entries = true;
-        let supported = super::SUPPORTED_ENTRY_TYPES;
+        let supported = super::supported_entry_types();
         if let Some(entry_types) = options.entry_types {
             // Step 6: If this's observer type is "multiple", run the following steps:
             // Step 6.1: Let entry types be options's entryTypes sequence.
@@ -165,7 +185,7 @@ impl PerformanceObserver {
             // Step 6.3: If the resulting entry types sequence is an empty sequence, abort these
             //           steps.
             if types.is_empty() {
-                return Ok(());
+                return self.disconnect(scope);
             }
             // Step 6.4: If the list of registered performance observer objects of relevantGlobal
             //           contains a registered performance observer whose observer is this,
@@ -173,7 +193,13 @@ impl PerformanceObserver {
             //           item.
             // Step 6.5: Otherwise, create and append a registered performance observer object to
             //           the list of registered performance observer objects of relevantGlobal.
-            self.data_mut().entry_types = types;
+            let previous = std::mem::replace(&mut self.data_mut().entry_types, types.clone());
+            for entry_type in previous.iter().filter(|t| !types.contains(t)) {
+                super::observed(scope, entry_type, false);
+            }
+            for entry_type in types.iter().filter(|t| !previous.contains(t)) {
+                super::observed(scope, entry_type, true);
+            }
             return super::register_observer(scope, self);
         }
         // Step 7: Otherwise, run the following steps:
@@ -196,6 +222,7 @@ impl PerformanceObserver {
         //           list of registered performance observer objects of relevantGlobal.
         if !self.data().observes(entry_type) {
             self.data_mut().entry_types.push(entry_type);
+            super::observed(scope, entry_type, true);
         }
         super::register_observer(scope, self)?;
         // Step 7.5: If options's buffered flag is set:
@@ -218,21 +245,32 @@ impl PerformanceObserver {
     }
 
     /// <https://w3c.github.io/performance-timeline/#dom-performanceobserver-disconnect>
+    ///
+    /// As in Node.js, the observer type is reset, so the observer can be used with either form
+    /// of `observe` again.
     #[method]
-    fn disconnect(&self, scope: &Scope<'_>) {
+    pub fn disconnect(&self, scope: &Scope<'_>) -> Result<(), ExnThrown> {
         // Step 1: Remove this from the list of registered performance observer objects of
         //         relevant global object.
         super::unregister_observer(scope, self);
         // Step 2: Set this's observer buffer to empty.
         // Step 3: Set this's options list to empty.
-        let mut data = self.data_mut();
-        data.buffer.clear();
-        data.entry_types.clear();
+        let entry_types = {
+            let mut data = self.data_mut();
+            data.buffer.clear();
+            data.observer_type = ObserverType::Undefined;
+            data.requires_dropped_entries = false;
+            std::mem::take(&mut data.entry_types)
+        };
+        for entry_type in entry_types {
+            super::observed(scope, entry_type, false);
+        }
+        Ok(())
     }
 
     /// <https://w3c.github.io/performance-timeline/#dom-performanceobserver-takerecords>
     #[method]
-    fn take_records<'r>(&self, scope: &'r Scope<'_>) -> Vec<PerformanceEntry<'r>> {
+    pub fn take_records<'r>(&self, scope: &'r Scope<'_>) -> Vec<PerformanceEntry<'r>> {
         // Step 1: Let entries be a copy of this's observer buffer.
         // Step 2: Set this's observer buffer to empty.
         let entries = self
@@ -312,7 +350,7 @@ pub struct PerformanceObserverEntryList {
 
 impl<'s> PerformanceObserverEntryList<'s> {
     /// A new list of `entries`, sorted by `startTime`.
-    fn from_entries(
+    pub fn from_entries(
         scope: &'s Scope<'_>,
         mut entries: Vec<PerformanceEntry<'_>>,
     ) -> Result<Self, ExnThrown> {
@@ -334,13 +372,13 @@ pub(crate) fn sort_by_start_time(entries: &mut [PerformanceEntry<'_>]) {
 impl PerformanceObserverEntryList {
     /// <https://w3c.github.io/performance-timeline/#dom-performanceobserverentrylist-getentries>
     #[method]
-    fn get_entries<'r>(&self, scope: &'r Scope<'_>) -> Vec<PerformanceEntry<'r>> {
+    pub fn get_entries<'r>(&self, scope: &'r Scope<'_>) -> Vec<PerformanceEntry<'r>> {
         self.filter(scope, None, None)
     }
 
     /// <https://w3c.github.io/performance-timeline/#dom-performanceobserverentrylist-getentriesbytype>
     #[method]
-    fn get_entries_by_type<'r>(
+    pub fn get_entries_by_type<'r>(
         &self,
         scope: &'r Scope<'_>,
         entry_type: String,
@@ -350,7 +388,7 @@ impl PerformanceObserverEntryList {
 
     /// <https://w3c.github.io/performance-timeline/#dom-performanceobserverentrylist-getentriesbyname>
     #[method]
-    fn get_entries_by_name<'r>(
+    pub fn get_entries_by_name<'r>(
         &self,
         scope: &'r Scope<'_>,
         name: String,
@@ -416,7 +454,8 @@ fn supported_entry_types_getter(
 ) -> Result<js::native::Value, ExnThrown> {
     let key = supported_entry_types_getter as *const () as usize;
     let array = js::class::get_or_init_shared_object(scope, key, |scope| {
-        let array = js::Array::with_contents(scope, super::SUPPORTED_ENTRY_TYPES)?;
+        let types = super::supported_entry_types();
+        let array = js::Array::with_contents(scope, types)?;
         array.freeze(scope)?;
         Ok(*array)
     })?;

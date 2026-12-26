@@ -17,6 +17,7 @@ use percent_encoding::AsciiSet;
 use platform::http::{Error, OutgoingBody, Request, Response};
 use url::Url;
 
+use crate::observe::Observation;
 use crate::request::{RequestMode, RequestRedirect};
 use crate::response::is_redirect_status;
 
@@ -75,7 +76,7 @@ fn apply_main_fetch_switch(
     match mode {
         // [inlined] Step 12, second arm: _request_'s `mode` is "`same-origin`" → return a
         //     `network error`.
-        RequestMode::SameOrigin | RequestMode::Navigate => Err(Error(format!(
+        RequestMode::SameOrigin | RequestMode::Navigate => Err(Error::new(format!(
             "cannot fetch {url} in \"same-origin\" mode: not same origin with the requester"
         ))),
         // [inlined] Step 12, third arm: _request_'s `mode` is "`no-cors`":
@@ -83,7 +84,7 @@ fn apply_main_fetch_switch(
             // [inlined] Step 12, third arm, 1: If _request_'s `redirect mode` is not
             //     "`follow`", then return a `network error`.
             if redirect_mode != RequestRedirect::Follow {
-                return Err(Error(format!(
+                return Err(Error::new(format!(
                     "cannot fetch {url} in \"no-cors\" mode with a \"{}\" redirect mode",
                     redirect_mode.as_str()
                 )));
@@ -111,25 +112,30 @@ fn apply_main_fetch_switch(
 }
 
 /// Send `request`, following redirects per `redirect_mode`. Returns the final
-/// response, the URL list (its last entry is the response URL; more than one
-/// entry means the response is redirected), and the response tainting the hops
-/// accumulated.
+/// response, and the response tainting the hops accumulated.
+///
+/// `url_list` holds the request's URL, and the URL of each followed redirect is
+/// appended to it. Its last entry is the URL of the response, or the URL that
+/// couldn't be fetched. More than one entry means the response is redirected.
+///
+/// If the `fetch` call is observed, `observation` gets each request before it is sent, and each
+/// redirect.
 pub(crate) async fn send_following_redirects(
     mut request: Request,
     redirect_mode: RequestRedirect,
     mode: RequestMode,
-    initial_url: Url,
+    url_list: &mut Vec<Url>,
     request_origin: Option<url::Origin>,
-) -> Result<(Response, Vec<Url>, ResponseTainting), Error> {
+    observation: Option<Observation>,
+) -> Result<(Response, ResponseTainting), Error> {
     let mut tainting = ResponseTainting::Basic;
     apply_main_fetch_switch(
-        &initial_url,
+        url_list.last().expect("url_list is never empty"),
         request_origin.as_ref(),
         mode,
         redirect_mode,
         &mut tainting,
     )?;
-    let mut url_list = vec![initial_url];
     loop {
         // Build this attempt's request, taking the body: a byte body is kept for replay on a
         // body-preserving redirect (its clone is a refcount bump, not a copy). A streamed or
@@ -142,12 +148,16 @@ pub(crate) async fn send_following_redirects(
             ),
             OutgoingBody::Consumed => (OutgoingBody::Consumed, false),
         };
-        let attempt = Request {
+        let mut attempt = Request {
             method: request.method.clone(),
             url: request.url.clone(),
             headers: request.headers.clone(),
             body: send_body,
+            refused_headers: request.refused_headers,
         };
+        if let Some(observation) = &observation {
+            observation.sending(&mut attempt).await?;
+        }
         // [`HTTP-network-or-cache fetch`](https://fetch.spec.whatwg.org/#concept-http-network-or-cache-fetch)
         // / [`HTTP-network fetch`](https://fetch.spec.whatwg.org/#concept-http-network-fetch),
         // collapsed into the platform transport (no HTTP cache and no connection pool of our own).
@@ -161,17 +171,20 @@ pub(crate) async fn send_following_redirects(
         // (inlined)
         // A non-redirect status is the final response.
         if !is_redirect_status(response.status) {
-            return Ok((response, url_list, tainting));
+            return Ok((response, tainting));
         }
         match redirect_mode {
             // [inlined] Step 6.3 "`manual`".2: Otherwise, set _response_ to an `opaque-redirect
             //     filtered response` whose `internal response` is _internalResponse_.
             // ("`manual`".1 applies only to "`navigate`" mode, which does not exist here.)
             // `response_from_platform` builds that filtered response, and drops this body.
-            RequestRedirect::Manual => return Ok((response, url_list, tainting)),
+            RequestRedirect::Manual => return Ok((response, tainting)),
             // [inlined] Step 6.3 "`error`".1: Set _response_ to a `network error`.
             RequestRedirect::Error => {
-                return Err(Error(
+                if let Some(observation) = &observation {
+                    observation.redirected(&response).await?;
+                }
+                return Err(Error::new(
                     "redirect encountered with redirect mode \"error\"".to_string(),
                 ));
             }
@@ -205,13 +218,16 @@ pub(crate) async fn send_following_redirects(
         drop(locations);
         // [inlined] Step 4: If _locationURL_ is null, then return _response_.
         let Some(location) = location else {
-            return Ok((response, url_list, tainting));
+            return Ok((response, tainting));
         };
+        if let Some(observation) = &observation {
+            observation.redirected(&response).await?;
+        }
         // [inlined] Step 5: If _locationURL_ is failure, then return a `network error`.
         // Failure is multiple `Location` headers ([inlined location URL] Step 2 above) or a
         // `Location` that does not parse (Step 3 below).
         if multiple_locations {
-            return Err(Error(
+            return Err(Error::new(
                 "multiple Location headers in redirect response".to_string(),
             ));
         }
@@ -220,7 +236,7 @@ pub(crate) async fn send_following_redirects(
         let current_url = url_list.last().expect("url_list is never empty");
         let mut location_url = current_url
             .join(&percent_encode_location_bytes(&location))
-            .map_err(|e| Error(format!("invalid redirect Location: {e}")))?;
+            .map_err(|e| Error::new(format!("invalid redirect Location: {e}")))?;
         // [inlined location URL] Step 4: If _location_ is a `URL` whose `fragment` is null, then
         //     set _location_'s `fragment` to _requestFragment_ (the current URL's fragment).
         // Observably inert in this runtime — `response.url` serializes with `exclude fragment` —
@@ -233,7 +249,7 @@ pub(crate) async fn send_following_redirects(
         // [inlined] Step 6: If _locationURL_'s `scheme` is not an `HTTP(S) scheme`, then return a
         //     `network error`.
         if !matches!(location_url.scheme(), "http" | "https") {
-            return Err(Error(format!(
+            return Err(Error::new(format!(
                 "redirect to non-HTTP(S) scheme \"{}:\"",
                 location_url.scheme()
             )));
@@ -243,7 +259,7 @@ pub(crate) async fn send_following_redirects(
         // [inlined] Step 8: Increase _request_'s `redirect count` by 1.
         // (The count is carried as the URL list's length past the initial entry.)
         if url_list.len() > MAX_REDIRECTS {
-            return Err(Error("too many redirects".to_string()));
+            return Err(Error::new("too many redirects".to_string()));
         }
 
         // [inlined] Step 9: If _request_'s `mode` is "`cors`", _locationURL_ `includes
@@ -258,7 +274,7 @@ pub(crate) async fn send_following_redirects(
         let includes_credentials =
             !location_url.username().is_empty() || location_url.password().is_some();
         if mode == RequestMode::Cors && includes_credentials {
-            return Err(Error(
+            return Err(Error::new(
                 "redirect Location must not include credentials".to_string(),
             ));
         }
@@ -267,7 +283,7 @@ pub(crate) async fn send_following_redirects(
         //     non-null, and _request_'s `body`'s `source` is null, then return a `network error`.
         let status = response.status;
         if status != 303 && body_is_stream {
-            return Err(Error(
+            return Err(Error::new(
                 "cannot follow redirect: the request body is a stream and cannot be replayed"
                     .to_string(),
             ));
@@ -335,6 +351,10 @@ pub(crate) async fn send_following_redirects(
         )?;
         // Drop the redirect response (and its body), closing that connection, then follow.
         drop(response);
+        if let Some(observation) = &observation {
+            let url = url_list.last().expect("url_list is never empty");
+            observation.follow(url, &request).await?;
+        }
     }
 }
 

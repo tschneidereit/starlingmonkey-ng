@@ -6,8 +6,8 @@
 //! should be aborted. It extends EventTarget so it can fire "abort" events.
 
 use core_runtime::{webidl_interface, webidl_methods};
-use js::conversion::FromJSVal;
-use js::error::ExnThrown;
+use js::conversion::{ConversionError, FromJSVal};
+use js::error::{throw_binding_error, BindingError, ExnThrown, MemberKind};
 use js::function::Callback;
 use js::gc::handle::Heap;
 use js::gc::scope::Scope;
@@ -18,7 +18,7 @@ use js::Object;
 use super::algorithms;
 use crate::dom_exception::DOMException;
 use crate::events::algorithms as event_algorithms;
-use crate::events::event_target::{EventTarget, EventTargetImpl};
+use crate::events::event_target::{EventTarget, EventTargetImpl, ListenerLimit};
 
 /// An algorithm registered to run when the signal is aborted.
 ///
@@ -81,7 +81,11 @@ pub struct AbortSignal {
 impl AbortSignal {
     fn new() -> Self {
         AbortSignalImpl {
-            parent: EventTargetImpl::default(),
+            // As in Node.js, a signal's listener limit starts at 0.
+            parent: EventTargetImpl {
+                listener_limit: ListenerLimit::new(0.0),
+                ..EventTargetImpl::default()
+            },
             abort_reason: Heap::default(),
             dependent: false,
             source_signals: Vec::new(),
@@ -149,7 +153,7 @@ impl AbortSignal {
             None => {
                 let err_val = DOMException::new(
                     scope,
-                    "signal is aborted without reason".into(),
+                    "This operation was aborted".into(),
                     "AbortError".into(),
                 )?;
                 signal.data_mut().abort_reason.set(err_val.as_value());
@@ -189,7 +193,19 @@ impl AbortSignal {
         // TODO: use a WebIDL sequence for this, after making that usable outside of unions.
         signals: HandleValue<'_>,
     ) -> Result<AbortSignal<'r>, ExnThrown> {
-        let signals = Vec::<AbortSignal>::from_jsval_throwing(scope, signals, ())?;
+        let signals = Vec::<AbortSignal>::from_jsval(scope, signals, ()).map_err(|e| match e {
+            ConversionError::ExnPending => ExnThrown,
+            ConversionError::Failure(message) => {
+                let site =
+                    js::class::member_site::<AbortSignalImpl>("any", MemberKind::StaticMethod);
+                let error = BindingError::InvalidArgument {
+                    index: 0,
+                    value: signals,
+                    message: &message,
+                };
+                throw_binding_error(scope, &site, error)
+            }
+        })?;
 
         // Step 1: Return the result of creating a dependent abort signal from signals using
         //         AbortSignal and the current realm.

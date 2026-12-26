@@ -23,7 +23,7 @@ pub const MAX_MODULUS_BITS: usize = 16384;
 pub const MIN_GENERATED_MODULUS_BITS: usize = 512;
 
 /// The integer with the big-endian `bytes`.
-fn integer(bytes: &[u8]) -> Option<BoxedUint> {
+pub(super) fn integer(bytes: &[u8]) -> Option<BoxedUint> {
     let bytes = strip_zeros(bytes);
     let bits = u32::try_from(bytes.len().max(1)).ok()?.checked_mul(8)?;
     BoxedUint::from_be_slice(bytes, bits).ok()
@@ -37,7 +37,7 @@ pub fn strip_zeros(bytes: &[u8]) -> &[u8] {
 
 /// The last `size` of the big-endian bytes of `integer`, which are padded with zeros at the start.
 /// `integer` must be less than 256^`size`.
-fn padded(integer: &BoxedUint, size: usize) -> Vec<u8> {
+pub(super) fn padded(integer: &BoxedUint, size: usize) -> Vec<u8> {
     let bytes = integer.to_be_bytes();
     let mut output = vec![0; size];
     let count = bytes.len().min(size);

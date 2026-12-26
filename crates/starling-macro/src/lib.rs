@@ -5,7 +5,7 @@
 //! Provides `#[jsclass]` and `#[jsmethods]` attribute macros that
 //! generate the boilerplate needed to expose Rust types as SpiderMonkey JS classes.
 
-use heck::ToLowerCamelCase;
+use heck::{ToLowerCamelCase, ToUpperCamelCase};
 use proc_macro::TokenStream;
 use quote::{format_ident, quote};
 use syn::parse::{Parse, ParseStream};
@@ -25,8 +25,8 @@ struct AttrOpts {
     /// Optional name override for the JS class or method. By default, a
     /// camel-case version of the Rust struct or method name is used.
     name: Option<String>,
-    /// `#[method(length = N)]`, `#[static_method(length = N)]` and `#[constructor(length = N)]` set
-    /// the `length` of the generated function.
+    /// `#[method(length = N)]`, `#[static_method(length = N)]`, `#[constructor(length = N)]` and
+    /// `#[function(length = N)]` set the `length` of the generated function.
     length: Option<usize>,
     /// Optional parent class for inheritance. `#[jsclass(extends = Parent)]`
     /// or `#[webidl_interface(extends = Parent)]` generates a JS class that
@@ -55,6 +55,42 @@ struct AttrOpts {
     /// Bare flag: `#[getter(unforgeable)]` marks a `[LegacyUnforgeable]`
     /// accessor — installed per-instance as an own property, not on the prototype.
     unforgeable: bool,
+    /// `#[jsmodule(default = "Name")]` makes the module's named export `Name` its `default`
+    /// export too, with every named export set as a property on it.
+    default: Option<String>,
+    /// Bare flag: `#[jsmodule(default_namespace)]` gives the module a `default` export holding
+    /// every named export as a property.
+    default_namespace: bool,
+    /// `#[jsmodule(default_namespace, self_export = "name")]`, or with `default = "..."`, adds a
+    /// named export `name` holding the `default` object, which is also a property of it.
+    self_export: Option<String>,
+    /// `#[jsmodule(default = "...", mirror = "a, b")]` adds named exports `a` and `b`, initialized
+    /// from the `default` export's properties of the same names.
+    mirror: Option<String>,
+    /// Bare flag: `#[jsmodule(node_args)]` and `#[jsnamespace(node_args)]` make every argument of
+    /// the functions optional, as Node.js functions treat a missing argument as `undefined`.
+    /// Without it, a missing required argument throws a `TypeError`, as for WebIDL operations.
+    node_args: bool,
+    /// `#[jsclass(proto_parent = "path::to::fn_class")]` chains the class's prototype and
+    /// constructor to those of a `#[jsfunction_class]`, whose module path it names.
+    proto_parent: Option<syn::Path>,
+    /// `#[jsclass(invalid_this = "path::to::fn")]` makes a method or accessor called on a `this`
+    /// that isn't an instance throw by calling `fn(scope, class_name) -> ExnThrown`.
+    invalid_this: Option<syn::Path>,
+    /// `#[jsclass(templates = "A, B")]` makes `ClassDef::property_count` the number of keys of
+    /// the `PropertyTemplate`s `A` and `B`.
+    templates: Vec<syn::Path>,
+}
+
+/// The comma-separated paths of `PropertyTemplate`s in a `templates = "..."` option.
+fn parse_template_paths(list: &LitStr) -> syn::Result<Vec<syn::Path>> {
+    list.parse_with(syn::punctuated::Punctuated::<syn::Path, Token![,]>::parse_terminated)
+        .map(|paths| paths.into_iter().collect())
+}
+
+/// The total number of keys of the `PropertyTemplate`s `templates`.
+fn template_property_count(templates: &[syn::Path]) -> proc_macro2::TokenStream {
+    quote! { 0usize #(+ #templates.len())* }
 }
 
 impl Parse for AttrOpts {
@@ -66,6 +102,8 @@ impl Parse for AttrOpts {
             let flag = match key.to_string().as_str() {
                 "hidden" => Some(&mut opts.hidden),
                 "unforgeable" => Some(&mut opts.unforgeable),
+                "default_namespace" => Some(&mut opts.default_namespace),
+                "node_args" => Some(&mut opts.node_args),
                 _ => None,
             };
             if let Some(flag) = flag {
@@ -79,6 +117,14 @@ impl Parse for AttrOpts {
                     "extends" => opts.extends = Some(input.parse()?),
                     "js_proto" => opts.js_proto = Some(input.parse::<LitStr>()?.value()),
                     "to_string_tag" => opts.to_string_tag = Some(input.parse::<LitStr>()?.value()),
+                    "default" => opts.default = Some(input.parse::<LitStr>()?.value()),
+                    "self_export" => opts.self_export = Some(input.parse::<LitStr>()?.value()),
+                    "mirror" => opts.mirror = Some(input.parse::<LitStr>()?.value()),
+                    "proto_parent" => opts.proto_parent = Some(input.parse::<LitStr>()?.parse()?),
+                    "invalid_this" => opts.invalid_this = Some(input.parse::<LitStr>()?.parse()?),
+                    "templates" => {
+                        opts.templates = parse_template_paths(&input.parse::<LitStr>()?)?
+                    }
                     _ => return Err(syn::Error::new(key.span(), "unknown option")),
                 }
             }
@@ -86,11 +132,28 @@ impl Parse for AttrOpts {
                 let _: Token![,] = input.parse()?;
             }
         }
-        // Validate: js_proto and extends are mutually exclusive
-        if opts.js_proto.is_some() && opts.extends.is_some() {
+        if opts.self_export.is_some() && !opts.default_namespace && opts.default.is_none() {
             return Err(syn::Error::new(
                 proc_macro2::Span::call_site(),
-                "`js_proto` and `extends` are mutually exclusive",
+                "`self_export` requires `default_namespace` or `default`",
+            ));
+        }
+        if opts.default.is_some() && opts.default_namespace {
+            return Err(syn::Error::new(
+                proc_macro2::Span::call_site(),
+                "`default` and `default_namespace` are mutually exclusive",
+            ));
+        }
+        // Validate: js_proto, extends and proto_parent are mutually exclusive
+        let parents = [
+            opts.js_proto.is_some(),
+            opts.extends.is_some(),
+            opts.proto_parent.is_some(),
+        ];
+        if parents.into_iter().filter(|set| *set).count() > 1 {
+            return Err(syn::Error::new(
+                proc_macro2::Span::call_site(),
+                "`js_proto`, `extends` and `proto_parent` are mutually exclusive",
             ));
         }
         Ok(opts)
@@ -120,7 +183,11 @@ fn parse_marker_opts(attr: &syn::Attribute, allowed: &[&str]) -> syn::Result<Att
 impl AttrOpts {
     /// Reject every option set on this attribute that isn't in `allowed`.
     fn reject_all_but(&self, allowed: &[&str], span: impl quote::ToTokens) -> syn::Result<()> {
-        let set: [(bool, &str); 7] = [
+        let set: [(bool, &str); 15] = [
+            (self.default.is_some(), "default"),
+            (self.mirror.is_some(), "mirror"),
+            (self.self_export.is_some(), "self_export"),
+            (self.default_namespace, "default_namespace"),
             (self.name.is_some(), "name"),
             (self.length.is_some(), "length"),
             (self.extends.is_some(), "extends"),
@@ -128,6 +195,10 @@ impl AttrOpts {
             (self.to_string_tag.is_some(), "to_string_tag"),
             (self.hidden, "hidden"),
             (self.unforgeable, "unforgeable"),
+            (self.node_args, "node_args"),
+            (self.proto_parent.is_some(), "proto_parent"),
+            (self.invalid_this.is_some(), "invalid_this"),
+            (!self.templates.is_empty(), "templates"),
         ];
         for (present, key) in set {
             if present && !allowed.contains(&key) {
@@ -164,6 +235,9 @@ impl AttrOpts {
 /// //   MyClassImpl { data: String }    — the data struct (ClassDef)
 /// //   MyClass<'s>                     — stack newtype (Stack<FooImpl> wrapper)
 /// ```
+///
+/// `templates = "A, B"` gives new instances fixed slots for the keys of the
+/// `js::object::PropertyTemplate`s `A` and `B`.
 #[proc_macro_attribute]
 pub fn jsclass(attr: TokenStream, item: TokenStream) -> TokenStream {
     process_class_def(attr, item, ClassConfig::JSCLASS)
@@ -207,9 +281,6 @@ struct ClassConfig {
     /// The property flags of methods and accessors. JS builtins' methods and accessors aren't
     /// enumerable, but WebIDL interfaces' are, so we have to use different flags for them.
     method_flags: u16,
-    /// The message of the `TypeError` a call of the constructor without `new` throws, if it
-    /// differs from `ClassDef::CALL_WITHOUT_NEW_ERROR`'s default.
-    call_without_new_error: Option<&'static str>,
     /// The attribute this configures, for use in error messages.
     attribute: &'static str,
 }
@@ -221,8 +292,6 @@ impl ClassConfig {
         auto_to_string_tag: false,
         constants_on_prototype: false,
         method_flags: 0,
-        // SpiderMonkey's `JSMSG_CANT_CALL_CLASS_CONSTRUCTOR`.
-        call_without_new_error: Some("class constructors must be invoked with 'new'"),
         attribute: "jsclass",
     };
 
@@ -232,7 +301,6 @@ impl ClassConfig {
         auto_to_string_tag: true,
         constants_on_prototype: true,
         method_flags: 1, // js::class_spec::JSPROP_ENUMERATE
-        call_without_new_error: None,
         attribute: "webidl_interface",
     };
 }
@@ -316,6 +384,23 @@ fn process_class_def(attr: TokenStream, item: TokenStream, config: ClassConfig) 
                         ::js::class::register_class::<#inner_parent_name>(scope, scope.global());
                     }
                 }
+            }
+        }
+    } else if let Some(ref fn_class) = opts.proto_parent {
+        quote! {
+            const INHERITS_INTERFACE: bool = true;
+
+            // Returns a raw prototype pointer that the caller passes straight
+            // to SpiderMonkey. It is never held across an allocation.
+            #[cfg_attr(crown, allow(crown::unrooted_must_root))]
+            fn parent_prototype(scope: &::js::gc::scope::Scope<'_>) -> *mut ::js::native::JSObject {
+                #fn_class::prototype_object(scope)
+                    .map(|proto| unsafe { proto.as_raw() })
+                    .unwrap_or(::std::ptr::null_mut())
+            }
+
+            fn ensure_parent_registered(scope: &::js::gc::scope::Scope<'_>) {
+                #fn_class::register(scope).expect("registering a class succeeds outside of OOM");
             }
         }
     } else if let Some(ref proto_name) = opts.js_proto {
@@ -465,17 +550,40 @@ fn process_class_def(attr: TokenStream, item: TokenStream, config: ClassConfig) 
 
     let cast_error_lit = cstr_literal(&format!("Value is not an instance of {}", struct_name));
     let not_type_error_lit = cstr_literal(&format!("'this' is not of type {}", js_name));
-    let no_new_error = match config.call_without_new_error {
-        Some(message) => {
-            let message = cstr_literal(message);
-            quote! { const CALL_WITHOUT_NEW_ERROR: &'static ::core::ffi::CStr = #message; }
-        }
-        None => quote! {},
+    let no_new_error = if config.attribute == "jsclass" {
+        let message = cstr_literal(&format!(
+            "Class constructor {js_name} cannot be invoked without 'new'"
+        ));
+        quote! { const CALL_WITHOUT_NEW_ERROR: &'static ::core::ffi::CStr = #message; }
+    } else {
+        quote! {}
     };
     let prototype_call_error_lit = cstr_literal(&format!(
         "\"{}\" getter/method called on prototype or uninitialized object",
         js_name
     ));
+    let throw_invalid_this = match &opts.invalid_this {
+        Some(path) => quote! {
+            fn throw_invalid_this(
+                scope: &::js::gc::scope::Scope<'_>,
+                _site: &::js::error::BindingSite,
+                _message: &'static ::core::ffi::CStr,
+            ) -> ::js::error::ExnThrown {
+                #path(scope, #js_name)
+            }
+        },
+        None => quote! {},
+    };
+    let property_count = if opts.templates.is_empty() {
+        quote! {}
+    } else {
+        let count = template_property_count(&opts.templates);
+        quote! {
+            fn property_count() -> usize {
+                #count
+            }
+        }
+    };
 
     let output = quote! {
         #[doc(hidden)]
@@ -533,6 +641,8 @@ fn process_class_def(attr: TokenStream, item: TokenStream, config: ClassConfig) 
             const NOT_TYPE_ERROR: &'static ::core::ffi::CStr = #not_type_error_lit;
             const PROTOTYPE_CALL_ERROR: &'static ::core::ffi::CStr = #prototype_call_error_lit;
             #no_new_error
+            #throw_invalid_this
+            #property_count
 
             fn class() -> &'static ::js::class_spec::JSClass {
                 &#class_static
@@ -636,6 +746,14 @@ fn process_class_def(attr: TokenStream, item: TokenStream, config: ClassConfig) 
 
             fn js_handle(self) -> ::js::native::GCHandle<'s, *mut ::js::native::JSObject> {
                 self.0.handle()
+            }
+        }
+
+        impl<'s> ::js::class::InstanceState<'s> for #struct_name<'s> {
+            type Class = #inner_name;
+
+            fn of_instance(instance: ::js::Object<'s>) -> ::std::option::Option<Self> {
+                instance.cast::<#struct_name<'s>>().ok()
             }
         }
 
@@ -943,10 +1061,12 @@ struct MethodInfo {
     inputs: Inputs,
     /// Number of required arguments: the explicit `length = N` override when
     /// given, otherwise the count of non-`Option` (and non-`RestArgs`) params.
-    /// This is both the JS-visible `.length` and the threshold at and beyond
-    /// which `any`-typed (`HandleValue`/`Value`) params are extracted as
-    /// optional (missing → `undefined`) rather than throwing.
+    /// This is the JS-visible `.length`.
     nargs: u32,
+    /// The threshold at and beyond which `any`-typed (`HandleValue`/`Value`)
+    /// params are extracted as optional (missing → `undefined`) rather than
+    /// throwing: `nargs`, or 0 with `#[jsmethods(node_args)]`.
+    required: u32,
     /// How the return value should be handled
     return_style: ReturnStyle,
     /// Whether the method takes &self
@@ -1025,8 +1145,12 @@ pub fn webidl_methods(attr: TokenStream, item: TokenStream) -> TokenStream {
     process_methods(attr, item, ClassConfig::WEBIDL_INTERFACE)
 }
 
-fn process_methods(_attr: TokenStream, item: TokenStream, config: ClassConfig) -> TokenStream {
+fn process_methods(attr: TokenStream, item: TokenStream, config: ClassConfig) -> TokenStream {
+    let opts = parse_macro_input!(attr as AttrOpts);
     let mut input = parse_macro_input!(item as ItemImpl);
+    if let Err(e) = opts.reject_all_but(&["node_args"], &input.self_ty) {
+        return e.to_compile_error().into();
+    }
 
     let self_ty = &input.self_ty;
 
@@ -1242,13 +1366,16 @@ fn process_methods(_attr: TokenStream, item: TokenStream, config: ClassConfig) -
                 break;
             }
 
-            let info = parse_method_info(
+            let mut info = parse_method_info(
                 fn_item.clone(),
                 kind,
                 custom_rename,
                 custom_nargs,
                 &type_name,
             );
+            if opts.node_args {
+                info.required = 0;
+            }
 
             methods.push(info);
         }
@@ -1469,7 +1596,11 @@ fn process_methods(_attr: TokenStream, item: TokenStream, config: ClassConfig) -
             quote!(scope),
             quote!(_args),
             quote! {
-                Err(::js::error::throw_type_error(scope, c"Illegal constructor"))
+                Err(::js::error::throw_binding_error(
+                    scope,
+                    &::js::class::constructor_site::<#inner_name>(),
+                    ::js::error::BindingError::IllegalConstructor,
+                ))
             },
         )
     };
@@ -1565,11 +1696,12 @@ fn process_methods(_attr: TokenStream, item: TokenStream, config: ClassConfig) -
             quote!(args),
             true,
             quote!(scope),
-            info.nargs,
+            info.required,
         );
         let rest_setup = gen_rest_setup(&info.inputs, &quote!(args), true, &quote!(scope));
         let args = info.inputs.forwarded_args(quote!(scope), quote!(args));
         let call = quote! { #type_name::#setup_fn_name(&__typed, #(#args),*) };
+        let site = binding_site(class_interface(&inner_name), "constructor", "Constructor");
         quote! {
             #[allow(clippy::not_unsafe_ptr_arg_deref)]
             impl ::js::class::__PostInitRegistrar<#inner_name> for ::js::class::__PostInitReg<#inner_name> {
@@ -1579,6 +1711,7 @@ fn process_methods(_attr: TokenStream, item: TokenStream, config: ClassConfig) -
                     obj: ::js::Object<'_>,
                     args: &::js::native::CallArgs,
                 ) -> ::std::result::Result<(), ::js::error::ExnThrown> {
+                    #site
                     let __typed = obj.cast::<#type_name>().unwrap();
                     #(#arg_extractions)*
                     #rest_setup
@@ -1602,6 +1735,14 @@ fn process_methods(_attr: TokenStream, item: TokenStream, config: ClassConfig) -
             } else {
                 unsafe { ::js::class::register_class::<#inner_name>(scope, global); }
             }
+        }
+
+        /// This class's constructor in the current realm, or a `TypeError` if the class isn't
+        /// registered in it.
+        pub fn class_constructor<'scope>(
+            scope: &'scope ::js::gc::scope::Scope<'_>,
+        ) -> ::std::result::Result<::js::Object<'scope>, ::js::error::ExnThrown> {
+            ::js::class::class_constructor::<#inner_name>(scope)
         }
     };
 
@@ -1830,11 +1971,13 @@ fn parse_method_info(
         MethodKind::Constructor | MethodKind::Destructor => {}
     }
 
+    let nargs = custom_nargs.map_or(required_args, |n| n as u32);
     MethodInfo {
         kind,
         fn_item,
         inputs,
-        nargs: custom_nargs.map_or(required_args, |n| n as u32),
+        nargs,
+        required: nargs,
         return_style,
         has_self: receiver_mutable == Some(false),
         has_mut_self: receiver_mutable == Some(true),
@@ -2005,7 +2148,15 @@ fn gen_rest_setup(
                     Ok(__v) => __rest_vec.push(__v),
                     Err(e) => {
                         if let ::js::conversion::ConversionError::Failure(reason) = e {
-                            ::js::error::throw_type_error(#scope_expr, &*reason);
+                            ::js::error::throw_binding_error(
+                                #scope_expr,
+                                &__SITE,
+                                ::js::error::BindingError::InvalidArgument {
+                                    index: __i,
+                                    value: __handle,
+                                    message: &*reason,
+                                },
+                            );
                         }
                         #fail
                     },
@@ -2275,18 +2426,6 @@ fn required_arg_count(params: &[(Ident, Type)]) -> u32 {
     params.iter().filter(|(_, ty)| !is_option_type(ty)).count() as u32
 }
 
-/// Detect the WebIDL `any` type, represented in signatures as `Value` or
-/// `HandleValue`. For `any`, `null` is an ordinary value (distinct from a
-/// missing argument), unlike object/dictionary types where `null` means absent.
-fn is_any_value_type(ty: &Type) -> bool {
-    if let Type::Path(tp) = ty {
-        if let Some(seg) = tp.path.segments.last() {
-            return seg.ident == "Value" || seg.ident == "HandleValue";
-        }
-    }
-    false
-}
-
 /// Check whether a type is a none-optional `Heap<T>`.
 fn is_bare_heap_type(ty: &Type) -> bool {
     // Only match single-segment `Heap<T>` (our js::gc::handle::Heap),
@@ -2444,20 +2583,45 @@ fn cstr_literal(s: &str) -> proc_macro2::Literal {
     proc_macro2::Literal::c_string(&cstr)
 }
 
+/// The `__SITE` constant that the binding code of a member passes to the argument extractors and
+/// brand checks: a `::js::error::BindingSite` with the class name `interface` (an expression),
+/// the member name `member` and the `::js::error::MemberKind` variant `kind`. Every block that
+/// uses [`gen_arg_extractions`], [`gen_rest_setup`] or a `get_this*` call starts with one.
+fn binding_site(
+    interface: proc_macro2::TokenStream,
+    member: &str,
+    kind: &str,
+) -> proc_macro2::TokenStream {
+    let kind = format_ident!("{kind}");
+    quote! {
+        #[allow(dead_code)]
+        const __SITE: ::js::error::BindingSite = ::js::error::BindingSite {
+            interface: #interface,
+            member: #member,
+            kind: ::js::error::MemberKind::#kind,
+        };
+    }
+}
+
+/// The interface expression of [`binding_site`] for the class whose private data is `type_name`.
+fn class_interface(type_name: &Ident) -> proc_macro2::TokenStream {
+    quote! { <#type_name as ::js::class::ClassDef>::NAME }
+}
+
 /// Generate argument extraction code for a list of typed parameters.
 ///
 /// When `use_question_mark` is true, extraction errors propagate via `?`;
 /// otherwise they `return false` (for use inside JSNative wrappers).
 ///
-/// `required` is the method's argument count (its JS `.length`). An `any`-typed
-/// parameter (`HandleValue`/`Value`) at or beyond that index is extracted as
-/// optional: a missing argument becomes `undefined` instead of throwing "Not
-/// enough arguments". This lets `#[method(length = N)]` make trailing `any`
+/// `required` is the number of leading parameters a call must pass: the method's argument count
+/// (its JS `.length`) for WebIDL members, and 0 for Node.js functions. A parameter at or beyond
+/// that index is extracted as optional: a missing argument converts as `undefined` instead of
+/// throwing "Not enough arguments". This lets `#[method(length = N)]` make trailing `any`
 /// params optional without wrapping them in `Option<…>`, matching how WebIDL
 /// `optional any` defaults to `undefined`.
 ///
-/// A call without one of the leading parameters that must be passed throws "Not enough arguments"
-/// before any argument is converted, as WebIDL's overload resolution checks the number of
+/// A call without one of the leading parameters that must be passed throws the missing argument's
+/// error before any argument is converted, as WebIDL's overload resolution checks the number of
 /// arguments first.
 fn gen_arg_extractions(
     params: &[(Ident, Type)],
@@ -2466,9 +2630,8 @@ fn gen_arg_extractions(
     scope_expr: proc_macro2::TokenStream,
     required: u32,
 ) -> Vec<proc_macro2::TokenStream> {
-    let must_pass = |(i, (_, ty)): &(usize, &(Ident, Type))| {
-        !is_option_type(ty) && (!is_any_value_type(ty) || (*i as u32) < required)
-    };
+    let must_pass =
+        |(i, (_, ty)): &(usize, &(Ident, Type))| !is_option_type(ty) && (*i as u32) < required;
     let leading = params.iter().enumerate().take_while(must_pass).count() as u32;
     let arity_check = (leading > 0).then(|| {
         let fail = if use_question_mark {
@@ -2478,78 +2641,75 @@ fn gen_arg_extractions(
         };
         quote! {
             if (#args_expr).argc_ < #leading {
-                let __e = ::js::error::throw_type_error(#scope_expr, c"Not enough arguments");
+                let __argc = (#args_expr).argc_;
+                let __e = ::js::error::throw_binding_error(
+                    #scope_expr,
+                    &__SITE,
+                    ::js::error::BindingError::MissingArgument { index: __argc, given: __argc },
+                );
                 #fail
             }
         }
     });
-    let extractions: Vec<_> = params
-        .iter()
-        .enumerate()
-        .map(|(i, (name, ty))| {
-            let idx = i as u32;
+    let extractions = params.iter().enumerate().map(|(i, (name, ty))| {
+        let idx = i as u32;
 
-            let optional = is_option_type(ty);
-            let inner =
-                optional.then(|| extract_option_inner_type(ty).expect("Option<T> has an inner type"));
-            let declared = inner.unwrap_or(ty);
-            let borrow = BorrowedParam::of(declared);
-            let convert_ty = borrow.as_ref().map_or(declared, |b| &b.convert_ty);
-            let hidden = format_ident!("__arg_owned_{}", idx);
-            let value = if borrow.is_some() { &hidden } else { name };
-            let annotation = borrow.as_ref().map(|b| b.annotation(optional));
-            let rebind = borrow.as_ref().map(|b| b.rebind(name, value, optional));
+        let optional = is_option_type(ty);
+        let inner =
+            optional.then(|| extract_option_inner_type(ty).expect("Option<T> has an inner type"));
+        let declared = inner.unwrap_or(ty);
+        let borrow = BorrowedParam::of(declared);
+        let convert_ty = borrow.as_ref().map_or(declared, |b| &b.convert_ty);
+        let hidden = format_ident!("__arg_owned_{}", idx);
+        let value = if borrow.is_some() { &hidden } else { name };
+        let annotation = borrow.as_ref().map(|b| b.annotation(optional));
+        let rebind = borrow.as_ref().map(|b| b.rebind(name, value, optional));
 
-            if optional {
-                let inner_extract = gen_typed_arg_getter(convert_ty, &scope_expr, &args_expr, idx);
-                let fail = if use_question_mark {
-                    quote! { return Err(::js::error::ExnThrown); }
-                } else {
-                    quote! { return false; }
-                };
-
-                // Per WebIDL, only a missing argument or `undefined` maps to `None` for an
-                // `optional` argument without a default; `null` is a present value and is converted
-                // through the normal path. For primitives that means e.g. `null` → "null" / `0`, for a
-                // dictionary the conversion itself treats `null` as an empty dictionary, and for
-                // a union or sequence (e.g. `HeadersInit`) converting `null` throws.
-                return quote! {
-                    let __val = #args_expr.get(#idx);
-                    let #value #annotation = if __val.is_undefined() {
-                        None
-                    } else {
-                        match #inner_extract {
-                            Ok(__v) => Some(__v),
-                            Err(::js::error::ExnThrown) => { #fail }
-                        }
-                    };
-                    #rebind
-                };
-            }
-
-            let extract = if is_any_value_type(convert_ty) && idx >= required {
-                // An `any` param past the required count: a missing argument is
-                // `undefined`, an ordinary `any` value, so don't throw.
-                quote! { unsafe { ::js::class::get_arg_or_undefined(#scope_expr, #args_expr, #idx) } }
+        if optional {
+            let inner_extract =
+                gen_typed_arg_getter(convert_ty, &scope_expr, &args_expr, idx, true);
+            let fail = if use_question_mark {
+                quote! { return Err(::js::error::ExnThrown); }
             } else {
-                gen_typed_arg_getter(convert_ty, &scope_expr, &args_expr, idx)
+                quote! { return false; }
             };
-            if use_question_mark {
-                quote! {
-                    let #value #annotation = #extract?;
-                    #rebind
-                }
-            } else {
-                quote! {
-                    let #value #annotation = match #extract {
-                        Ok(v) => v,
-                        Err(::js::error::ExnThrown) => return false,
-                    };
-                    #rebind
-                }
+
+            // Per WebIDL, only a missing argument or `undefined` maps to `None` for an
+            // `optional` argument without a default; `null` is a present value and is converted
+            // through the normal path. For primitives that means e.g. `null` → "null" / `0`, for a
+            // dictionary the conversion itself treats `null` as an empty dictionary, and for
+            // a union or sequence (e.g. `HeadersInit`) converting `null` throws.
+            return quote! {
+                let __val = #args_expr.get(#idx);
+                let #value #annotation = if __val.is_undefined() {
+                    None
+                } else {
+                    match #inner_extract {
+                        Ok(__v) => Some(__v),
+                        Err(::js::error::ExnThrown) => { #fail }
+                    }
+                };
+                #rebind
+            };
+        }
+
+        let extract =
+            gen_typed_arg_getter(convert_ty, &scope_expr, &args_expr, idx, idx < required);
+        if use_question_mark {
+            quote! {
+                let #value #annotation = #extract?;
+                #rebind
             }
-        })
-        .collect();
+        } else {
+            quote! {
+                let #value #annotation = match #extract {
+                    Ok(v) => v,
+                    Err(::js::error::ExnThrown) => return false,
+                };
+                #rebind
+            }
+        }
+    });
     arity_check.into_iter().chain(extractions).collect()
 }
 
@@ -2587,35 +2747,39 @@ impl<'a> InputConversion<'a> {
 }
 
 /// Build the `get_*` extraction expression for a single typed argument, one per
-/// [`InputConversion`]; each yields a `Result<T, ExnThrown>`. The `any`-optional
-/// case (a trailing `any` param past the required count) is handled by the
-/// caller, since it depends on the arg index.
+/// [`InputConversion`]. Each yields a `Result<T, ExnThrown>`. A missing argument
+/// throws "Not enough arguments" if `required` is set, and converts as
+/// `undefined` otherwise.
 fn gen_typed_arg_getter(
     ty: &Type,
     scope_expr: &proc_macro2::TokenStream,
     args_expr: &proc_macro2::TokenStream,
     idx: u32,
+    required: bool,
 ) -> proc_macro2::TokenStream {
     match InputConversion::of(ty) {
         InputConversion::CheckedPromise(value_ty) => {
             let check = promise_value_check(value_ty);
             quote! {
-                unsafe { ::js::class::get_checked_promise_arg(#scope_expr, #args_expr, #idx, #check) }
+                unsafe { ::js::class::get_checked_promise_arg(#scope_expr, &__SITE, #args_expr, #idx, #required, #check) }
             }
         }
         InputConversion::UncheckedPromise => quote! {
-            unsafe { ::js::class::get_unchecked_promise_arg(#scope_expr, #args_expr, #idx) }
+            unsafe { ::js::class::get_unchecked_promise_arg(#scope_expr, &__SITE, #args_expr, #idx, #required) }
         },
         InputConversion::Integer => quote! {
-            unsafe { ::js::class::get_int_arg(#scope_expr, #args_expr, #idx,
+            unsafe { ::js::class::get_int_arg(#scope_expr, &__SITE, #args_expr, #idx, #required,
                 ::js::conversion::ConversionBehavior::Default) }
         },
         InputConversion::IntegerContainer => quote! {
-            unsafe { ::js::class::get_arg_with_config::<#ty>(#scope_expr, #args_expr, #idx,
-                ::js::conversion::ConversionBehavior::Default) }
+            unsafe { ::js::class::get_arg_with_config::<#ty>(#scope_expr, &__SITE, #args_expr, #idx,
+                #required, ::js::conversion::ConversionBehavior::Default) }
         },
+        InputConversion::Plain if required => {
+            quote! { unsafe { ::js::class::get_arg(#scope_expr, &__SITE, #args_expr, #idx) } }
+        }
         InputConversion::Plain => {
-            quote! { unsafe { ::js::class::get_arg(#scope_expr, #args_expr, #idx) } }
+            quote! { unsafe { ::js::class::get_arg_or_undefined(#scope_expr, &__SITE, #args_expr, #idx) } }
         }
     }
 }
@@ -2730,7 +2894,7 @@ fn gen_constructor_body(info: &MethodInfo, type_name: &Ident) -> proc_macro2::To
         quote!(args),
         true,
         quote!(scope),
-        info.nargs,
+        info.required,
     );
     let rest_setup = gen_rest_setup(&info.inputs, &quote!(args), true, &quote!(scope));
     let args = info.inputs.forwarded_args(quote!(scope), quote!(args));
@@ -2752,7 +2916,9 @@ fn gen_constructor_body(info: &MethodInfo, type_name: &Ident) -> proc_macro2::To
         _ => quote! { Ok(#call) },
     };
 
+    let site = binding_site(class_interface(type_name), "constructor", "Constructor");
     quote! {
+        #site
         #(#arg_extractions)*
         #rest_setup
         #wrapped
@@ -2776,13 +2942,17 @@ fn gen_constructor_body(info: &MethodInfo, type_name: &Ident) -> proc_macro2::To
 /// - `inputs` are the parameters to convert, including the variadic tail.
 /// - `instance_type` is the class to mint for `InstanceValue`; `None` for free
 ///   functions, which `classify_return_style` never classifies as `InstanceValue`.
+/// - `required` is the number of leading `any` parameters whose absence throws
+///   "Not enough arguments". A missing `any` argument past them is `undefined`.
+/// - `site` is the [`binding_site`] constant of the callable.
 #[allow(clippy::too_many_arguments)]
 fn emit_native_fn(
     native_name: &Ident,
     name_str: &str,
+    site: &proc_macro2::TokenStream,
     return_style: &ReturnStyle,
     inputs: &Inputs,
-    nargs: u32,
+    required: u32,
     call: &proc_macro2::TokenStream,
     this_extraction: &proc_macro2::TokenStream,
     this_in_closure: &proc_macro2::TokenStream,
@@ -2800,7 +2970,7 @@ fn emit_native_fn(
     let arg_extractions = if is_result_promise {
         Vec::new()
     } else {
-        gen_arg_extractions(params, quote!(&__args), false, quote!(&scope), nargs)
+        gen_arg_extractions(params, quote!(&__args), false, quote!(&scope), required)
     };
     let rest_setup = if is_result_promise {
         quote! {}
@@ -2857,7 +3027,7 @@ fn emit_native_fn(
             // ("Operations") for a promise-returning operation. All three use the
             // `?`-propagating variant; `#call` returns the `Result`.
             let extractions =
-                gen_arg_extractions(params, quote!(&__args), true, quote!(&scope), nargs);
+                gen_arg_extractions(params, quote!(&__args), true, quote!(&scope), required);
             let rest_setup = gen_rest(true);
             quote! {
                 let __result = (|| -> ::core::result::Result<_, ::js::error::ExnThrown> {
@@ -2931,6 +3101,7 @@ fn emit_native_fn(
             argc: u32,
             vp: *mut ::js::native::Value,
         ) -> bool {
+            #site
             let scope = unsafe { ::js::gc::scope::RootScope::from_current_realm(raw_cx) };
             let __args = ::js::native::CallArgs::from_vp(vp, argc);
             #this_extraction
@@ -2996,14 +3167,19 @@ fn gen_method_native(
         quote! {}
     };
     let this_getter_expr = if on_newtype && has_this {
-        quote! { ::js::class::get_this::<#struct_name<'_>>(&scope, &__args) }
+        quote! { ::js::class::get_this::<#struct_name<'_>>(&scope, &__SITE, &__args) }
     } else if info.has_self {
-        quote! { ::js::class::get_this_data::<#type_name>(&scope, &__args) }
+        quote! { ::js::class::get_this_data::<#type_name>(&scope, &__SITE, &__args) }
     } else if info.has_mut_self {
-        quote! { ::js::class::get_this_data_mut::<#type_name>(&scope, &__args) }
+        quote! { ::js::class::get_this_data_mut::<#type_name>(&scope, &__SITE, &__args) }
     } else {
         quote! {}
     };
+    let site = binding_site(
+        class_interface(type_name),
+        js_name,
+        if has_this { "Method" } else { "StaticMethod" },
+    );
     let is_result_promise = matches!(info.return_style, ReturnStyle::ResultPromise);
     let this_extraction = if !has_this || is_result_promise {
         quote! {}
@@ -3034,9 +3210,10 @@ fn gen_method_native(
     let native_fn = emit_native_fn(
         &native_name,
         &name_str,
+        &site,
         &info.return_style,
         &info.inputs,
-        info.nargs,
+        info.required,
         &call,
         &this_extraction,
         &this_in_closure,
@@ -3067,7 +3244,7 @@ fn gen_accessor_native(
     info: &MethodInfo,
     type_name: &Ident,
     struct_name: &Ident,
-    _js_name: &str,
+    js_name: &str,
     is_getter: bool,
     on_newtype: bool,
 ) -> proc_macro2::TokenStream {
@@ -3102,12 +3279,17 @@ fn gen_accessor_native(
         quote! { return ::js::exception::check_fn_return(&scope, false, #name_str); }
     };
     let this_getter_expr = if on_newtype {
-        quote! { ::js::class::get_this::<#struct_name<'_>>(&scope, &__args) }
+        quote! { ::js::class::get_this::<#struct_name<'_>>(&scope, &__SITE, &__args) }
     } else if is_getter {
-        quote! { ::js::class::get_this_data::<#type_name>(&scope, &__args) }
+        quote! { ::js::class::get_this_data::<#type_name>(&scope, &__SITE, &__args) }
     } else {
-        quote! { ::js::class::get_this_data_mut::<#type_name>(&scope, &__args) }
+        quote! { ::js::class::get_this_data_mut::<#type_name>(&scope, &__SITE, &__args) }
     };
+    let site = binding_site(
+        class_interface(type_name),
+        js_name,
+        if is_getter { "Getter" } else { "Setter" },
+    );
     // Getters take `&self`; setters take `&mut self`.
     let self_mut = if is_getter {
         quote! {}
@@ -3185,7 +3367,7 @@ fn gen_accessor_native(
             quote!(&__args),
             false,
             quote!(&scope),
-            info.nargs,
+            info.required,
         );
 
         match &info.return_style {
@@ -3244,6 +3426,7 @@ fn gen_accessor_native(
             argc: u32,
             vp: *mut ::js::native::Value,
         ) -> bool {
+            #site
             let scope = unsafe { ::js::gc::scope::RootScope::from_current_realm(raw_cx) };
             let __args = ::js::native::CallArgs::from_vp(vp, argc);
             #this_extraction
@@ -3713,6 +3896,7 @@ fn parse_free_fn_export(fn_item: &syn::ItemFn) -> ModuleFnExport {
         js_name: unraw(&fn_item.sig.ident).to_lower_camel_case(),
         inputs,
         return_style,
+        length: None,
     }
 }
 
@@ -3728,6 +3912,36 @@ fn parse_const_export(const_item: &syn::ItemConst) -> ModuleConstExport {
         const_name: const_name.clone(),
         js_name,
         is_ref_type,
+    }
+}
+
+/// Remove a `#[function(name = "...", length = N)]` attribute from `fn_item`, and return the
+/// options it sets. `name` replaces the function's camelCased JS name, and `length` replaces the
+/// count of required parameters as its `.length`.
+fn take_function_attr(fn_item: &mut syn::ItemFn) -> syn::Result<AttrOpts> {
+    let mut opts = None;
+    let mut error = None;
+    fn_item.attrs.retain(|attr| {
+        if !attr.path().is_ident("function") {
+            return true;
+        }
+        if opts.is_some() {
+            error.get_or_insert(syn::Error::new_spanned(
+                attr,
+                "a function takes at most one `#[function(...)]` attribute",
+            ));
+        }
+        match parse_marker_opts(attr, &["name", "length"]) {
+            Ok(parsed) => opts = Some(parsed),
+            Err(e) => {
+                error.get_or_insert(e);
+            }
+        }
+        false
+    });
+    match error {
+        Some(error) => Err(error),
+        None => Ok(opts.unwrap_or_default()),
     }
 }
 
@@ -3790,8 +4004,14 @@ fn collect_mod_exports(
             syn::Item::Fn(fn_item) if matches!(fn_item.vis, syn::Visibility::Public(_)) => {
                 let mut fn_item = fn_item.clone();
                 let fn_name = fn_item.sig.ident.clone();
+                let opts = take_function_attr(&mut fn_item)?;
                 rewrite_rest_args_in_sig(&mut fn_item.sig, &fn_name)?;
-                out.fns.push(parse_free_fn_export(&fn_item));
+                let mut export = parse_free_fn_export(&fn_item);
+                if let Some(js_name) = opts.name {
+                    export.js_name = js_name;
+                }
+                export.length = opts.length.map(|length| length as u32);
+                out.fns.push(export);
                 out.items.push(quote! { #fn_item });
             }
             syn::Item::Const(const_item)
@@ -3809,23 +4029,26 @@ fn collect_mod_exports(
 /// Generate the JSNative trampoline for a free function exported by a module,
 /// the global object, or a namespace. `call_path` is the path to the user's
 /// function's containing module (e.g. `super::my_mod`).
+/// `required` is as for [`emit_native_fn`].
 fn gen_free_fn_native(
     exp: &ModuleFnExport,
     native_name: &Ident,
     call_path: &proc_macro2::TokenStream,
-    nargs: u32,
+    required: u32,
 ) -> proc_macro2::TokenStream {
     let fn_name = &exp.fn_name;
     let name_str = fn_name.to_string();
     let args = exp.inputs.forwarded_args(quote!(&scope), quote!(&__args));
     let call = quote! { #call_path::#fn_name(#(#args),*) };
 
+    let site = binding_site(quote! { "" }, &exp.js_name, "Function");
     emit_native_fn(
         native_name,
         &name_str,
+        &site,
         &exp.return_style,
         &exp.inputs,
-        nargs,
+        required,
         &call,
         // Free functions don't have a receiver, so `this` extraction is empty
         &quote! {},
@@ -3841,12 +4064,19 @@ fn gen_free_fn_native(
 /// Attribute macro that transforms a `mod` block into a native ES module.
 ///
 /// Public functions become callable JS exports renamed to camelCase while
-/// remaining callable from Rust under their original name.
+/// remaining callable from Rust under their original name. Their `.length` is
+/// the count of parameters that aren't `Option<T>`. `#[function(name = "...",
+/// length = N)]` on a function sets its JS name, its `.length`, or both instead.
 /// Public `const` items become value exports without camelCasing:
 /// `PI` is exported as `PI`, not `pi`.
 ///
+/// `pub use SomeClass;` exports a `#[jsclass]` class's constructor under the class's Rust name,
+/// without installing the class on the global object.
+///
 /// The import specifier is the `mod` name camelCased, unless overridden with
-/// `#[jsmodule(name = "...")]`.
+/// `#[jsmodule(name = "...")]`. `#[jsmodule(default_namespace)]` adds a `default` export holding
+/// every named export, and `#[jsmodule(default = "Name")]` makes the named export `Name` the
+/// `default` export, with every named export set as a property on it.
 ///
 /// # Usage
 ///
@@ -3873,6 +4103,19 @@ fn gen_free_fn_native(
 pub fn jsmodule(attr: TokenStream, item: TokenStream) -> TokenStream {
     let opts = parse_macro_input!(attr as AttrOpts);
     let input = parse_macro_input!(item as syn::ItemMod);
+    if let Err(e) = opts.reject_all_but(
+        &[
+            "name",
+            "default",
+            "default_namespace",
+            "self_export",
+            "mirror",
+            "node_args",
+        ],
+        &input.ident,
+    ) {
+        return e.to_compile_error().into();
+    }
 
     let mod_name = &input.ident;
     let mod_vis = &input.vis;
@@ -3883,9 +4126,9 @@ pub fn jsmodule(attr: TokenStream, item: TokenStream) -> TokenStream {
     let ModExports {
         fns: fn_exports,
         consts: const_exports,
+        class_reexports,
         items: original_items,
-        ..
-    } = match collect_mod_exports(&input, "#[jsmodule]", false) {
+    } = match collect_mod_exports(&input, "#[jsmodule]", true) {
         Ok(exports) => exports,
         Err(e) => return e.to_compile_error().into(),
     };
@@ -3898,19 +4141,20 @@ pub fn jsmodule(attr: TokenStream, item: TokenStream) -> TokenStream {
         let native_name = format_ident!("__native_module_{}", unraw(&exp.fn_name));
         let js_name = &exp.js_name;
         let nargs = required_arg_count(&exp.inputs.params);
+        let length = exp.length.unwrap_or(nargs);
 
         native_fns.push(gen_free_fn_native(
             exp,
             &native_name,
             &quote!(super::#mod_name),
-            nargs,
+            if opts.node_args { 0 } else { nargs },
         ));
 
         declaration_entries.push(quote! {
             ::core_runtime::module::ModuleExport::Function {
                 js_name: #js_name,
                 native: Some(#native_name),
-                nargs: #nargs,
+                nargs: #length,
             }
         });
     }
@@ -3925,8 +4169,31 @@ pub fn jsmodule(attr: TokenStream, item: TokenStream) -> TokenStream {
         });
     }
 
+    // Classes named by `pub use` are value exports holding their constructors.
+    for class_name in &class_reexports {
+        let js_name = unraw(class_name);
+        declaration_entries.push(quote! {
+            ::core_runtime::module::ModuleExport::Value {
+                js_name: #js_name,
+            }
+        });
+    }
+
     // Generate the evaluate function that sets constant values
     let mut value_setters: Vec<proc_macro2::TokenStream> = Vec::new();
+    for class_name in &class_reexports {
+        let js_name = unraw(class_name);
+        value_setters.push(quote! {
+            let Ok(__ctor) = ::js::class::IntoConstructor::into_constructor(
+                #class_name::class_constructor(scope),
+            ) else {
+                return false;
+            };
+            if !::core_runtime::module::set_module_export(scope, env, #js_name, &__ctor) {
+                return false;
+            }
+        });
+    }
     for exp in &const_exports {
         let js_name = &exp.js_name;
         let value_expr = exp.value_ref(quote!(super::#mod_name::));
@@ -3940,6 +4207,26 @@ pub fn jsmodule(attr: TokenStream, item: TokenStream) -> TokenStream {
     }
 
     let js_module_name_str = &js_module_name;
+    let mirrored: Vec<String> = opts
+        .mirror
+        .iter()
+        .flat_map(|names| names.split(','))
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty())
+        .collect();
+    let self_export = match &opts.self_export {
+        Some(name) => quote! { Some(#name) },
+        None => quote! { None },
+    };
+    let default_export = match (&opts.default, opts.default_namespace) {
+        (Some(name), _) => quote! {
+            ::core_runtime::module::DefaultExport::Export { name: #name, self_export: #self_export }
+        },
+        (None, true) => {
+            quote! { ::core_runtime::module::DefaultExport::Namespace { self_export: #self_export } }
+        }
+        (None, false) => quote! { ::core_runtime::module::DefaultExport::None },
+    };
 
     let output = quote! {
         #mod_vis mod #mod_name {
@@ -3952,6 +4239,8 @@ pub fn jsmodule(attr: TokenStream, item: TokenStream) -> TokenStream {
 
             impl ::core_runtime::module::NativeModule for js_module {
                 const NAME: &'static str = #js_module_name_str;
+                const DEFAULT_EXPORT: ::core_runtime::module::DefaultExport = #default_export;
+                const MIRRORED_EXPORTS: &'static [&'static str] = &[#(#mirrored),*];
 
                 fn declarations() -> Vec<::core_runtime::module::ModuleExport> {
                     vec![
@@ -3987,12 +4276,718 @@ struct ModuleFnExport {
     js_name: String,
     inputs: Inputs,
     return_style: ReturnStyle,
+    /// The JS-visible `.length` from `#[function(length = N)]`, which replaces the count of
+    /// required arguments.
+    length: Option<u32>,
 }
 
 struct ModuleConstExport {
     const_name: Ident,
     js_name: String,
     is_ref_type: bool,
+}
+
+impl ModuleConstExport {
+    /// A reference to the constant, which `prefix` qualifies: the constant itself for a
+    /// reference-typed constant such as a `&str`, and a borrow of it otherwise.
+    fn value_ref(&self, prefix: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
+        let const_name = &self.const_name;
+        if self.is_ref_type {
+            quote! { #prefix #const_name }
+        } else {
+            quote! { &#prefix #const_name }
+        }
+    }
+}
+
+// ============================================================================
+// #[jsfunction_class] attribute macro
+// ============================================================================
+
+/// Options of `#[jsfunction_class]`.
+#[derive(Default)]
+struct FunctionClassOpts {
+    /// The JS name of the constructor. Defaults to the `mod` name in UpperCamelCase.
+    name: Option<String>,
+    /// The path of the parent class's `#[jsfunction_class]` module.
+    extends: Option<syn::Path>,
+    /// Whether the methods are non-enumerable, as those of a JS `class` are.
+    class_syntax: bool,
+    /// Whether a call without `new` whose `this` isn't an instance returns a new instance.
+    self_construct: bool,
+    /// The [`js::class::InstanceState`] of the class's instances.
+    state: Option<syn::Path>,
+    /// The function `fn(&Scope, &str) -> ExnThrown` that throws the error for a `this` without
+    /// state.
+    invalid_this: Option<syn::Path>,
+    /// The `PropertyTemplate`s whose keys instances get when they are created.
+    templates: Vec<syn::Path>,
+}
+
+impl Parse for FunctionClassOpts {
+    fn parse(input: ParseStream) -> syn::Result<Self> {
+        let mut opts = Self::default();
+        while !input.is_empty() {
+            let key: Ident = input.parse()?;
+            if key == "class_syntax" || key == "self_construct" {
+                if key == "class_syntax" {
+                    opts.class_syntax = true;
+                } else {
+                    opts.self_construct = true;
+                }
+                if !input.is_empty() {
+                    let _: Token![,] = input.parse()?;
+                }
+                continue;
+            }
+            input.parse::<Token![=]>()?;
+            match key.to_string().as_str() {
+                "name" => opts.name = Some(input.parse::<LitStr>()?.value()),
+                "extends" => opts.extends = Some(input.parse::<LitStr>()?.parse()?),
+                "state" => opts.state = Some(input.parse::<LitStr>()?.parse()?),
+                "invalid_this" => opts.invalid_this = Some(input.parse::<LitStr>()?.parse()?),
+                "templates" => opts.templates = parse_template_paths(&input.parse::<LitStr>()?)?,
+                _ => return Err(syn::Error::new(key.span(), "unknown option")),
+            }
+            if !input.is_empty() {
+                let _: Token![,] = input.parse()?;
+            }
+        }
+        if opts.class_syntax && opts.self_construct {
+            return Err(syn::Error::new(
+                proc_macro2::Span::call_site(),
+                "`class_syntax` and `self_construct` are mutually exclusive",
+            ));
+        }
+        if opts.invalid_this.is_some() && opts.state.is_none() {
+            return Err(syn::Error::new(
+                proc_macro2::Span::call_site(),
+                "`invalid_this` requires `state`",
+            ));
+        }
+        Ok(opts)
+    }
+}
+
+/// What a function in a `#[jsfunction_class]` module becomes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FunctionClassMember {
+    Constructor,
+    Method,
+    StaticMethod,
+    Setup,
+}
+
+/// Remove the marker attribute that classifies a `#[jsfunction_class]` function, and return what
+/// it marks and the JS name its `name = "..."` option gives, if any. A function without a marker
+/// is a method, and `#[method(name = "...")]` names one.
+fn take_function_class_marker(
+    fn_item: &mut syn::ItemFn,
+) -> syn::Result<(FunctionClassMember, Option<String>, Option<usize>)> {
+    let mut member = FunctionClassMember::Method;
+    let mut name = None;
+    let mut length = None;
+    let mut error = None;
+    fn_item.attrs.retain(|attr| {
+        let marker = if attr.path().is_ident("constructor") {
+            FunctionClassMember::Constructor
+        } else if attr.path().is_ident("static_method") {
+            FunctionClassMember::StaticMethod
+        } else if attr.path().is_ident("method") {
+            FunctionClassMember::Method
+        } else if attr.path().is_ident("setup") {
+            FunctionClassMember::Setup
+        } else {
+            return true;
+        };
+        member = marker;
+        match parse_marker_opts(attr, &["name", "length"]) {
+            Ok(opts) => {
+                name = opts.name;
+                length = opts.length;
+            }
+            Err(e) => error = Some(e),
+        }
+        false
+    });
+    match error {
+        Some(error) => Err(error),
+        None => Ok((member, name, length)),
+    }
+}
+
+/// Attribute macro that turns a `mod` block into a constructor function whose prototype methods
+/// work on any object, the shape of Node.js classes that ES5-style code calls without `new` and
+/// subclasses with `util.inherits`.
+///
+/// Any object can be an instance: one created by `new`, one a subclass constructor passed to the
+/// constructor as `this`, or one the prototype's methods were copied onto.
+///
+/// With the `state = "Type"` option, the instances hold Rust state of the
+/// [`js::class::InstanceState`] `Type`, usually a `#[jsclass(hidden)]` that the global registers:
+///
+/// - `new` and `super()` create instances of `Type::Class`, whose private data holds all of the
+///   instance's state. Their prototype is that of `new.target`.
+/// - A call without `new` whose `this` holds no state, as in `C.call(this)` from an ES5-style
+///   subclass constructor, creates a handle: an instance of `Type::Class` that `this` holds in a
+///   property under the private name symbol [`js::class::STATE_HANDLE_KEY`], which JavaScript
+///   can't read, list, copy or delete. It replaces a handle of another class. For a `Proxy`, its
+///   innermost target holds the handle, as [`js::class::set_state_handle`] defines it.
+/// - The state's data starts out as its default, which the `#[constructor]` function fills in.
+/// - The generated `try_state_of(scope, this) -> Result<Option<Type>, ExnThrown>` returns the
+///   state of `this` as [`js::class::find_instance_state`] finds it: the private data of `this`,
+///   of its handle, of a `Proxy`'s target, or of an object on its prototype chain, without running
+///   JavaScript. `state_of(scope, this)` throws
+///   for a `this` without state, with the `invalid_this = "path"` function if the class names one,
+///   and a `TypeError` otherwise.
+///
+/// A class that `extends` a class with state either has a `state` whose class extends the
+/// parent's, or creates its instances and handles as the parent does.
+///
+/// - The `#[constructor]` function initializes `this`, its first parameter after an optional
+///   `scope: &Scope`, and returns `Result<(), E>` with `E: ThrowException`. `new C(...)` calls it
+///   with a new object whose prototype is `new.target.prototype`, and returns that object.
+///   `C.call(obj, ...)` calls it with `obj` and returns `undefined`. A constructor without a
+///   `this` parameter is a factory instead: `C(...)` and `new C(...)` both return its result.
+/// - Every other public function is a prototype method, named in camelCase unless
+///   `#[method(name = "...")]` names it. A parameter named `this` of type `Object` receives the
+///   receiver, which must be an object.
+/// - `#[static_method]` functions are methods of the constructor. `#[static_method(name = "...")]`
+///   names one. Without `class_syntax`, they can be called with `new`, which returns their result.
+/// - The constructor's and each method's `.length` is the count of its parameters that aren't
+///   `Option<T>`, or `N` with `length = N` in its `#[constructor]`, `#[method]` or
+///   `#[static_method]` attribute.
+/// - A `#[setup]` function `fn(scope, constructor: Object, prototype: Object) -> Result<(),
+///   ExnThrown>` runs once after the constructor and prototype are created, for members the other
+///   forms don't cover.
+///
+/// The macro generates `pub fn register(scope) -> Result<Object, ExnThrown>`, which creates the
+/// constructor in the current realm unless it exists, and returns it. A global registers its
+/// classes when it is set up. The generated `pub fn class_constructor(scope)` returns the
+/// constructor, and throws a `TypeError` if the class isn't registered. It also generates
+/// `pub fn prototype_object(scope)`, `pub fn is_instance(scope, value)` and
+/// `pub fn new_instance(scope)`, which creates an instance as `new` does before the constructor
+/// initializes it. They use the prototype the constructor had when it was created. A `prototype`
+/// assigned to the constructor later is not used.
+/// `extends = "path::to::parent_module"` chains the constructor and prototype to those of another
+/// `#[jsfunction_class]`.
+///
+/// Methods and static methods are enumerable, as properties assigned to a function and its
+/// prototype are. With the `class_syntax` option, they are non-enumerable, as a JS `class`'s are,
+/// and a call without `new` throws a `TypeError`.
+/// With the `self_construct` option, a call without `new` whose `this` isn't an instance of the
+/// class initializes and returns a new instance, as Node.js's
+/// `if (!(this instanceof C)) return new C(...)` does.
+/// With `templates = "A, B"`, the instances `new_instance` creates get fixed slots for the keys of
+/// the `js::object::PropertyTemplate`s `A` and `B`, and so do those `new` creates if they are
+/// plain objects.
+///
+/// ```rust,ignore
+/// #[jsfunction_class(name = "Counter")]
+/// pub mod counter {
+///     #[constructor]
+///     pub fn init(scope: &Scope<'_>, this: Object<'_>) -> Result<(), ExnThrown> {
+///         this.set_property(scope, c"count", 0)
+///     }
+///
+///     pub fn increment(scope: &Scope<'_>, this: Object<'_>) -> Result<(), ExnThrown> { ... }
+/// }
+/// ```
+#[proc_macro_attribute]
+pub fn jsfunction_class(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let opts = parse_macro_input!(attr as FunctionClassOpts);
+    let input = parse_macro_input!(item as syn::ItemMod);
+    match gen_function_class(opts, input) {
+        Ok(tokens) => tokens.into(),
+        Err(e) => e.to_compile_error().into(),
+    }
+}
+
+fn gen_function_class(
+    opts: FunctionClassOpts,
+    input: syn::ItemMod,
+) -> syn::Result<proc_macro2::TokenStream> {
+    let mod_name = &input.ident;
+    let mod_vis = &input.vis;
+    let self_construct = opts.self_construct;
+    let class_syntax = opts.class_syntax;
+    let property_count = template_property_count(&opts.templates);
+    let member_attrs = if opts.class_syntax {
+        quote! { 0 }
+    } else {
+        quote! { ::js::class_spec::JSPROP_ENUMERATE as u32 }
+    };
+    // The functions that Node.js assigns to a constructor can be called with `new`, which some
+    // packages do. The methods of a `class` can't.
+    let static_attrs = if opts.class_syntax {
+        quote! { 0 }
+    } else {
+        quote! { ::js::class_spec::JSPROP_ENUMERATE as u32 | ::js::native::JSFUN_CONSTRUCTOR }
+    };
+    let js_name = opts
+        .name
+        .unwrap_or_else(|| mod_name.to_string().to_upper_camel_case());
+    let no_new_message = cstr_literal(&format!(
+        "Class constructor {js_name} cannot be invoked without 'new'"
+    ));
+    let not_registered_message =
+        cstr_literal(&format!("{js_name} is not registered on this global"));
+    let Some((_, items)) = &input.content else {
+        return Err(syn::Error::new_spanned(
+            &input,
+            "#[jsfunction_class] requires an inline mod block",
+        ));
+    };
+
+    let mut out_items = Vec::new();
+    let mut natives = Vec::new();
+    let mut native_constants = Vec::new();
+    let mut methods = Vec::new();
+    let mut statics = Vec::new();
+    let mut constructor = None;
+    let mut setup = None;
+    for item in items {
+        let syn::Item::Fn(fn_item) = item else {
+            out_items.push(quote! { #item });
+            continue;
+        };
+        if !matches!(fn_item.vis, syn::Visibility::Public(_)) {
+            out_items.push(quote! { #item });
+            continue;
+        }
+        let mut fn_item = fn_item.clone();
+        let (member, js_name_override, length_override) = take_function_class_marker(&mut fn_item)?;
+        let fn_name = fn_item.sig.ident.clone();
+        if member == FunctionClassMember::Setup {
+            setup = Some(fn_name);
+            out_items.push(quote! { #fn_item });
+            continue;
+        }
+        rewrite_rest_args_in_sig(&mut fn_item.sig, &fn_name)?;
+        let mut export = parse_free_fn_export(&fn_item);
+        if let Some(name) = js_name_override {
+            export.js_name = name;
+        }
+        let has_this = export
+            .inputs
+            .params
+            .first()
+            .is_some_and(|(name, _)| name == "this");
+        if has_this {
+            export.inputs.params.remove(0);
+        }
+        out_items.push(quote! { #fn_item });
+
+        let mut call_args: Vec<_> = Vec::new();
+        if export.inputs.has_cx || export.inputs.is_raw {
+            call_args.push(quote!(&scope));
+        }
+        if export.inputs.is_raw {
+            call_args.push(quote!(&__args));
+        }
+        if has_this {
+            call_args.push(quote!(this));
+        }
+        call_args.extend(export.inputs.params.iter().map(|(name, _)| quote!(#name)));
+        if let Some((rest_name, _)) = &export.inputs.rest {
+            call_args.push(quote!(#rest_name));
+        }
+        let call = quote! { super::#mod_name::#fn_name(#(#call_args),*) };
+        let nargs =
+            length_override.map_or_else(|| required_arg_count(&export.inputs.params), |n| n as u32);
+        let native_name = format_ident!("__native_fnclass_{}", unraw(&fn_name));
+
+        if member == FunctionClassMember::Constructor && !has_this {
+            // A factory: both a call and a construction return what the function returns.
+            natives.push(emit_native_fn(
+                &native_name,
+                &fn_name.to_string(),
+                &binding_site(quote! { #js_name }, "constructor", "Constructor"),
+                &export.return_style,
+                &export.inputs,
+                0,
+                &call,
+                &quote! {},
+                &quote! {},
+                None,
+            ));
+            constructor = Some((native_name, nargs));
+            continue;
+        }
+        if member == FunctionClassMember::Constructor {
+            let arg_extractions = gen_arg_extractions(
+                &export.inputs.params,
+                quote!(&__args),
+                false,
+                quote!(&scope),
+                0,
+            );
+            let rest_setup =
+                gen_rest_setup(&export.inputs, &quote!(__args), false, &quote!(&scope));
+            let site = binding_site(quote! { #js_name }, "constructor", "Constructor");
+            natives.push(quote! {
+                #[allow(non_snake_case)]
+                unsafe extern "C" fn #native_name(
+                    raw_cx: *mut ::js::native::RawJSContext,
+                    argc: u32,
+                    vp: *mut ::js::native::Value,
+                ) -> bool {
+                    #site
+                    let scope = unsafe { ::js::gc::scope::RootScope::from_current_realm(raw_cx) };
+                    let __args = ::js::native::CallArgs::from_vp(vp, argc);
+                    let mut __constructing = __args.is_constructing();
+                    if #class_syntax && !__constructing {
+                        ::js::error::throw_type_error(&scope, #no_new_message);
+                        return false;
+                    }
+                    let this = if __constructing {
+                        match __new_for_constructor(&scope, &__args, #property_count) {
+                            Ok(__o) => __o,
+                            Err(_) => return false,
+                        }
+                    } else if #self_construct && !match is_instance(&scope, scope.root_value(__args.thisv().get())) {
+                        Ok(__instance) => __instance,
+                        Err(_) => return false,
+                    } {
+                        __constructing = true;
+                        match new_instance(&scope) {
+                            Ok(__o) => __o,
+                            Err(_) => return false,
+                        }
+                    } else {
+                        let __this = match ::js::Object::from_raw_value(&scope, __args.thisv().get()) {
+                            Ok(__o) => __o,
+                            Err(_) => {
+                                ::js::error::throw_type_error(
+                                    &scope,
+                                    c"Class constructor called on a value that isn't an object",
+                                );
+                                return false;
+                            }
+                        };
+                        if __ensure_state(&scope, __this).is_err() {
+                            return false;
+                        }
+                        __this
+                    };
+                    #(#arg_extractions)*
+                    #rest_setup
+                    if let Err(__e) = #call {
+                        ::js::error::ThrowException::throw(__e, &scope);
+                        return false;
+                    }
+                    if __constructing {
+                        __args.rval().set(unsafe { ::js::value::from_object(this.as_raw()) });
+                    } else {
+                        __args.rval().set(::js::value::undefined());
+                    }
+                    true
+                }
+            });
+            constructor = Some((native_name, nargs));
+            continue;
+        }
+
+        let this_extraction = if has_this {
+            let message = cstr_literal(&format!(
+                "{js_name}.prototype.{} called on a value that isn't an object",
+                export.js_name
+            ));
+            quote! {
+                let this = match ::js::Object::from_raw_value(&scope, __args.thisv().get()) {
+                    Ok(__o) => __o,
+                    Err(_) => {
+                        ::js::error::throw_type_error(&scope, #message);
+                        return false;
+                    }
+                };
+            }
+        } else {
+            quote! {}
+        };
+        let kind = if member == FunctionClassMember::StaticMethod {
+            "StaticMethod"
+        } else {
+            "Method"
+        };
+        natives.push(emit_native_fn(
+            &native_name,
+            &fn_name.to_string(),
+            &binding_site(quote! { #js_name }, &export.js_name, kind),
+            &export.return_style,
+            &export.inputs,
+            0,
+            &call,
+            &this_extraction,
+            &quote! {},
+            None,
+        ));
+        let js_member = cstr_literal(&export.js_name);
+        native_constants.push(quote! {
+            pub(crate) const #fn_name: unsafe extern "C" fn(
+                *mut ::js::native::RawJSContext,
+                u32,
+                *mut ::js::native::Value,
+            ) -> bool = super::#native_name;
+        });
+        let entry = quote! { (#js_member, #native_name as unsafe extern "C" fn(*mut ::js::native::RawJSContext, u32, *mut ::js::native::Value) -> bool, #nargs) };
+        if member == FunctionClassMember::StaticMethod {
+            statics.push(entry);
+        } else {
+            methods.push(entry);
+        }
+    }
+
+    let Some((ctor_native, ctor_nargs)) = constructor else {
+        return Err(syn::Error::new_spanned(
+            &input,
+            "#[jsfunction_class] requires a #[constructor] function",
+        ));
+    };
+    let js_name_cstr = cstr_literal(&js_name);
+    let (parent_setup, proto_parent) = match &opts.extends {
+        Some(parent) => (
+            quote! {
+                let __parent = #parent::register(scope)?;
+                let __parent_proto = ::js::Object::from_value(
+                    scope,
+                    __parent.get_property(scope, c"prototype")?,
+                ).map_err(|__e| __e.throw(scope))?;
+                __ctor.set_prototype(scope, __parent.handle())?;
+            },
+            quote! { __proto.set_prototype(scope, __parent_proto.handle())?; },
+        ),
+        None => (quote! {}, quote! {}),
+    };
+    let setup_call = match &setup {
+        Some(setup) => quote! { super::#mod_name::#setup(scope, __ctor, __proto)?; },
+        None => quote! {},
+    };
+    let (new_for_constructor, new_with_proto, ensure_state) = match (&opts.state, &opts.extends) {
+        (Some(state), _) => (
+            quote! {
+                let __state = ::js::class::create_instance_for_constructor::<
+                    <#state<'s> as ::js::class::InstanceState<'s>>::Class,
+                >(scope, args, ::std::default::Default::default(), property_count)?;
+                Ok(__state.as_object())
+            },
+            quote! {
+                let __state = ::js::class::create_instance_with_proto::<
+                    <#state<'s> as ::js::class::InstanceState<'s>>::Class,
+                >(scope, proto, property_count, |_| ::std::default::Default::default())?;
+                Ok(__state.as_object())
+            },
+            quote! {
+                if ::js::class::find_instance_state::<#state<'_>>(scope, this, false)?.is_some() {
+                    return Ok(());
+                }
+                let __handle = ::js::class::create_instance_with::<
+                    <#state<'_> as ::js::class::InstanceState<'_>>::Class,
+                >(scope, |_| ::std::default::Default::default())?;
+                ::js::class::set_state_handle(scope, this, __handle.as_object())
+            },
+        ),
+        (None, Some(parent)) => (
+            quote! { #parent::__new_for_constructor(scope, args, property_count) },
+            quote! { #parent::__new_with_proto(scope, proto, property_count) },
+            quote! { #parent::__ensure_state(scope, this) },
+        ),
+        (None, None) => (
+            quote! { ::js::Object::new_plain_for_constructor(scope, args, property_count) },
+            quote! {
+                if property_count == 0 {
+                    ::js::Object::new_plain_with_proto(scope, proto.handle())
+                } else {
+                    ::js::Object::new_with_property_capacity(scope, None, Some(proto), property_count)
+                }
+            },
+            quote! { Ok(()) },
+        ),
+    };
+    let invalid_this = match &opts.invalid_this {
+        Some(path) => quote! { #path(scope, #js_name) },
+        None => {
+            let message = cstr_literal(&format!("Value of \"this\" must be of type {js_name}"));
+            quote! { ::js::error::throw_type_error(scope, #message) }
+        }
+    };
+    let state_items = match &opts.state {
+        Some(state) => quote! {
+            /// The Rust state of `this`, as `js::class::find_instance_state` finds it, including
+            /// through the prototype chain.
+            #[allow(dead_code)]
+            pub fn try_state_of<'s>(
+                scope: &'s ::js::gc::scope::Scope<'_>,
+                this: ::js::Object<'s>,
+            ) -> ::std::result::Result<::std::option::Option<#state<'s>>, ::js::error::ExnThrown> {
+                ::js::class::find_instance_state(scope, this, true)
+            }
+
+            /// The Rust state of `this`, as `try_state_of` finds it, or an exception for a `this`
+            /// without state.
+            #[allow(dead_code)]
+            pub fn state_of<'s>(
+                scope: &'s ::js::gc::scope::Scope<'_>,
+                this: ::js::Object<'s>,
+            ) -> ::std::result::Result<#state<'s>, ::js::error::ExnThrown> {
+                try_state_of(scope, this)?.ok_or_else(|| #invalid_this)
+            }
+        },
+        None => quote! {},
+    };
+
+    Ok(quote! {
+        #mod_vis mod #mod_name {
+            #(#out_items)*
+
+            #(#natives)*
+
+            /// The native function of each method, under the name of its Rust function, for
+            /// `js::Function::replaced_method`.
+            #[allow(dead_code, non_upper_case_globals)]
+            pub(crate) mod natives {
+                #(#native_constants)*
+            }
+
+            /// Marker keying this class's constructor in the realm's class registry.
+            #[doc(hidden)]
+            pub struct __FunctionClassMarker;
+
+            /// Marker keying this class's prototype in the realm's class registry.
+            #[doc(hidden)]
+            pub struct __PrototypeMarker;
+
+            #state_items
+
+            /// A new instance for the constructor call `args`, whose prototype is `new.target`'s.
+            /// A plain object gets fixed slots for `property_count` properties.
+            #[doc(hidden)]
+            pub fn __new_for_constructor<'s>(
+                scope: &'s ::js::gc::scope::Scope<'_>,
+                args: &::js::native::CallArgs,
+                property_count: usize,
+            ) -> ::std::result::Result<::js::Object<'s>, ::js::error::ExnThrown> {
+                #new_for_constructor
+            }
+
+            /// A new instance whose prototype is `proto`, with fixed slots for `property_count`
+            /// properties.
+            #[doc(hidden)]
+            pub fn __new_with_proto<'s>(
+                scope: &'s ::js::gc::scope::Scope<'_>,
+                proto: ::js::Object<'s>,
+                property_count: usize,
+            ) -> ::std::result::Result<::js::Object<'s>, ::js::error::ExnThrown> {
+                #new_with_proto
+            }
+
+            /// Give `this`, which the constructor initializes without having created it, a handle
+            /// that holds its state, unless it holds state already.
+            #[doc(hidden)]
+            #[allow(unused_variables)]
+            pub fn __ensure_state(
+                scope: &::js::gc::scope::Scope<'_>,
+                this: ::js::Object<'_>,
+            ) -> ::std::result::Result<(), ::js::error::ExnThrown> {
+                #ensure_state
+            }
+
+            /// The class's prototype in the current realm, or a `TypeError` if the class isn't
+            /// registered in it.
+            #[allow(dead_code)]
+            pub fn prototype_object<'s>(
+                scope: &'s ::js::gc::scope::Scope<'_>,
+            ) -> ::std::result::Result<::js::Object<'s>, ::js::error::ExnThrown> {
+                ::js::class::realm_object::<__PrototypeMarker>(scope)
+                    .ok_or_else(|| __not_registered(scope))
+            }
+
+            /// Throw the `TypeError` for a class that isn't registered in the current realm.
+            #[cold]
+            fn __not_registered(scope: &::js::gc::scope::Scope<'_>) -> ::js::error::ExnThrown {
+                ::js::error::throw_type_error(scope, #not_registered_message)
+            }
+
+            /// Whether `value` is an object whose prototype chain contains the class's prototype.
+            /// Throws an `InternalError` if the chain passes too many proxies, as a cycle does.
+            #[allow(dead_code)]
+            pub fn is_instance(
+                scope: &::js::gc::scope::Scope<'_>,
+                value: ::js::prelude::HandleValue<'_>,
+            ) -> ::std::result::Result<bool, ::js::error::ExnThrown> {
+                let ::std::result::Result::Ok(__object) = ::js::Object::from_raw_value(scope, *value) else {
+                    return Ok(false);
+                };
+                let __prototype = prototype_object(scope)?;
+                let mut __proxy_steps = 0;
+                let mut __current = __object.get_prototype(scope)?;
+                while let ::std::option::Option::Some(__link) = __current {
+                    if __link.is_proxy() {
+                        ::js::class::count_proxy_step(scope, &mut __proxy_steps)?;
+                    }
+                    if __link.as_raw() == __prototype.as_raw() {
+                        return Ok(true);
+                    }
+                    __current = __link.get_prototype(scope)?;
+                }
+                Ok(false)
+            }
+
+            /// A new instance whose prototype is the class's prototype, as `new` creates it before
+            /// the constructor initializes it.
+            #[allow(dead_code)]
+            pub fn new_instance<'s>(
+                scope: &'s ::js::gc::scope::Scope<'_>,
+            ) -> ::std::result::Result<::js::Object<'s>, ::js::error::ExnThrown> {
+                __new_with_proto(scope, prototype_object(scope)?, #property_count)
+            }
+
+            /// The class's constructor in the current realm, or a `TypeError` if the class isn't
+            /// registered in it.
+            pub fn class_constructor<'s>(
+                scope: &'s ::js::gc::scope::Scope<'_>,
+            ) -> ::std::result::Result<::js::Object<'s>, ::js::error::ExnThrown> {
+                ::js::class::realm_object::<__FunctionClassMarker>(scope)
+                    .ok_or_else(|| __not_registered(scope))
+            }
+
+            /// Create the class's constructor and prototype in the current realm, unless they
+            /// exist, and return the constructor. A global registers its classes when it is set
+            /// up.
+            pub fn register<'s>(
+                scope: &'s ::js::gc::scope::Scope<'_>,
+            ) -> ::std::result::Result<::js::Object<'s>, ::js::error::ExnThrown> {
+                if let Some(__ctor) = ::js::class::realm_object::<__FunctionClassMarker>(scope) {
+                    return Ok(__ctor);
+                }
+                let __ctor_fn = ::js::Function::new(
+                    scope,
+                    Some(#ctor_native),
+                    #ctor_nargs,
+                    ::js::native::JSFUN_CONSTRUCTOR,
+                    #js_name_cstr,
+                )?;
+                let __ctor: ::js::Object<'s> = *__ctor_fn;
+                let __proto = ::js::Object::new_plain(scope)?;
+                #parent_setup
+                #proto_parent
+                for (__name, __native, __nargs) in [#(#methods),*] {
+                    ::js::Function::define(scope, __proto.handle(), __name, Some(__native), __nargs, #member_attrs)?;
+                }
+                for (__name, __native, __nargs) in [#(#statics),*] {
+                    ::js::Function::define(scope, __ctor.handle(), __name, Some(__native), __nargs, #static_attrs)?;
+                }
+                // The function's own `prototype` and the prototype's `constructor` are writable
+                // and non-enumerable, as for a function declaration.
+                __ctor.define_property(scope, c"prototype", __proto, ::js::class_spec::JSPROP_PERMANENT as u32)?;
+                __proto.define_property(scope, c"constructor", __ctor, 0)?;
+                #setup_call
+                ::js::class::register_realm_object::<__FunctionClassMarker>(scope, __ctor);
+                ::js::class::register_realm_object::<__PrototypeMarker>(scope, __proto);
+                Ok(__ctor)
+            }
+        }
+    })
 }
 
 // ============================================================================
@@ -4002,7 +4997,9 @@ struct ModuleConstExport {
 /// Attribute macro that transforms a `mod` block into a set of global JS definitions.
 ///
 /// Public functions become callable JS functions on the global object, renamed
-/// to camelCase. Public `const` items become properties on the global object
+/// to camelCase. `#[function(name = "...", length = N)]` on a function sets its
+/// JS name, its `.length`, or both instead.
+/// Public `const` items become properties on the global object
 /// under their declared name: `PI` stays `PI`, not `pi`.
 /// `pub use ClassName;` items register `#[jsclass]` classes on the global.
 ///
@@ -4067,6 +5064,7 @@ pub fn jsglobals(attr: TokenStream, item: TokenStream) -> TokenStream {
         let native_name = format_ident!("__native_global_{}", unraw(&exp.fn_name));
         let js_name = &exp.js_name;
         let nargs = required_arg_count(&exp.inputs.params);
+        let length = exp.length.unwrap_or(nargs);
 
         native_fns.push(gen_free_fn_native(
             exp,
@@ -4083,7 +5081,7 @@ pub fn jsglobals(attr: TokenStream, item: TokenStream) -> TokenStream {
                 global.handle(),
                 #js_name_cstr_lit,
                 Some(#native_name),
-                #nargs,
+                #length,
                 ::js::class_spec::JSPROP_ENUMERATE as u32
             ).unwrap();
         });
@@ -4161,7 +5159,9 @@ impl NamespaceConfig {
 /// Attribute macro that transforms a `mod` block into a namespace object
 /// installed on the global.
 ///
-/// Public functions become methods on the namespace object.
+/// Public functions become methods on the namespace object, renamed to
+/// camelCase. `#[function(name = "...", length = N)]` on a function sets its JS
+/// name, its `.length`, or both instead.
 /// No constructor, no prototype chain.
 ///
 /// # Usage
@@ -4231,12 +5231,13 @@ fn process_namespace(opts: AttrOpts, input: syn::ItemMod, config: NamespaceConfi
     for exp in &fn_exports {
         let native_name = format_ident!("__native_ns_{}", unraw(&exp.fn_name));
         let nargs = required_arg_count(&exp.inputs.params);
+        let length = exp.length.unwrap_or(nargs);
 
         native_fns.push(gen_free_fn_native(
             exp,
             &native_name,
             &quote!(super::#mod_name),
-            nargs,
+            if opts.node_args { 0 } else { nargs },
         ));
 
         let js_name_cstr_lit = cstr_literal(&exp.js_name);
@@ -4247,7 +5248,7 @@ fn process_namespace(opts: AttrOpts, input: syn::ItemMod, config: NamespaceConfi
                 ns_handle,
                 #js_name_cstr_lit,
                 Some(#native_name),
-                #nargs,
+                #length,
                 ::js::class_spec::JSPROP_ENUMERATE as u32
             ).unwrap();
         });
@@ -4785,19 +5786,6 @@ pub fn allow_unrooted_interior_in_rc(_attr: TokenStream, item: TokenStream) -> T
         #item
     }
     .into()
-}
-
-impl ModuleConstExport {
-    /// A reference to the constant, which `prefix` qualifies: the constant itself for a
-    /// reference-typed constant such as a `&str`, and a borrow of it otherwise.
-    fn value_ref(&self, prefix: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
-        let const_name = &self.const_name;
-        if self.is_ref_type {
-            quote! { #prefix #const_name }
-        } else {
-            quote! { &#prefix #const_name }
-        }
-    }
 }
 
 // ============================================================================

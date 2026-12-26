@@ -7,14 +7,15 @@
 //! transport I/O around it differs per target.
 
 use core_runtime::event_loop::{
-    run_until, suspended_time, suspension_ended, with_event_loop, EventLoop,
+    run_until, run_until_empty, suspended_time, suspension_ended, with_event_loop, EventLoop,
 };
 use core_runtime::invocation::InvocationState;
-use fetch_event::fetch_event::FetchEvent;
+use fetch_event::fetch_event::{FetchEvent, NativeResponse, ResponseHeaders};
 use js::conversion::ToJSVal;
 use js::gc::scope::Scope;
 use web_globals::events::algorithms::ScriptStackState;
 
+use std::cell::Cell;
 use std::time::{Duration, Instant};
 use web_fetch::request::Request;
 use web_globals::dom_exception::DOMException;
@@ -25,7 +26,7 @@ pub(crate) const NO_FETCH_LISTENER: &str =
 
 /// Drive `event_loop`, whose script has finished evaluating, until the script has registered a
 /// `fetch` listener, as an `async` function its top level called can do later, or until no work is
-/// left that could register one. Intervals don't count as such work.
+/// left that could register one (see [`EventLoop::has_startup_work`]).
 ///
 /// # Safety
 ///
@@ -39,11 +40,8 @@ pub(crate) async unsafe fn run_until_listener<S, F>(
     S: Fn(Duration) -> F,
     F: std::future::Future<Output = ()>,
 {
-    let is_done = |scope: &Scope<'_>| {
-        FetchEvent::has_listener(scope)
-            || !event_loop.is_alive()
-            || (event_loop.only_waits_for_timers() && !event_loop.has_one_shot_timer())
-    };
+    let is_done =
+        |scope: &Scope<'_>| FetchEvent::has_listener(scope) || !event_loop.has_startup_work();
     // SAFETY: guaranteed by this function's caller, here and below.
     let done = unsafe {
         let scope = js::gc::scope::RootScope::from_current_realm(raw_cx);
@@ -64,6 +62,9 @@ pub(crate) struct ServeTimeouts {
     pub(crate) response_body: Option<Duration>,
     /// Waiting for the `waitUntil` promises, counted from the response sending being done.
     pub(crate) waituntil: Option<Duration>,
+    /// How long only timers can keep the instance alive for a request.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) timers: Option<Duration>,
     /// Max end-to-end request processing time, regardless of how long individual phases take.
     pub(crate) end_to_end: Option<Duration>,
 }
@@ -74,6 +75,8 @@ impl ServeTimeouts {
             dispatch: config.dispatch_timeout(),
             response_body: config.response_body_timeout(),
             waituntil: config.waituntil_timeout(),
+            #[cfg(target_arch = "wasm32")]
+            timers: config.timers_timeout(),
             end_to_end: config.end_to_end_timeout(),
         }
     }
@@ -85,6 +88,59 @@ impl ServeTimeouts {
             timeouts: *self,
             deadline: self.end_to_end.map(|limit| Instant::now() + limit),
             suspended_at_start: suspended_time(),
+            in_flight: RequestInFlight::start(),
+        }
+    }
+}
+
+js::instance_local! {
+    /// The number of [`RequestInFlight`]s.
+    static IN_FLIGHT: Cell<usize> = const { Cell::new(0) };
+
+    /// Notified when `IN_FLIGHT` changes.
+    static IN_FLIGHT_CHANGED: event_listener::Event = const { event_listener::Event::new() };
+}
+
+/// A request that is received, whose response isn't fully sent yet.
+struct RequestInFlight(());
+
+impl RequestInFlight {
+    fn start() -> Self {
+        Self::change_count(1);
+        RequestInFlight(())
+    }
+
+    fn change_count(change: isize) {
+        let count = IN_FLIGHT.with(|count| {
+            count.set(count.get().strict_add_signed(change));
+            count.get()
+        });
+        core_runtime::event_loop::set_requests_overlap(count > 1);
+        IN_FLIGHT_CHANGED.with(|changed| changed.notify(usize::MAX));
+    }
+}
+
+impl Drop for RequestInFlight {
+    fn drop(&mut self) {
+        Self::change_count(-1);
+    }
+}
+
+/// Wait until no request was in flight for `limit`, or forever for `None`.
+pub(crate) async fn no_request_for<S, F>(limit: Option<Duration>, sleep: &S)
+where
+    S: Fn(Duration) -> F,
+    F: std::future::Future<Output = ()>,
+{
+    if limit.is_none() {
+        std::future::pending::<()>().await;
+    }
+    loop {
+        let changed = IN_FLIGHT_CHANGED.with(event_listener::Event::listen);
+        if IN_FLIGHT.with(Cell::get) > 0 {
+            changed.await;
+        } else if with_timeout(sleep, limit, changed).await.is_none() {
+            return;
         }
     }
 }
@@ -101,6 +157,7 @@ pub(crate) struct RequestClock {
     deadline: Option<Instant>,
     /// The [`suspended_time`] when the window started.
     suspended_at_start: Duration,
+    in_flight: RequestInFlight,
 }
 
 impl RequestClock {
@@ -129,6 +186,12 @@ impl RequestClock {
 
     pub(crate) fn waituntil_time_limit(&self) -> Option<Duration> {
         self.phase_time_limit(self.timeouts.waituntil)
+    }
+
+    /// End the request, which isn't in flight anymore afterwards. Returns its timeouts.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn end(self) -> ServeTimeouts {
+        self.timeouts
     }
 
     /// The time limit for the body of an error response: the `response_body` limit on its own, not
@@ -174,13 +237,17 @@ where
     .await
 }
 
-/// Finish a request's work once its response body is sent or truncated: wait out any async tasks
-/// registered as promises passed to [`FetchEvent::waitUntil`], under the `waituntil` time limit,
-/// then release whatever the loop still has in flight.
+/// Finish a request's work once its response body is sent or truncated: run `event_loop` under the
+/// `waituntil` time limit, then release whatever the loop still has in flight.
 ///
 /// Per [Extend Lifetime Promises], only `waitUntil` keeps a request alive past its response.
 /// Once all promises passed to `waitUntil` have resolved, the event loop ends, and all unawaited
 /// async tasks, such as timers or outgoing `fetch` calls, are abandoned.
+///
+/// With `finish_all_work`, the loop runs until it has no work left instead, as the work that a
+/// Node.js server starts for a request does. Unreferenced timers and futures count as work. Other
+/// requests can use what the request created, such as a pooled socket, so the `waituntil` time limit
+/// is counted from when the last request in flight finished, and starts over with every request.
 ///
 /// [Extend Lifetime Promises]: https://w3c.github.io/ServiceWorker/#extendableevent-extend-lifetime-promises
 ///
@@ -191,15 +258,27 @@ pub(crate) async unsafe fn drain_lifetime_work<S, F>(
     raw_cx: *mut js::native::RawJSContext,
     event_loop: &EventLoop,
     sleep: S,
-    clock: &RequestClock,
+    clock: RequestClock,
+    finish_all_work: bool,
 ) where
     S: Fn(Duration) -> F,
     F: std::future::Future<Output = ()>,
 {
-    // Over once no `waitUntil` promise is outstanding, or once no async work is outstanding anymore
-    // that could cause any pending promises to be settled.
-    let lifetime = unsafe { run_until(raw_cx, event_loop, &sleep, |_| !event_loop.has_interest()) };
-    let _ = with_timeout(&sleep, clock.waituntil_time_limit(), lifetime).await;
+    if finish_all_work {
+        let limit = clock.timeouts.waituntil;
+        drop(clock.in_flight);
+        // SAFETY: guaranteed by this function's caller.
+        let work = unsafe { run_until_empty(raw_cx, event_loop, &sleep) };
+        futures_lite::future::or(work, no_request_for(limit, &sleep)).await;
+    } else {
+        // Over once no `waitUntil` promise is outstanding, or once no async work is outstanding
+        // anymore that could cause any pending promises to be settled.
+        //
+        // SAFETY: guaranteed by this function's caller.
+        let lifetime =
+            unsafe { run_until(raw_cx, event_loop, &sleep, |_| !event_loop.has_interest()) };
+        let _ = with_timeout(&sleep, clock.waituntil_time_limit(), lifetime).await;
+    }
 
     // The request's lifetime ended, and its event loop won't be run anymore, so we release all
     // pending futures to ensure they don't leak.
@@ -218,7 +297,7 @@ pub(crate) fn normalize_http_status(status: u16) -> u16 {
 }
 
 /// A response ready for the wire: status, headers, and the body to send.
-pub(crate) type ResponseParts = (u16, Vec<(String, String)>, platform::http::OutgoingBody);
+pub(crate) type ResponseParts = (u16, ResponseHeaders, platform::http::OutgoingBody);
 
 /// What one dispatched `fetch` event left behind for the transport.
 pub(crate) struct DispatchedFetch<'s> {
@@ -332,6 +411,7 @@ pub(crate) async fn dispatch_fetch<'s, S, F>(
     headers: http::HeaderMap,
     incoming_body: Option<platform::http::IncomingBody>,
     content_length: Option<u64>,
+    client_address: Option<std::net::SocketAddr>,
     sleep: S,
     clock: &RequestClock,
 ) -> Option<DispatchedFetch<'s>>
@@ -435,8 +515,17 @@ where
             // `FetchEvent::dispatch`.
             // Step 17.4.1 runs after step 17.4.3 here, since creating the event takes the request
             // object that step 17.4.6 initializes it with.
-            let event = FetchEvent::dispatch(scope, request, ScriptStackState::Empty).ok()?;
-            Some((event, abort_controller))
+            // A request's listeners start without an async context, whatever is current.
+            let previous = js::async_context::Snapshot::default().enter();
+            let event = FetchEvent::dispatch_from(
+                scope,
+                request,
+                ScriptStackState::Empty,
+                url,
+                client_address,
+            );
+            previous.enter();
+            Some((event.ok()?, abort_controller))
         })();
         js::exception::report_and_clear(scope, "serve dispatch");
         event
@@ -505,6 +594,8 @@ where
     // Step 17.4.16.3: Else, set _response_ to _e_’s `potential response`.
     // `None` covers both arms: the error flag being set, and `respondWith` never having been
     // called at all.
+    // Native code that handles the event gives its response without a `Response` object.
+    let native = event.take_native_response();
     let response = event.potential_response(scope);
     // Step 17.4.17: If _response_ is null, _request_’s `body` is not null, and _request_’s
     //     `body`’s `source` is null, then:
@@ -544,9 +635,25 @@ where
     // there's no response, and otherwise resolves. We don't differentiate between the failure
     // modes, and step 21.3 doesn't apply.
     with_event_loop(invocation.event_loop(), |_| {
-        event.settle_handled(scope, response.is_some());
+        let responded =
+            response.is_some() || matches!(native, Some(NativeResponse::Response { .. }));
+        event.settle_handled(scope, responded);
         core_runtime::event_loop::run_microtasks(scope);
     });
+    if let Some(native) = native {
+        let response = match native {
+            NativeResponse::Response {
+                status,
+                headers,
+                body,
+            } => Some((status, headers, body)),
+            NativeResponse::Error => None,
+        };
+        return Some(DispatchedFetch {
+            response,
+            abort_controller,
+        });
+    }
     // Step 24: Return _response_.
     let response = match response {
         Some(response) => response,
@@ -601,7 +708,7 @@ where
         body
     });
     Some(DispatchedFetch {
-        response: Some((status, headers, body)),
+        response: Some((status, headers.into(), body)),
         abort_controller,
     })
 }
@@ -698,71 +805,13 @@ pub struct WireResponse {
     pub declared_length: Option<u64>,
 }
 
-/// Whether a status is framed by the status alone: no `Content-Length`, no `Transfer-Encoding`, no
-/// body (RFC 9110 §8.6, RFC 9112 §6.2). On a `304` a `Content-Length: 0` would contradict the
-/// length of the response being revalidated.
-///
-/// `1xx` is defensive: `Response`'s constructor refuses any status outside 200–599.
-fn status_forbids_content(status: u16) -> bool {
-    matches!(status, 100..=199 | 204 | 304)
+/// The header fields of `trailers` that may go on the wire, as [`ResponseHeaders`] keeps them.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn wire_trailers(trailers: Vec<(String, String)>) -> http::HeaderMap {
+    ResponseHeaders::from(trailers).into_fields()
 }
 
-/// Whether a header is set by the transport, not the handler.
-fn is_transport_owned_header(name: &http::HeaderName) -> bool {
-    *name == http::header::CONTENT_LENGTH
-        || *name == http::header::TRANSFER_ENCODING
-        || *name == http::header::CONNECTION
-}
-
-/// The header fields of a dispatched response that may go on the wire.
-///
-/// `Content-Length`, `Transfer-Encoding` and `Connection` are dropped, because they must be set to
-/// correct values for transport compliance, instead of potentially incorrect values content
-/// provided.
-///
-/// A name that is not a token or a value including a control character is dropped as well. Those
-/// would let a response split into two on the wire. JS-set headers are validated, but one proxied
-/// from a `fetch()` response has not been.
-fn wire_headers(headers: Vec<(String, String)>) -> http::HeaderMap {
-    let mut fields = http::HeaderMap::with_capacity(headers.len());
-    for (name, value) in headers {
-        // Values are `ByteString`s, one code unit per wire byte, so they are isomorphic-encoded
-        // rather than UTF-8-encoded.
-        let (Ok(name), Ok(value)) = (
-            http::HeaderName::from_bytes(name.as_bytes()),
-            http::HeaderValue::from_bytes(&platform::http::isomorphic_encode(&value)),
-        ) else {
-            continue;
-        };
-        if is_transport_owned_header(&name) {
-            continue;
-        }
-        fields.append(name, value);
-    }
-    fields
-}
-
-/// The `Content-Length` a handler declared for its response.
-///
-/// Only digits-only values are accepted, limited to `u64:MAX`. That in particular means that if
-/// guest code added multiple `Content-Length` headers, they're ignored entirely, because they'd
-/// be represented as a CSV list at this point.
-/// Note: RFC 9112 §6.3 would permit a list as long as all values are identical. We don't.
-fn declared_content_length(headers: &[(String, String)]) -> Option<u64> {
-    let mut fields = headers
-        .iter()
-        .filter(|(name, _)| name.eq_ignore_ascii_case("content-length"));
-    let (_, value) = fields.next()?;
-    if fields.next().is_some() {
-        return None;
-    }
-    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    value.parse().ok()
-}
-
-/// Prepare a dispatched response for sending: the fields [`wire_headers`] allows, no content where
+/// Prepare a dispatched response for sending: the fields of [`ResponseHeaders`], no content where
 /// the status or the method rules it out, and the body length, if known.
 ///
 /// See [`WireResponse::declared_length`] for how the declared length is derived.
@@ -772,15 +821,16 @@ fn declared_content_length(headers: &[(String, String)]) -> Option<u64> {
 pub fn prepare_wire_response(
     head_request: bool,
     status: u16,
-    headers: Vec<(String, String)>,
+    headers: impl Into<ResponseHeaders>,
     body: platform::http::OutgoingBody,
 ) -> WireResponse {
-    let declared = declared_content_length(&headers);
-    let headers = wire_headers(headers);
+    let headers = headers.into();
+    let declared = headers.declared_length();
+    let headers = headers.into_fields();
 
     // The status outranks both the handler's body and the method. A `HEAD` returning `204` is
     // still a `204`.
-    if status_forbids_content(status) {
+    if platform::http::status_forbids_content(status) {
         return WireResponse {
             status,
             headers,

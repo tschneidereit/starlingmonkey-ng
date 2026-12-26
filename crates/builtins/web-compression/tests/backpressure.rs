@@ -59,7 +59,11 @@ fn noise(size: usize) -> Vec<u8> {
 
 /// `data` compressed as gzip with the zlib compression level `level`.
 fn gzip(data: &[u8], level: i32) -> Vec<u8> {
-    let mut codec = Codec::new(Format::Gzip, &Params { level });
+    let params = Params {
+        level,
+        ..Params::default()
+    };
+    let mut codec = Codec::new(Format::Gzip, &params);
     let mut output = Vec::new();
     let mut offset = 0;
     loop {

@@ -22,7 +22,7 @@ use super::error::ExnThrown;
 /// handle type:
 ///
 /// ```ignore
-/// let date = Stack::<Date>::new(&scope, time)?;
+/// let date = Stack::<Date>::new(&scope, 0.0)?;
 /// let msec = date.msec_since_epoch(&scope)?;
 /// ```
 pub struct Date;
@@ -37,8 +37,11 @@ impl JSType for Date {
 }
 
 impl<'s> Stack<'s, Date> {
-    /// Create a new `Date` object from a `ClippedTime` value.
-    pub fn new(scope: &'s Scope<'_>, time: ClippedTime) -> Result<Self, ExnThrown> {
+    /// Create a new `Date` object of `msec`, the milliseconds since the Unix epoch, which must be an
+    /// integer from -8.64e15 to 8.64e15.
+    pub fn new(scope: &'s Scope<'_>, msec: f64) -> Result<Self, ExnThrown> {
+        debug_assert!(msec.fract() == 0.0 && msec.abs() <= 8.64e15);
+        let time = ClippedTime { t: msec };
         let obj = unsafe { wrappers2::NewDateObject(scope.cx_mut(), time) };
         unsafe { Self::from_mozjs_rval(scope, obj) }
     }

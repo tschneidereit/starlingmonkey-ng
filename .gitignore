@@ -1,5 +1,7 @@
 /target
 /deps/wpt
+/deps/node
+/deps/node-bin
 /node_modules
 /crates/debugger/adapter/node_modules
 /crates/debugger/vscode-extension/node_modules

@@ -7,16 +7,17 @@ use std::convert::Infallible;
 use std::ffi::CStr;
 
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
-use pkcs8::der::asn1::{Any, AnyRef, BitStringRef, OctetStringRef};
-use pkcs8::der::{Decode, Encode};
+use pkcs8::der::asn1::{Any, AnyRef, BitStringRef, OctetStringRef, UintRef};
+use pkcs8::der::{Decode, Encode, Reader, Tag};
 use pkcs8::spki::{AlgorithmIdentifierRef, SubjectPublicKeyInfoRef};
 use pkcs8::{ObjectIdentifier, PrivateKeyInfoRef};
 use rsa::rand_core::{TryCryptoRng, TryRng};
 use sec1::{EcParameters, EcPrivateKey as EcPrivateKeyInfo};
 use x25519_dalek::{x25519, X25519_BASEPOINT_BYTES};
 
-use super::digest::{constant_time_eq, digest_from_oid, digest_oid};
-use super::ec::{Curve, EcPrivateKey, EcPublicKey};
+use super::dh::{DhParams, DhPrivateKey, DhPublicKey};
+use super::digest::{constant_time_eq, digest_from_oid, digest_oid, hasher};
+use super::ec::{signature_from_der, Curve, EcPrivateKey, EcPublicKey};
 use super::rsa::{PssRestriction, RsaKind, RsaPrivateKey, RsaPublicKey};
 
 /// The random numbers of [`platform::random`] for the crates that implement the algorithms. Every
@@ -47,13 +48,50 @@ impl TryRng for PlatformRng {
 
 impl TryCryptoRng for PlatformRng {}
 
-/// The object identifiers of the algorithms of keys, from RFC 8017, RFC 5480 and RFC 8410.
+/// The object identifiers of the algorithms of keys, from RFC 8017, RFC 5480, RFC 8410 and PKCS #3.
 const RSA_ENCRYPTION: ObjectIdentifier = pkcs1::ALGORITHM_OID;
 const RSASSA_PSS: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.10");
 const MGF1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.8");
 const EC_PUBLIC_KEY: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.2.1");
 const X25519: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.110");
 const ED25519: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.112");
+const DH_KEY_AGREEMENT: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.3.1");
+
+/// The object identifiers of the algorithms of signatures with RSASSA-PKCS1-v1_5 and ECDSA, with
+/// their digests, from RFC 8017, RFC 5758 and NIST's registry.
+const SIGNATURE_ALGORITHMS: [(ObjectIdentifier, &str, ObjectIdentifier); 22] = {
+    const fn algorithm(
+        id: &'static str,
+        digest: &'static str,
+        key: ObjectIdentifier,
+    ) -> (ObjectIdentifier, &'static str, ObjectIdentifier) {
+        (ObjectIdentifier::new_unwrap(id), digest, key)
+    }
+    [
+        algorithm("1.2.840.113549.1.1.4", "md5", RSA_ENCRYPTION),
+        algorithm("1.2.840.113549.1.1.5", "sha1", RSA_ENCRYPTION),
+        algorithm("1.2.840.113549.1.1.11", "sha256", RSA_ENCRYPTION),
+        algorithm("1.2.840.113549.1.1.12", "sha384", RSA_ENCRYPTION),
+        algorithm("1.2.840.113549.1.1.13", "sha512", RSA_ENCRYPTION),
+        algorithm("1.2.840.113549.1.1.14", "sha224", RSA_ENCRYPTION),
+        algorithm("1.2.840.113549.1.1.15", "sha512-224", RSA_ENCRYPTION),
+        algorithm("1.2.840.113549.1.1.16", "sha512-256", RSA_ENCRYPTION),
+        algorithm("1.3.36.3.3.1.2", "ripemd160", RSA_ENCRYPTION),
+        algorithm("2.16.840.1.101.3.4.3.13", "sha3-224", RSA_ENCRYPTION),
+        algorithm("2.16.840.1.101.3.4.3.14", "sha3-256", RSA_ENCRYPTION),
+        algorithm("2.16.840.1.101.3.4.3.15", "sha3-384", RSA_ENCRYPTION),
+        algorithm("2.16.840.1.101.3.4.3.16", "sha3-512", RSA_ENCRYPTION),
+        algorithm("1.2.840.10045.4.1", "sha1", EC_PUBLIC_KEY),
+        algorithm("1.2.840.10045.4.3.1", "sha224", EC_PUBLIC_KEY),
+        algorithm("1.2.840.10045.4.3.2", "sha256", EC_PUBLIC_KEY),
+        algorithm("1.2.840.10045.4.3.3", "sha384", EC_PUBLIC_KEY),
+        algorithm("1.2.840.10045.4.3.4", "sha512", EC_PUBLIC_KEY),
+        algorithm("2.16.840.1.101.3.4.3.9", "sha3-224", EC_PUBLIC_KEY),
+        algorithm("2.16.840.1.101.3.4.3.10", "sha3-256", EC_PUBLIC_KEY),
+        algorithm("2.16.840.1.101.3.4.3.11", "sha3-384", EC_PUBLIC_KEY),
+        algorithm("2.16.840.1.101.3.4.3.12", "sha3-512", EC_PUBLIC_KEY),
+    ]
+};
 
 /// The size in bytes of the keys of Ed25519 and X25519.
 pub const CURVE25519_KEY_SIZE: usize = 32;
@@ -90,15 +128,16 @@ fn pss_kind(algorithm: &AlgorithmIdentifierRef<'_>) -> Option<RsaKind> {
     })))
 }
 
-/// The parameters of the algorithm identifier of RSA keys with `kind`.
-fn rsa_parameters(kind: RsaKind) -> Option<Any> {
+/// The parameters of the algorithm identifier of RSA keys with `kind`. `digest_parameters` are the
+/// parameters of the identifiers of the digests.
+fn rsa_parameters(kind: RsaKind, digest_parameters: Option<AnyRef<'static>>) -> Option<Any> {
     let RsaKind::Pss(restriction) = kind else {
         return Some(Any::null());
     };
     let restriction = restriction?;
     let hash = |digest| AlgorithmIdentifierRef {
         oid: digest_oid(digest),
-        parameters: Some(AnyRef::NULL),
+        parameters: digest_parameters,
     };
     let parameters = pkcs1::RsaPssParamsRef {
         hash: hash(restriction.digest),
@@ -112,6 +151,59 @@ fn rsa_parameters(kind: RsaKind) -> Option<Any> {
     Some(Any::encode_from(&parameters).expect("the size of the parameters is limited"))
 }
 
+/// The DER encoding of the `INTEGER` with the big-endian bytes `integer`.
+fn uint_der(integer: &[u8]) -> Vec<u8> {
+    let integer = UintRef::new(integer).expect("the size of the integers is limited");
+    integer
+        .to_der()
+        .expect("the size of the integers is limited")
+}
+
+/// The big-endian bytes of the integer `der`.
+fn uint_bytes(der: &[u8]) -> Option<&[u8]> {
+    UintRef::from_der(der)
+        .ok()
+        .map(|integer| integer.as_bytes())
+}
+
+/// The prime and the generator in the parameters of the PKCS #3 algorithm identifier `algorithm`, or
+/// `None` if they are malformed or if the prime is too large for keys.
+fn dh_params(algorithm: &AlgorithmIdentifierRef<'_>) -> Option<DhParams> {
+    let parameters = algorithm.parameters?.sequence(|reader| {
+        let prime = UintRef::decode(reader)?;
+        let generator = UintRef::decode(reader)?;
+        // The size of the private keys can follow.
+        if !reader.is_finished() {
+            u32::decode(reader)?;
+        }
+        Ok::<_, pkcs8::der::Error>(DhParams::new(prime.as_bytes(), generator.as_bytes()))
+    });
+    let limit = super::dh::MAX_PRIME_BITS;
+    parameters
+        .ok()?
+        .filter(|params| params.prime_bits() <= limit)
+}
+
+/// The DER encoding of a `SubjectPublicKeyInfo` structure.
+fn key_info(algorithm: AlgorithmIdentifierRef<'_>, key: &[u8]) -> Vec<u8> {
+    let info = SubjectPublicKeyInfoRef {
+        algorithm,
+        subject_public_key: BitStringRef::from_bytes(key).expect("the key is short"),
+    };
+    info.to_der().expect("the size of the key is limited")
+}
+
+/// The `SubjectPublicKeyInfo` structure that OpenSSL's `i2d_RSA_PUBKEY` writes for `key`. A key for
+/// RSASSA-PSS has the algorithm identifier of other RSA keys, with its own parameters.
+pub fn rsa_pubkey(key: &RsaPublicKey) -> Vec<u8> {
+    let parameters = rsa_parameters(key.kind, None);
+    let algorithm = AlgorithmIdentifierRef {
+        oid: RSA_ENCRYPTION,
+        parameters: parameters.as_ref().map(AnyRef::from),
+    };
+    key_info(algorithm, &key.to_pkcs1())
+}
+
 /// Call `encode` with the algorithm identifier of the keys of `public`.
 fn with_algorithm<R>(
     public: &PublicKey,
@@ -123,7 +215,7 @@ fn with_algorithm<R>(
                 RsaKind::Unrestricted => RSA_ENCRYPTION,
                 RsaKind::Pss(_) => RSASSA_PSS,
             };
-            (oid, rsa_parameters(key.kind))
+            (oid, rsa_parameters(key.kind, Some(AnyRef::NULL)))
         }
         PublicKey::Ec(key) => {
             let curve = key.curve().oid();
@@ -132,6 +224,17 @@ fn with_algorithm<R>(
         }
         PublicKey::Ed25519(_) => (ED25519, None),
         PublicKey::X25519(_) => (X25519, None),
+        PublicKey::Dh(key) => {
+            let params = [
+                uint_der(key.params.prime()),
+                uint_der(key.params.generator()),
+            ];
+            let params = Any::new(Tag::Sequence, params.concat());
+            (
+                DH_KEY_AGREEMENT,
+                Some(params.expect("the size of the prime is limited")),
+            )
+        }
     };
     encode(AlgorithmIdentifierRef {
         oid,
@@ -147,6 +250,8 @@ pub enum PublicKey {
     /// The bytes don't have to encode a point on the curve. If they don't, no signature is valid.
     Ed25519([u8; CURVE25519_KEY_SIZE]),
     X25519([u8; CURVE25519_KEY_SIZE]),
+    /// Only `node:crypto` has these keys.
+    Dh(Box<DhPublicKey>),
 }
 
 impl PublicKey {
@@ -172,7 +277,68 @@ impl PublicKey {
             }
             ED25519 if algorithm.parameters.is_none() => key.try_into().ok().map(Self::Ed25519),
             X25519 if algorithm.parameters.is_none() => key.try_into().ok().map(Self::X25519),
+            DH_KEY_AGREEMENT => {
+                let params = dh_params(algorithm)?;
+                let public = super::rsa::strip_zeros(uint_bytes(key)?).into();
+                Some(Self::Dh(Box::new(DhPublicKey { params, public })))
+            }
             _ => None,
+        }
+    }
+
+    /// Whether `signature` is the signature of `message` with this key and the algorithm of the
+    /// `AlgorithmIdentifier` with the contents `algorithm`, as in certificates. It isn't if the
+    /// algorithm isn't supported or needs another type of key.
+    pub fn verify_with_algorithm(
+        &self,
+        algorithm: &[u8],
+        message: &[u8],
+        signature: &[u8],
+    ) -> bool {
+        let algorithm = Any::new(Tag::Sequence, algorithm);
+        let algorithm = algorithm.as_ref().ok();
+        let algorithm =
+            algorithm.and_then(|any| any.decode_as::<AlgorithmIdentifierRef<'_>>().ok());
+        let Some(algorithm) = algorithm else {
+            return false;
+        };
+        let hash = |digest: &str| {
+            let mut hasher = hasher(digest).expect("the digest is supported");
+            hasher.update(message);
+            hasher.finalize()
+        };
+        if algorithm.oid == RSASSA_PSS {
+            let (PublicKey::Rsa(key), Some(RsaKind::Pss(Some(restriction)))) =
+                (self, pss_kind(&algorithm))
+            else {
+                return false;
+            };
+            let salt_length = Some(usize::from(restriction.salt_length));
+            // The `rsa` crate uses the digest of the message for MGF1 too.
+            return restriction.digest == restriction.mgf1_digest
+                && key.verify_pss(
+                    restriction.digest,
+                    salt_length,
+                    &hash(restriction.digest),
+                    signature,
+                );
+        }
+        let known = SIGNATURE_ALGORITHMS
+            .iter()
+            .find(|(id, ..)| *id == algorithm.oid);
+        match (self, known) {
+            (PublicKey::Rsa(key), Some((_, digest, RSA_ENCRYPTION))) => {
+                key.kind == RsaKind::Unrestricted
+                    && key.verify_pkcs1(digest, &hash(digest), signature)
+            }
+            (PublicKey::Ec(key), Some((_, digest, EC_PUBLIC_KEY))) => {
+                let signature = signature_from_der(key.curve(), signature);
+                signature.is_some_and(|signature| key.verify(&hash(digest), &signature))
+            }
+            (PublicKey::Ed25519(key), None) if algorithm.oid == ED25519 => {
+                ed25519_verify(key, message, signature)
+            }
+            _ => false,
         }
     }
 
@@ -183,19 +349,16 @@ impl PublicKey {
             PublicKey::Rsa(key) => key.to_pkcs1(),
             PublicKey::Ec(key) => key.point(false),
             PublicKey::Ed25519(key) | PublicKey::X25519(key) => key.to_vec(),
+            PublicKey::Dh(key) => uint_der(&key.public),
         };
-        with_algorithm(self, |algorithm| {
-            let info = SubjectPublicKeyInfoRef {
-                algorithm,
-                subject_public_key: BitStringRef::from_bytes(&key).expect("the key is short"),
-            };
-            info.to_der().expect("the size of the key is limited")
-        })
+        with_algorithm(self, |algorithm| key_info(algorithm, &key))
     }
 
-    /// The members of the JSON Web Key.
+    /// The members of the JSON Web Key. A Diffie-Hellman key has none, because the format doesn't
+    /// support it.
     pub fn jwk_members(&self) -> JwkMembers {
         match self {
+            PublicKey::Dh(_) => Vec::new(),
             PublicKey::Rsa(key) => vec![
                 (c"kty", "RSA".into()),
                 (c"n", base64url(&key.modulus())),
@@ -259,6 +422,8 @@ pub enum PrivateKey {
         private: [u8; CURVE25519_KEY_SIZE],
         public: [u8; CURVE25519_KEY_SIZE],
     },
+    /// Only `node:crypto` has these keys.
+    Dh(Box<DhPrivateKey>),
 }
 
 /// Keys are equal if their public keys are, because each public key belongs to one private key.
@@ -296,6 +461,7 @@ impl PrivateKey {
             PrivateKey::Ec(key) => PublicKey::Ec(key.public_key()),
             PrivateKey::Ed25519(key) => PublicKey::Ed25519(key.verifying_key().to_bytes()),
             PrivateKey::X25519 { public, .. } => PublicKey::X25519(*public),
+            PrivateKey::Dh(key) => PublicKey::Dh(Box::new(key.public.clone())),
         }
     }
 
@@ -321,6 +487,10 @@ impl PrivateKey {
             EC_PUBLIC_KEY => Self::from_ec_key_info(key, Some(named_curve(algorithm)?)),
             ED25519 => curve25519_key().map(|seed| Self::ed25519(&seed)),
             X25519 => curve25519_key().map(Self::x25519),
+            DH_KEY_AGREEMENT => {
+                let key = DhPrivateKey::new(dh_params(algorithm)?, uint_bytes(key)?)?;
+                Some(PrivateKey::Dh(Box::new(key)))
+            }
             _ => None,
         }
     }
@@ -338,6 +508,7 @@ impl PrivateKey {
             PrivateKey::Ec(key) => ec_key_info(key, false),
             PrivateKey::Ed25519(key) => curve25519_key(key.as_bytes()),
             PrivateKey::X25519 { private, .. } => curve25519_key(private),
+            PrivateKey::Dh(key) => uint_der(&key.private),
         };
         with_algorithm(&self.public_key(), |algorithm| {
             let key = OctetStringRef::new(&key).expect("the size of the key is limited");
@@ -386,6 +557,7 @@ impl PrivateKey {
             PrivateKey::Ec(key) => members.push((c"d", base64url(&key.scalar()))),
             PrivateKey::Ed25519(key) => members.insert(1, (c"d", base64url(key.as_bytes()))),
             PrivateKey::X25519 { private, .. } => members.insert(1, (c"d", base64url(private))),
+            PrivateKey::Dh(_) => {}
         }
         members
     }

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0-WITH-LLVM-exception
 
-//! The digests of `crypto.subtle` by name, SHA-1, SHA-256, SHA-384 and SHA-512, and HMACs and key
-//! derivations that use them.
+//! The digests of `node:crypto` and `crypto.subtle` by name, and HMACs and key derivations that use
+//! them: MD5, RIPEMD-160, SHA-1, the SHA-2 family including SHA-512/224 and SHA-512/256, and
+//! SHA3-224, SHA3-256, SHA3-384 and SHA3-512.
 
 use digest::const_oid::{AssociatedOid, ObjectIdentifier};
 pub use digest::DynDigest;
@@ -9,18 +10,32 @@ use digest::Mac;
 
 /// The types of the digests.
 pub mod algorithms {
+    pub use md5::Md5;
+    pub use ripemd::Ripemd160;
     pub use sha1::Sha1;
-    pub use sha2::{Sha256, Sha384, Sha512};
+    pub use sha2::{Sha224, Sha256, Sha384, Sha512, Sha512_224, Sha512_256};
+    pub use sha3::{Sha3_224, Sha3_256, Sha3_384, Sha3_512};
 }
 
 /// The canonical name of the digest `name`, or `None` for a digest that isn't supported. Names
-/// are case-insensitive, and may have a hyphen after `SHA`.
+/// are case-insensitive, and may have an `RSA-` prefix or a hyphen after `SHA`. `dss1` is SHA-1.
 pub fn digest_name(name: &str) -> Option<&'static str> {
-    Some(match &*name.to_ascii_lowercase() {
-        "sha1" | "sha-1" => "sha1",
+    let name = name.to_ascii_lowercase();
+    let name = name.strip_prefix("rsa-").unwrap_or(&name);
+    Some(match name {
+        "md5" => "md5",
+        "sha1" | "sha-1" | "dss1" => "sha1",
+        "sha224" | "sha-224" => "sha224",
         "sha256" | "sha-256" => "sha256",
         "sha384" | "sha-384" => "sha384",
         "sha512" | "sha-512" => "sha512",
+        "sha512-224" | "sha-512/224" | "sha512/224" => "sha512-224",
+        "sha512-256" | "sha-512/256" | "sha512/256" => "sha512-256",
+        "sha3-224" => "sha3-224",
+        "sha3-256" => "sha3-256",
+        "sha3-384" => "sha3-384",
+        "sha3-512" => "sha3-512",
+        "ripemd160" | "ripemd" | "rmd160" | "ripemd-160" => "ripemd160",
         _ => return None,
     })
 }
@@ -31,8 +46,16 @@ pub fn digest_name(name: &str) -> Option<&'static str> {
 macro_rules! with_digest {
     ($name:expr, |$D:ident| $body:expr) => {
         match $name {
+            "md5" => {
+                type $D = $crate::crypto::digest::algorithms::Md5;
+                $body
+            }
             "sha1" => {
                 type $D = $crate::crypto::digest::algorithms::Sha1;
+                $body
+            }
+            "sha224" => {
+                type $D = $crate::crypto::digest::algorithms::Sha224;
                 $body
             }
             "sha256" => {
@@ -43,8 +66,36 @@ macro_rules! with_digest {
                 type $D = $crate::crypto::digest::algorithms::Sha384;
                 $body
             }
-            _ => {
+            "sha512" => {
                 type $D = $crate::crypto::digest::algorithms::Sha512;
+                $body
+            }
+            "sha512-224" => {
+                type $D = $crate::crypto::digest::algorithms::Sha512_224;
+                $body
+            }
+            "sha512-256" => {
+                type $D = $crate::crypto::digest::algorithms::Sha512_256;
+                $body
+            }
+            "sha3-224" => {
+                type $D = $crate::crypto::digest::algorithms::Sha3_224;
+                $body
+            }
+            "sha3-256" => {
+                type $D = $crate::crypto::digest::algorithms::Sha3_256;
+                $body
+            }
+            "sha3-384" => {
+                type $D = $crate::crypto::digest::algorithms::Sha3_384;
+                $body
+            }
+            "sha3-512" => {
+                type $D = $crate::crypto::digest::algorithms::Sha3_512;
+                $body
+            }
+            _ => {
+                type $D = $crate::crypto::digest::algorithms::Ripemd160;
                 $body
             }
         }
@@ -52,7 +103,21 @@ macro_rules! with_digest {
 }
 
 /// The names of the digests, as [`digest_name`] returns them.
-const DIGESTS: [&str; 4] = ["sha256", "sha384", "sha512", "sha1"];
+const DIGESTS: [&str; 13] = [
+    "sha256",
+    "sha384",
+    "sha512",
+    "sha1",
+    "sha224",
+    "sha512-224",
+    "sha512-256",
+    "sha3-224",
+    "sha3-256",
+    "sha3-384",
+    "sha3-512",
+    "md5",
+    "ripemd160",
+];
 
 /// The object identifier of the digest with the canonical name `name`.
 pub fn digest_oid(name: &str) -> ObjectIdentifier {

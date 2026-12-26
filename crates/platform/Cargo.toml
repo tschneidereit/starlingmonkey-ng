@@ -6,6 +6,10 @@ license.workspace = true
 authors.workspace = true
 edition.workspace = true
 
+[lib]
+# No unit tests. This skips building the (SpiderMonkey-sized) lib test harness binary.
+test = false
+
 [dependencies]
 bytes.workspace = true
 futures-channel.workspace = true
@@ -13,24 +17,35 @@ futures-lite.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 getrandom.workspace = true
+http.workspace = true
+hyper.workspace = true
 libc = "0.2"
 reqwest.workspace = true
 rustls = { workspace = true, features = ["aws_lc_rs"] }
-socket2 = "0.6"
-tokio.workspace = true
-webpki-roots.workspace = true
+rustls-webpki = { workspace = true, features = ["aws-lc-rs"] }
+socket2 = { version = "0.6", features = ["all"] }
+tokio = { workspace = true, features = ["signal"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 http.workspace = true
-url.workspace = true
 
 [target.'cfg(target_env = "p2")'.dependencies]
 async-task.workspace = true
 wasip2.workspace = true
 
+[target.'cfg(any(not(target_arch = "wasm32"), target_env = "p3"))'.dependencies]
+webpki-root-certs.workspace = true
+x509-cert.workspace = true
+
 [target.'cfg(target_env = "p3")'.dependencies]
+libc = "0.2"
+rustls = { workspace = true, features = ["ring"] }
+rustls-webpki = { workspace = true, features = ["ring"] }
 wasip3.workspace = true
 wit-bindgen = { workspace = true, features = ["async-spawn"] }
+
+[dev-dependencies]
+tempfile = "3"
 
 [lints]
 workspace = true

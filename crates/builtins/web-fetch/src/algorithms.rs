@@ -198,7 +198,7 @@ pub(crate) fn extract_body<'r>(
 
 /// <https://fetch.spec.whatwg.org/#header-list-contains>
 /// A header list list contains a header name name if list contains a header whose name is a byte-case-insensitive match for name.
-pub(crate) fn contains(list: &HeaderList, name: &str) -> bool {
+pub fn contains(list: &HeaderList, name: &str) -> bool {
     // Step 1: A header list list contains a header name name if list contains a header whose name
     //     is a byte-case-insensitive match for name.
     list.iter().any(|(n, _)| n.eq_ignore_ascii_case(name))
@@ -708,7 +708,7 @@ pub fn is_http_token_byte(byte: u8) -> bool {
 
 /// <https://fetch.spec.whatwg.org/#header-name>
 /// A header name is a byte sequence that matches the `field-name` token production.
-pub(crate) fn is_header_name(name: &str) -> bool {
+pub fn is_header_name(name: &str) -> bool {
     !name.is_empty() && name.bytes().all(is_http_token_byte)
 }
 
@@ -971,7 +971,7 @@ pub(crate) fn validate_header_name(
 
 /// <https://fetch.spec.whatwg.org/#concept-headers-fill>
 /// To fill a Headers object headers with a given object object, run these steps:
-pub(crate) fn fill_headers(
+pub fn fill_headers(
     scope: &Scope<'_>,
     headers: &Headers<'_>,
     object: HeadersInit,
@@ -1266,7 +1266,7 @@ pub(crate) type BodyWithType<'r> = (Body, Option<ReadableStream<'r>>, Option<Cow
 /// <https://fetch.spec.whatwg.org/#response-create>
 /// To create a Response object, given a response _response_, headers guard _guard_, and realm\
 /// _realm_, run these steps:
-pub(crate) fn create_a_response_object<'r>(
+pub fn create_a_response_object<'r>(
     scope: &'r Scope<'_>,
     record: ResponseRecord,
     header_list: HeaderList,
@@ -1479,7 +1479,7 @@ fn main_fetch<'r>(
             //     status`, set _internalResponse_’s `body` to null and disregard any enqueuing
             //     toward it (if any).
             // A `data:` response is always 200, so only the method matters here.
-            let method = request.method();
+            let method = request.method().to_string();
             if method.eq_ignore_ascii_case("HEAD") || method.eq_ignore_ascii_case("CONNECT") {
                 response.clear_body();
             }

@@ -268,9 +268,12 @@ fn new_wrapper<'s>(
     borrowed: bool,
 ) -> Result<ImportedResource<'s>, ExnThrown> {
     match proto {
-        Some(proto) => js::class::create_instance_with_proto(scope, proto, |_| {
-            ImportedResourceImpl::new(type_idx, handle, borrowed)
-        }),
+        Some(proto) => js::class::create_instance_with_proto(
+            scope,
+            proto,
+            <ImportedResourceImpl as js::class::ClassDef>::property_count(),
+            |_| ImportedResourceImpl::new(type_idx, handle, borrowed),
+        ),
         None => ImportedResource::new(scope, type_idx, handle, borrowed),
     }
 }

@@ -105,38 +105,25 @@ fn exceptions_while_formatting_propagate() {
     );
 }
 
-/// JavaScript run by the console that fails without a pending exception, as terminated JavaScript
-/// does, stops the script.
+/// A time limit reached in JavaScript that the console runs stops the script.
 #[test]
-fn an_uncatchable_failure_while_formatting_stops_the_script() {
+fn a_time_limit_reached_while_formatting_stops_the_script() {
     use js::conversion::FromJSVal;
     libstarling::register_builtins();
     let rt = libstarling::runtime::Runtime::init(&libstarling::config::RuntimeConfig::default())
         .expect("runtime init");
     let scope = rt.default_global();
-    let fail = js::Function::new_callback(
-        &scope,
-        c"failUncatchably",
-        0,
-        |scope, _args, _payload| {
-            js::exception::report_uncatchable(scope);
-            Err(js::error::ExnThrown)
-        },
-        (),
-    )
-    .expect("creating the function");
-    scope
-        .global()
-        .set_property(&scope, c"failUncatchably", fail)
-        .expect("installing the function");
-    let result = js::compile::evaluate(
-        &scope,
-        "const p = new Proxy({}, { get() { failUncatchably(); } });
-         try { console.log(p); } catch {}
-         globalThis.after = true;",
-    );
-    assert!(result.is_err());
-    assert!(!js::exception::is_pending(&scope));
+    let (result, terminated) =
+        js::watchdog::with_time_limit(&scope, std::time::Duration::from_millis(50), || {
+            js::compile::evaluate(
+                &scope,
+                "const p = new Proxy({}, { get() { for (;;) {} } });
+                 try { console.log(p); } catch {}
+                 globalThis.after = true;",
+            )
+            .is_ok()
+        });
+    assert_eq!((result, terminated), (false, true));
     let after = js::compile::evaluate(&scope, "typeof after").expect("reading `after`");
     assert_eq!(String::from_jsval(&scope, after, ()).unwrap(), "undefined");
 }

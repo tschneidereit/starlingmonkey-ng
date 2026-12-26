@@ -61,7 +61,7 @@ impl BlobImpl {
     /// <https://w3c.github.io/FileAPI/#constructorBlob>, after the arguments are converted: a blob
     /// of the bytes of `blob_parts` and the type of `options`, or the error of a failed
     /// allocation of the bytes.
-    fn from_parts(
+    pub fn from_parts(
         blob_parts: Option<Vec<BlobPart<'_>>>,
         options: Option<&BlobPropertyBag>,
     ) -> Result<Self, TryReserveError> {
@@ -100,7 +100,7 @@ pub fn normalize_type(t: &str) -> String {
 
 /// <https://w3c.github.io/FileAPI/#process-blob-parts>, or the error of a failed allocation of
 /// the bytes.
-pub(crate) fn process_blob_parts(
+pub fn process_blob_parts(
     parts: Vec<BlobPart<'_>>,
     endings: Option<EndingType>,
 ) -> Result<Bytes, TryReserveError> {
@@ -377,7 +377,7 @@ impl<'s> Blob<'s> {
 
     /// <https://w3c.github.io/FileAPI/#blob-get-stream>: a readable byte stream of the blob's
     /// bytes, as one chunk.
-    fn get_stream<'r>(&self, scope: &'r Scope<'_>) -> Result<ReadableStream<'r>, ExnThrown> {
+    pub fn get_stream<'r>(&self, scope: &'r Scope<'_>) -> Result<ReadableStream<'r>, ExnThrown> {
         // Step 1: Let _stream_ be a `new` ``ReadableStream`` created in _blob_’s `relevant
         //     Realm`.
         // Step 2: `Set up` _stream_ with byte reading support.

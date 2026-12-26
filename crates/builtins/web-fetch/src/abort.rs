@@ -6,8 +6,10 @@
 //! signal aborts while the request is in flight, the fetch promise is rejected
 //! with the signal's abort reason. No-op when response delivery has completed.
 
+use crate::behavior::RequestEvent;
 use crate::body_mixin::BodyMixin;
 use crate::incoming_body::HostBackedBodyOwner;
+use crate::observe::report;
 use crate::request::Request;
 use crate::response::Response;
 use core_runtime::jsclass;
@@ -19,7 +21,7 @@ use js::gc::handle::{Heap, OptionHeapExt};
 use js::gc::scope::Scope;
 use js::native::Value;
 use js::prelude::HandleValue;
-use js::{value, Promise};
+use js::{value, Object, Promise};
 use web_globals::signals::algorithms::{add_native_abort_algorithm, remove_native_abort_algorithm};
 use web_globals::signals::{AbortSignal, AbortSignalImpl};
 
@@ -37,6 +39,8 @@ pub struct AbortFetchState {
     /// The promise of `text()` or another method that reads the response's body from the host,
     /// without a stream.
     body_promise: Option<Heap<js::promise::Promise>>,
+    /// The observer of the current request, if it has one.
+    observer: Option<Heap<js::object::Object>>,
 }
 
 #[jsmethods]
@@ -48,11 +52,22 @@ impl AbortFetchState {
             request: Some(Heap::from(request)),
             response: None,
             body_promise: None,
+            observer: None,
         }
     }
 }
 
 impl AbortFetchState<'_> {
+    /// The observer of the current request, if it has one.
+    pub(crate) fn observer<'r>(&self, scope: &'r Scope<'_>) -> Option<Object<'r>> {
+        self.data().observer.get(scope)
+    }
+
+    /// Make `observer` the observer of the current request.
+    pub(crate) fn set_observer(&self, observer: Option<Object<'_>>) {
+        self.data_mut().observer = observer.map(Heap::from);
+    }
+
     /// Record that `promise` settles once the response's body was read, so an abort rejects it.
     pub(crate) fn set_body_promise(&self, promise: Promise<'_>) {
         self.data_mut().body_promise = Some(Heap::from(promise));
@@ -184,6 +199,9 @@ fn on_abort(
     // Implemented by dropping the transport future. That future owns the outgoing body, so
     // dropping it frees that body, too.
     js::promise::cancel_pending_future(promise);
+    if let Some(observer) = state.observer(scope) {
+        report(scope, observer, RequestEvent::Aborted(reason))?;
+    }
 
     // Step 11.4: `Abort the `fetch()` call` with _p_, _request_, _responseObject_, and
     //     _requestObject_’s `signal`’s `abort reason`.

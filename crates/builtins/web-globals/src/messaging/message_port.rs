@@ -12,7 +12,7 @@ use std::rc::{Rc, Weak};
 
 use core_runtime::event_loop::{with_active_event_loop, Task, TaskId};
 use core_runtime::{webidl_interface, webidl_methods};
-use js::conversion::FromJSVal;
+use js::conversion::{ConversionError, FromJSVal};
 use js::error::ExnThrown;
 use js::gc::handle::{Heap, OptionHeapExt};
 use js::gc::scope::Scope;
@@ -70,6 +70,16 @@ pub struct MessagePort {
     /// The `[[Detached]]` internal slot, which `close()` and transferring the port set.
     #[no_trace]
     detached: bool,
+    /// Whether the task of a message is running.
+    #[no_trace]
+    dispatching: bool,
+    /// Whether `unref()` was called after the last `ref()`.
+    #[no_trace]
+    unreferenced: bool,
+    /// The task that keeps the event loop alive while the port can receive messages. See
+    /// [`super::set_node_ports`].
+    #[no_trace]
+    keep_alive: Option<super::KeepAlive>,
 }
 
 #[webidl_methods]
@@ -164,12 +174,20 @@ impl MessagePort {
     #[method]
     fn close(&self, scope: &Scope<'_>) {
         // Step 1: Set `this`'s `[[Detached]]` internal slot value to true.
-        // The messages in the port message queue are still delivered.
-        self.data_mut().detached = true;
+        // The messages in the port message queue are still delivered. If ports behave as in
+        // Node.js, they are dropped instead, unless a message of the port is being dispatched.
+        {
+            let mut data = self.data_mut();
+            if super::node_ports() && !data.detached && !data.dispatching {
+                data.queue.clear();
+            }
+            data.detached = true;
+        }
         // Step 2: If `this` is `entangled`, `disentangle` it.
         if self.data().entangled.is_some() {
             self.disentangle(scope);
         }
+        self.update_keep_alive();
     }
 
     /// <https://html.spec.whatwg.org/multipage/web-messaging.html#handler-messageport-onmessage>
@@ -185,6 +203,7 @@ impl MessagePort {
     fn set_onmessage(&self, scope: &Scope<'_>, value: HandleValue<'_>) {
         crate::events::set_event_handler(scope, self, "message", value);
         self.enable();
+        self.update_keep_alive();
     }
 
     /// <https://html.spec.whatwg.org/multipage/web-messaging.html#handler-messageport-onmessageerror>
@@ -197,6 +216,36 @@ impl MessagePort {
     #[setter]
     fn set_onmessageerror(&self, scope: &Scope<'_>, value: HandleValue<'_>) {
         crate::events::set_event_handler(scope, self, "messageerror", value);
+    }
+
+    /// Node.js's `port.ref()`: let the port keep the event loop alive again. See
+    /// <https://nodejs.org/api/worker_threads.html#portref>.
+    #[method(name = "ref")]
+    fn js_ref(&self) {
+        self.data_mut().unreferenced = false;
+        self.update_keep_alive();
+    }
+
+    /// Node.js's `port.unref()`: stop the port from keeping the event loop alive. See
+    /// <https://nodejs.org/api/worker_threads.html#portunref>.
+    #[method]
+    fn unref(&self) {
+        self.data_mut().unreferenced = true;
+        self.update_keep_alive();
+    }
+
+    /// Node.js's `port.hasRef()`: whether the port keeps the event loop alive. See
+    /// <https://nodejs.org/api/worker_threads.html#porthasref>.
+    #[method]
+    fn has_ref(&self) -> bool {
+        self.data().keep_alive.is_some()
+    }
+
+    /// Node.js's `port.hasRef()` of the port's native handle: `None` once the port is closed or
+    /// transferred, and otherwise whether the port keeps the event loop alive.
+    pub fn node_has_ref(&self) -> Option<bool> {
+        let data = self.data();
+        (!data.detached).then_some(data.keep_alive.is_some())
     }
 
     /// Whether `object` is this port.
@@ -213,6 +262,7 @@ impl MessagePort {
         }
         self.data_mut().enabled = true;
         self.queue_message_tasks();
+        self.update_keep_alive();
     }
 
     /// Queue a task in the active event loop for each message in the port message queue that has
@@ -253,6 +303,8 @@ impl MessagePort {
         //         channel.)
         self.data_mut().entangled.set(*other);
         other.data_mut().entangled.set(*self);
+        self.update_keep_alive();
+        other.update_keep_alive();
     }
 
     /// <https://html.spec.whatwg.org/multipage/web-messaging.html#disentangle>
@@ -266,6 +318,8 @@ impl MessagePort {
         //         entangled or associated with each other.
         self.data_mut().entangled = None;
         other_port.data_mut().entangled = None;
+        self.update_keep_alive();
+        other_port.update_keep_alive();
     }
 
     /// The transfer steps and transfer-receiving steps of a port in a transfer list: a new port
@@ -304,12 +358,13 @@ impl MessagePort {
             remote_port.entangle(scope, &value);
         }
         self.data_mut().detached = true;
+        self.update_keep_alive();
         Ok(value)
     }
 
     /// The steps of the task of the message whose ticket is `ticket`, from the `message port post
     /// message steps`. Does nothing if the message isn't in the port message queue, because the
-    /// port was transferred.
+    /// port was transferred or closed.
     fn run_message_task(&self, scope: &Scope<'_>, ticket: &Rc<()>) -> Result<(), ExnThrown> {
         let position = self.data().queue.iter().position(|message| {
             message
@@ -326,7 +381,10 @@ impl MessagePort {
                 .remove(position)
                 .expect("the position is in the queue"),
         );
-        self.deliver(scope, message)
+        self.data_mut().dispatching = true;
+        let result = self.deliver(scope, message);
+        self.data_mut().dispatching = false;
+        result
     }
 
     /// Deserialize `message`, which was taken out of the port message queue, and fire its event.
@@ -357,7 +415,7 @@ impl MessagePort {
                 }
                 let event =
                     MessageEvent::new_trusted(scope, "messageerror", HandleValue::null(), &[])?;
-                event_algorithms::dispatch(scope, &event, self, ScriptStackState::Empty);
+                event_algorithms::dispatch(scope, &event, self, ScriptStackState::Empty)?;
                 return Ok(());
             }
         };
@@ -369,13 +427,41 @@ impl MessagePort {
         //           ``MessageEvent``, with the ``data`` attribute initialized to _messageClone_
         //           and the ``ports`` attribute initialized to _newPorts_.
         let event = MessageEvent::new_trusted(scope, "message", message_clone, &new_ports)?;
-        event_algorithms::dispatch(scope, &event, self, ScriptStackState::Empty);
+        event_algorithms::dispatch(scope, &event, self, ScriptStackState::Empty)?;
         Ok(())
+    }
+
+    /// Queue or cancel the task that keeps the event loop alive while the port can receive
+    /// messages: while ports behave as in Node.js, and the port is started, referenced, entangled
+    /// and not detached, and has a `message` listener.
+    pub(crate) fn update_keep_alive(&self) {
+        let wanted = super::node_ports() && {
+            let data = self.data();
+            data.enabled
+                && !data.unreferenced
+                && !data.detached
+                && data.entangled.is_some()
+                && data
+                    .parent
+                    .event_listener_list
+                    .iter()
+                    .any(|listener| listener.event_type == "message")
+        };
+        let held = self.data().keep_alive.is_some();
+        if wanted && !held {
+            let keep_alive = super::KeepAlive::hold("MessagePort");
+            self.data_mut().keep_alive = keep_alive;
+        } else if !wanted && held {
+            let keep_alive = self.data_mut().keep_alive.take();
+            keep_alive.expect("checked above").release();
+        }
     }
 }
 
 /// The transfer list of the second argument of `postMessage`, which is a sequence of objects or a
-/// `StructuredSerializeOptions` dictionary. An object with an `@@iterator` method is a sequence.
+/// `StructuredSerializeOptions` dictionary. An object with an `@@iterator` method is a sequence. A
+/// value that converts to neither throws the binding error of an invalid second argument of
+/// `MessagePort.prototype.postMessage`.
 fn transfer_list<'s>(
     scope: &'s Scope<'_>,
     options: HandleValue<'_>,
@@ -385,8 +471,36 @@ fn transfer_list<'s>(
     if iterable {
         return Vec::<Object<'s>>::from_jsval_throwing(scope, options, ());
     }
-    let options = StructuredSerializeOptions::from_jsval_throwing(scope, options, ())?;
+    let options =
+        StructuredSerializeOptions::from_jsval(scope, options, ()).map_err(
+            |error| match error {
+                ConversionError::ExnPending => ExnThrown,
+                ConversionError::Failure(message) => {
+                    let site = js::class::member_site::<MessagePortImpl>(
+                        "postMessage",
+                        js::error::MemberKind::Method,
+                    );
+                    let error = js::error::BindingError::InvalidArgument {
+                        index: 1,
+                        value: options,
+                        message: &message,
+                    };
+                    js::error::throw_binding_error(scope, &site, error)
+                }
+            },
+        )?;
     Ok(options.transfer)
+}
+
+/// Update the keep-alive interest of `target` if it is a `MessagePort`, after a `message` listener
+/// was added or removed. While ports behave as in Node.js, adding one starts the port.
+pub(crate) fn message_listeners_changed(target: &EventTarget<'_>, added: bool) {
+    if let Ok(port) = target.as_object().cast::<MessagePort>() {
+        if added && super::node_ports() {
+            port.enable();
+        }
+        port.update_keep_alive();
+    }
 }
 
 /// The value of `structuredClone(value, { transfer })`: `value` serialized with `transfer`, which

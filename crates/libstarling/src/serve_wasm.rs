@@ -25,7 +25,7 @@ use platform::http::{HostErrorCode, HostRequest, HostResponse};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::AtomicU64;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 js::instance_local! {
     /// The JS runtime and its raw context, created once. The single global's realm is entered for
@@ -53,19 +53,27 @@ js::instance_local! {
     /// `Driving` must notify, or a waiter in [`ensure_started`] sleeps through it.
     static STARTUP_CHANGED: event_listener::Event = const { event_listener::Event::new() };
 
-    /// The event loop of the script's top level if it only has timers left, set aside until the next
-    /// [`KeepAlive`] (see [`run_while_needed`]).
-    static PARKED: RefCell<Option<OwnedInvocation>> = const { RefCell::new(None) };
+    /// The event loops that only have timers left, set aside until the next [`KeepAlive`] (see
+    /// [`run_while_needed`]).
+    static PARKED: RefCell<Vec<ParkedLoop>> = const { RefCell::new(Vec::new()) };
 
     /// The number of [`KeepAlive`]s.
     static KEPT_ALIVE_BY: Cell<usize> = const { Cell::new(0) };
 
-    /// Notified when the last [`KeepAlive`] is dropped.
-    static KEEP_ALIVE_ENDED: event_listener::Event = const { event_listener::Event::new() };
+    /// Notified when the first [`KeepAlive`] is created, and when the last is dropped.
+    static KEPT_ALIVE_CHANGED: event_listener::Event = const { event_listener::Event::new() };
 
     /// Set while a Wizer snapshot is being taken, so it is set in the snapshot and the resumed
     /// instance can tell it came from one. See [`fix_up_after_resume`].
     static RESUMED_FROM_SNAPSHOT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// An event loop in [`PARKED`].
+struct ParkedLoop {
+    invocation: OwnedInvocation,
+    /// What is left of its policy.
+    policy: LoopPolicy,
+    since: Instant,
 }
 
 /// The startup event loop's lifecycle.
@@ -154,8 +162,8 @@ fn start_runtime(
     let mut config = RuntimeConfig::from_env().map_err(|e| e.to_string())?;
     config.pre_initialize = pre_initialize;
     config.validate_serve_timeouts()?;
-    super::apply_pre_init_config(&config)?;
     crate::register_builtins();
+    super::apply_pre_init_config(&config)?;
     #[cfg(target_env = "p3")]
     if config.debug.is_some() {
         super::canonicalize_script_path(&mut config);
@@ -217,11 +225,13 @@ pub fn keep_startup_loop_for_snapshot(startup: OwnedInvocation) {
 }
 
 /// Prepare the instance for a request to an application's own HTTP handler export, which
-/// [`ensure_started`] doesn't run for: hand the event loop [`keep_startup_loop_for_snapshot`] kept
-/// in the snapshot this instance resumed from to [`keep_startup_loop_running`], if nothing has
-/// taken it yet. Must be called from an async export, whose executor polls the task this spawns.
-/// The returned [`KeepAlive`] is dropped once the request is done.
+/// [`ensure_started`] doesn't run for: record that the runtime serves requests, and hand the event
+/// loop [`keep_startup_loop_for_snapshot`] kept in the snapshot this instance resumed from to
+/// [`keep_startup_loop_running`], if nothing has taken it yet. Must be called from an async export,
+/// whose executor polls the task this spawns. The returned [`KeepAlive`] is dropped once the
+/// request is done.
 pub fn prepare_raw_request() -> Box<dyn std::any::Any> {
+    core_runtime::event_loop::set_serving_requests();
     let Some((_, raw_cx)) = installed_runtime() else {
         return Box::new(());
     };
@@ -455,6 +465,8 @@ pub fn prepare_for_snapshot() {
     }
     // SAFETY: stopping the recording has no precondition.
     unsafe { js::stack::record_origins(None) };
+    #[cfg(target_env = "p3")]
+    platform::tls::prepare_default_certificates();
 
     RESUMED_FROM_SNAPSHOT.with(|resumed| resumed.set(true));
     platform::clock::record_snapshot_reading();
@@ -696,7 +708,11 @@ async fn ensure_started(raw_cx: *mut js::native::RawJSContext) -> Result<(), Sta
                 STARTUP.with(|cell| *cell.borrow_mut() = Startup::Done);
                 STARTUP_CHANGED.with(|changed| changed.notify(usize::MAX));
                 match failed {
-                    Ok(()) => keep_startup_loop_running(raw_cx, invocation),
+                    Ok(()) => {
+                        let event_loop = invocation.state().event_loop();
+                        core_runtime::event_loop::let_startup_finish(event_loop);
+                        keep_startup_loop_running(raw_cx, invocation);
+                    }
                     Err(_) => invocation.state().event_loop().cancel_pending_futures(),
                 }
                 return failed.map_err(|_| StartupFailed);
@@ -750,17 +766,30 @@ fn report_missing_fetch_listener(
     }
 }
 
-/// Work that keeps the instance alive: a request until its `waitUntil` work is done, or the event loop
-/// of the script's top level while it has work other than timers.
-struct KeepAlive(());
+/// Work that keeps the instance alive: a request until its `waitUntil` work is done, or an event loop
+/// that has work other than timers.
+pub struct KeepAlive(());
 
 impl KeepAlive {
-    /// Start keeping the instance alive, and continue running the event loop in [`PARKED`]. Must be
-    /// called from an async export, whose executor polls the task this spawns.
+    /// Start keeping the instance alive, and continue running the event loops in [`PARKED`]. Must
+    /// be called from an async export, whose executor polls the tasks this spawns.
     fn start(raw_cx: *mut js::native::RawJSContext) -> Self {
-        KEPT_ALIVE_BY.with(|count| count.set(count.get() + 1));
-        if let Some(invocation) = PARKED.with(|parked| parked.borrow_mut().take()) {
-            keep_startup_loop_running(raw_cx, invocation);
+        if KEPT_ALIVE_BY.with(|count| count.replace(count.get() + 1)) == 0 {
+            KEPT_ALIVE_CHANGED.with(|changed| changed.notify(usize::MAX));
+        }
+        for parked in PARKED.with(|loops| std::mem::take(&mut *loops.borrow_mut())) {
+            let ParkedLoop {
+                invocation,
+                policy,
+                since,
+            } = parked;
+            if policy.idle.is_some_and(|limit| since.elapsed() >= limit) {
+                continue;
+            }
+            // SAFETY: as in `keep_startup_loop_running`.
+            platform::task::spawn_background(async move {
+                unsafe { run_while_needed(raw_cx, invocation, policy).await }
+            });
         }
         KeepAlive(())
     }
@@ -773,15 +802,16 @@ impl Drop for KeepAlive {
             count.get()
         });
         if count == 0 {
-            KEEP_ALIVE_ENDED.with(|changed| changed.notify(usize::MAX));
+            KEPT_ALIVE_CHANGED.with(|changed| changed.notify(usize::MAX));
         }
     }
 }
 
 /// Keep driving the content script's own event loop, on a task of its own, for as long as it has
 /// work: an instance serves many requests, and the script expects a promise chain its top level
-/// left behind to keep making progress between them. Timers don't count as work: they run while
-/// something else keeps the instance alive (see [`run_while_needed`]).
+/// left behind to keep making progress between them. Unreferenced futures count as work, as they
+/// do in a Node.js process whose server is listening. Timers don't: they run while something else
+/// keeps the instance alive (see [`run_while_needed`]).
 ///
 /// The task also keeps the loop from being dropped with async-promise futures still pending,
 /// which [`EventLoop::cancel_pending_futures`] documents as forbidden: it holds the invocation
@@ -794,14 +824,32 @@ fn keep_startup_loop_running(raw_cx: *mut js::native::RawJSContext, invocation: 
         // SAFETY: `runtime` entered the default global's realm for the process lifetime, and
         // `raw_cx` outlives this task, since the runtime is held in a process-lifetime
         // thread-local.
-        unsafe { run_while_needed(raw_cx, invocation).await }
+        let policy = LoopPolicy {
+            is_busy_startup: true,
+            timers: Some(Duration::ZERO),
+            idle: None,
+        };
+        unsafe { run_while_needed(raw_cx, invocation, policy).await }
     });
+}
+
+/// How [`run_while_needed`] runs an event loop.
+#[derive(Clone, Copy)]
+struct LoopPolicy {
+    /// Whether this is the loop of the script's top level, and it still had referenced work.
+    is_busy_startup: bool,
+    /// How long the loop's one-shot timers can still keep the instance alive if nothing else does,
+    /// or `None` for no limit.
+    timers: Option<Duration>,
+    /// The work is abandoned once no request was in flight for this long.
+    idle: Option<Duration>,
 }
 
 /// Run the event loop of `invocation` until it has no work left. While it has work other than
 /// timers, it keeps the instance alive with a [`KeepAlive`]. Timers run while a [`KeepAlive`] exists,
-/// and the loop is moved to [`PARKED`] otherwise: a host keeps an instance as long as a task is
-/// running in it, so a task that waits for a timer would keep the instance alive.
+/// and otherwise as long as `policy` allows if a referenced one-shot timer is among them. After that,
+/// the loop is added to [`PARKED`]: a host keeps an instance as long as a task is running in it, so
+/// a task that waits for a timer would keep the instance alive.
 ///
 /// # Safety
 ///
@@ -810,25 +858,77 @@ fn keep_startup_loop_running(raw_cx: *mut js::native::RawJSContext, invocation: 
 async unsafe fn run_while_needed(
     raw_cx: *mut js::native::RawJSContext,
     invocation: OwnedInvocation,
+    policy: LoopPolicy,
 ) {
-    use core_runtime::event_loop::{run_to_completion, run_until_timers};
+    use core_runtime::event_loop::{
+        run_one_shot_timers, run_to_completion, run_until, run_until_empty, run_until_timers,
+        trace_startup_finished,
+    };
+    use futures_lite::future::or;
     let event_loop = invocation.state().event_loop();
     let sleep = platform::clock::sleep;
-    loop {
-        // SAFETY: guaranteed by this function's caller, here and below.
-        let work = unsafe { run_until_timers(raw_cx, event_loop, sleep) };
-        keep_alive_while_pending(raw_cx, work).await;
-        if event_loop.is_stopped() || event_loop.is_empty() {
-            return;
+    let work = async {
+        let mut policy = policy;
+        loop {
+            // SAFETY: guaranteed by this function's caller, here and below.
+            if policy.is_busy_startup {
+                let stop = |_: &js::gc::scope::Scope<'_>| event_loop.only_waits_for_timers();
+                let work = unsafe { run_until(raw_cx, event_loop, sleep, stop) };
+                keep_alive_while_pending(raw_cx, work).await;
+                if !event_loop.is_alive() {
+                    policy.is_busy_startup = false;
+                    trace_startup_finished();
+                    continue;
+                }
+            } else {
+                let work = unsafe { run_until_timers(raw_cx, event_loop, sleep) };
+                keep_alive_while_pending(raw_cx, work).await;
+            }
+            if event_loop.is_stopped() || event_loop.is_empty() {
+                return None;
+            }
+
+            let changed = KEPT_ALIVE_CHANGED.with(event_listener::Event::listen);
+            if KEPT_ALIVE_BY.with(Cell::get) > 0 {
+                if event_loop.is_alive() {
+                    let timers = unsafe { run_to_completion(raw_cx, event_loop, sleep) };
+                    or(timers, changed).await;
+                } else {
+                    let timers = unsafe { run_until_empty(raw_cx, event_loop, sleep) };
+                    or(timers, changed).await;
+                }
+                continue;
+            }
+
+            if policy.timers == Some(Duration::ZERO) || !event_loop.has_one_shot_timer() {
+                return Some(policy);
+            }
+            let since = Instant::now();
+            let timers = unsafe { run_one_shot_timers(raw_cx, event_loop, sleep) };
+            let timers = or(timers, changed);
+            match policy.timers {
+                Some(limit) => or(timers, sleep(limit)).await,
+                None => timers.await,
+            }
+            let elapsed = since.elapsed();
+            policy.timers = policy.timers.map(|limit| limit.saturating_sub(elapsed));
         }
-        let ended = KEEP_ALIVE_ENDED.with(event_listener::Event::listen);
-        if KEPT_ALIVE_BY.with(Cell::get) == 0 {
-            break;
+    };
+    let abandoned = async {
+        crate::serve_common::no_request_for(policy.idle, &sleep).await;
+        None
+    };
+    match or(work, abandoned).await {
+        Some(policy) => {
+            let parked = ParkedLoop {
+                invocation,
+                policy,
+                since: Instant::now(),
+            };
+            PARKED.with(|loops| loops.borrow_mut().push(parked));
         }
-        let timers = unsafe { run_to_completion(raw_cx, event_loop, sleep) };
-        futures_lite::future::or(timers, ended).await;
+        None => event_loop.cancel_pending_futures(),
     }
-    PARKED.with(|parked| *parked.borrow_mut() = Some(invocation));
 }
 
 /// Run `work`, and keep the instance alive if it doesn't complete at once.
@@ -871,6 +971,7 @@ pub async fn handle(wasi_request: HostRequest) -> Result<HostResponse, HostError
     if ensure_started(raw_cx).await.is_err() {
         return Ok(error_response(500, "Internal Server Error", None).0);
     }
+    core_runtime::event_loop::set_serving_requests();
     dispatch_request(runtime, raw_cx, wasi_request, timeouts).await
 }
 
@@ -915,6 +1016,7 @@ async fn dispatch_request(
         headers,
         body,
         content_length,
+        None,
         platform::clock::sleep,
         &clock,
     )
@@ -998,16 +1100,29 @@ async fn dispatch_request(
             // and the limit above expiring are the same deadline enforced in two places, so on an
             // ordinary body timeout they expire together and either may be reported first. The
             // request's `waitUntil` window must not depend on which.
-            crate::serve_common::drain_lifetime_work(
-                raw_cx,
-                invocation.state().event_loop(),
-                platform::clock::sleep,
-                &clock,
-            )
-            .await;
+            if runtime.node_compat() {
+                // A Node.js server finishes the work it started for a request. Its event loop keeps
+                // the instance alive while it has work.
+                drop(keep_alive);
+                let timeouts = clock.end();
+                let policy = LoopPolicy {
+                    is_busy_startup: false,
+                    timers: timeouts.timers,
+                    idle: timeouts.waituntil,
+                };
+                run_while_needed(raw_cx, invocation, policy).await;
+            } else {
+                crate::serve_common::drain_lifetime_work(
+                    raw_cx,
+                    invocation.state().event_loop(),
+                    platform::clock::sleep,
+                    clock,
+                    false,
+                )
+                .await;
+                drop(keep_alive);
+            }
         }
-        drop(invocation);
-        drop(keep_alive);
     });
 
     Ok(response)

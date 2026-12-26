@@ -45,45 +45,45 @@
     "status": "PASS"
   },
   "ECDH derivation with 256 as 'length' parameter": {
-    "status": "FAIL"
+    "status": "PASS"
   },
   "ECDH derivation with 384 as 'length' parameter": {
-    "status": "FAIL"
+    "status": "PASS"
   },
   "ECDH derivation with 230 as 'length' parameter": {
-    "status": "FAIL"
+    "status": "PASS"
   },
   "ECDH derivation with 0 as 'length' parameter": {
-    "status": "FAIL"
+    "status": "PASS"
   },
   "ECDH derivation with null as 'length' parameter": {
-    "status": "FAIL"
+    "status": "PASS"
   },
   "ECDH derivation with undefined as 'length' parameter": {
-    "status": "FAIL"
+    "status": "PASS"
   },
   "ECDH derivation with omitted as 'length' parameter": {
-    "status": "FAIL"
+    "status": "PASS"
   },
   "X25519 derivation with 256 as 'length' parameter": {
-    "status": "FAIL"
+    "status": "PASS"
   },
   "X25519 derivation with 384 as 'length' parameter": {
-    "status": "FAIL"
+    "status": "PASS"
   },
   "X25519 derivation with 230 as 'length' parameter": {
-    "status": "FAIL"
+    "status": "PASS"
   },
   "X25519 derivation with 0 as 'length' parameter": {
-    "status": "FAIL"
+    "status": "PASS"
   },
   "X25519 derivation with null as 'length' parameter": {
-    "status": "FAIL"
+    "status": "PASS"
   },
   "X25519 derivation with undefined as 'length' parameter": {
-    "status": "FAIL"
+    "status": "PASS"
   },
   "X25519 derivation with omitted as 'length' parameter": {
-    "status": "FAIL"
+    "status": "PASS"
   }
 }

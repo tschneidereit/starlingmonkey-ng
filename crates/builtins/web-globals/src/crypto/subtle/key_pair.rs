@@ -336,7 +336,7 @@ pub(super) fn export_key(
             PublicKey::Ec(key) => ExportedKey::Bytes(key.point(false)),
             PublicKey::Ed25519(key) | PublicKey::X25519(key) => ExportedKey::Bytes(key.to_vec()),
             // Step 3: Otherwise: throw a NotSupportedError.
-            PublicKey::Rsa(_) => {
+            PublicKey::Rsa(_) | PublicKey::Dh(_) => {
                 let name = algorithm.name();
                 let message = format!("Unable to export {name} public key using {format} format");
                 return Err(not_supported(scope, &message));

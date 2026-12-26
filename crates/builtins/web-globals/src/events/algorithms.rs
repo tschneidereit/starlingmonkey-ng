@@ -7,7 +7,7 @@
 
 use std::cell::Cell;
 
-use js::conversion::{ConversionError, FromJSVal};
+use js::conversion::{ConversionError, FromJSVal, ToJSVal};
 use js::error::{throw_type_error, ExnThrown};
 use js::gc::handle::Heap;
 use js::gc::scope::Scope;
@@ -16,7 +16,7 @@ use js::{Function, Object};
 use smallvec::SmallVec;
 
 use super::event::Event;
-use super::event_target::{EventListener, EventTarget, EventTargetImpl};
+use super::event_target::{has_listener_extension, EventListener, EventTarget, EventTargetImpl};
 use crate::signals::abort_signal::AbortSignal;
 use crate::signals::algorithms as signal_algorithms;
 
@@ -161,8 +161,9 @@ pub(crate) fn flatten_more_options<'s>(
 /// Read the `signal` member of an `addEventListener` options dictionary.
 ///
 /// An absent or `undefined` member yields `None`; any present value is
-/// converted to `AbortSignal`, throwing a `TypeError` for `null` or any other
-/// non-`AbortSignal` value.
+/// converted to `AbortSignal`. `null` and any other non-`AbortSignal` value
+/// throw the binding error of an invalid third argument of `addEventListener`,
+/// with the member's value.
 fn read_signal_option<'s>(
     scope: &'s Scope<'_>,
     options: &Object<'_>,
@@ -174,7 +175,16 @@ fn read_signal_option<'s>(
     match AbortSignal::from_jsval(scope, val, ()) {
         Ok(signal) => Ok(Some(signal)),
         Err(ConversionError::Failure(_)) => {
-            Err(throw_type_error(scope, c"signal must be an AbortSignal"))
+            let error = js::error::BindingError::InvalidArgument {
+                index: 2,
+                value: val,
+                message: c"signal must be an AbortSignal",
+            };
+            let site = js::class::member_site::<EventTargetImpl>(
+                "addEventListener",
+                js::error::MemberKind::Method,
+            );
+            Err(js::error::throw_binding_error(scope, &site, error))
         }
         Err(ConversionError::ExnPending) => {
             // Propagate any exception thrown by the conversion (e.g. from a proxy trap).
@@ -187,21 +197,32 @@ fn read_signal_option<'s>(
 ///
 /// To add an event listener, given an EventTarget object eventTarget and an
 /// event listener listener, run these steps:
-pub(crate) fn add_an_event_listener(
+///
+/// Returns whether the listener was appended to the event listener list.
+///
+/// A `retainer` makes the listener weak, and `resists_stop` makes it run after
+/// `stopImmediatePropagation()`, as [`ListenerExtension`] describes.
+///
+/// [`ListenerExtension`]: super::event_target::ListenerExtension
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn add_an_event_listener<'s>(
+    scope: &'s Scope<'_>,
     target: &EventTarget<'_>,
-    event_type: String,
-    callback: Object<'_>,
+    event_type: &str,
+    callback: Object<'s>,
     capture: bool,
     passive: Option<bool>,
     once: bool,
     signal: Option<AbortSignal<'_>>,
-) {
+    retainer: Option<HandleValue<'_>>,
+    resists_stop: bool,
+) -> Result<bool, ExnThrown> {
     // Step 1: (ServiceWorkerGlobalScope warning — not applicable.)
 
     // Step 2: If _listener_'s `signal` is non-null and is `aborted`, then return.
     if let Some(signal) = &signal {
         if signal.aborted() {
-            return;
+            return Ok(false);
         }
     }
 
@@ -215,25 +236,24 @@ pub(crate) fn add_an_event_listener(
     //         whose `type` is _listener_'s `type`, `callback` is _listener_'s `callback`, and
     //         `capture` is _listener_'s `capture`, then `append` _listener_ to _eventTarget_'s
     //         `event listener list`.
-    let existing_id = target
-        .data()
-        .event_listener_list
-        .iter()
-        .find(|l| {
-            !l.handler
-                && l.event_type == event_type
-                && l.capture == capture
-                && l.callback.eq_stack(&callback)
-        })
-        .map(|l| l.id);
+    let existing_id = find_listener(scope, target, event_type, &callback, capture)?;
     let listener_id = match existing_id {
         Some(id) => id,
         None => {
+            let stored = match retainer {
+                Some(retainer) => {
+                    retain_weak_callback(scope, retainer, callback)?;
+                    *js::WeakRef::new(scope, callback)?
+                }
+                None => callback,
+            };
             let id = next_listener_id();
             target.data_mut().event_listener_list.push(EventListener {
                 id,
-                event_type,
-                callback: Heap::from(callback),
+                event_type: event_type.to_string(),
+                callback: Heap::from(stored),
+                weak: retainer.is_some(),
+                resists_stop,
                 capture,
                 passive,
                 once,
@@ -248,6 +268,86 @@ pub(crate) fn add_an_event_listener(
     if let Some(signal) = signal {
         signal_algorithms::add_listener_removal_algorithm(&signal, target, listener_id);
     }
+    Ok(existing_id.is_none())
+}
+
+/// The marker type of the realm's `WeakMap` from the retainer of each weak listener to the
+/// listener's callback, which is created with the first weak listener.
+struct WeakListenerRetainers;
+
+/// Make `retainer` keep `callback` alive. Throws a `TypeError` if `retainer` isn't an object.
+fn retain_weak_callback(
+    scope: &Scope<'_>,
+    retainer: HandleValue<'_>,
+    callback: Object<'_>,
+) -> Result<(), ExnThrown> {
+    let retainers = js::class::realm_object::<WeakListenerRetainers>(scope)
+        .and_then(|retainers| retainers.cast::<js::WeakMap>().ok());
+    let retainers = match retainers {
+        Some(retainers) => retainers,
+        None => {
+            let retainers = js::WeakMap::new(scope)?;
+            js::class::register_realm_object::<WeakListenerRetainers>(scope, *retainers);
+            retainers
+        }
+    };
+    retainers.insert(scope, retainer, callback.to_jsval_throwing(scope)?)
+}
+
+/// The callback object of a listener whose `callback` is `stored`: `stored`, or for a `weak`
+/// listener the target of the `WeakRef` `stored`, which is `None` once it was collected.
+pub(crate) fn listener_callback<'s>(
+    scope: &'s Scope<'_>,
+    stored: Object<'s>,
+    weak: bool,
+) -> Result<Option<Object<'s>>, ExnThrown> {
+    if !weak {
+        return Ok(Some(stored));
+    }
+    match stored.cast::<js::WeakRef>() {
+        Ok(weak_ref) => weak_ref.target(scope),
+        Err(_) => Ok(None),
+    }
+}
+
+/// The id of the listener in `target`'s event listener list, other than an event handler's,
+/// whose `type` is `event_type`, `callback` is `callback` and `capture` is `capture`. Removes the
+/// weak listeners for `event_type` whose callback was collected.
+fn find_listener(
+    scope: &Scope<'_>,
+    target: &EventTarget<'_>,
+    event_type: &str,
+    callback: &Object<'_>,
+    capture: bool,
+) -> Result<Option<u64>, ExnThrown> {
+    let mut found = None;
+    let mut weak: SmallVec<[(u64, bool, Object<'_>); 4]> = SmallVec::new();
+    for listener in target
+        .data()
+        .event_listener_list
+        .iter()
+        .filter(|l| !l.handler && l.event_type == event_type)
+    {
+        if listener.weak {
+            weak.push((listener.id, listener.capture, listener.callback.get(scope)));
+        } else if listener.capture == capture && listener.callback.eq_stack(callback) {
+            found = Some(listener.id);
+        }
+    }
+    let mut collected: SmallVec<[u64; 4]> = SmallVec::new();
+    for (id, listener_capture, stored) in weak {
+        match listener_callback(scope, stored, true)? {
+            None => collected.push(id),
+            Some(object) if listener_capture == capture && object.as_raw() == callback.as_raw() => {
+                found.get_or_insert(id);
+            }
+            Some(_) => {}
+        }
+    }
+    for id in collected {
+        remove_an_event_listener_by_id(target, id);
+    }
+    Ok(found)
 }
 
 /// <https://dom.spec.whatwg.org/#remove-an-event-listener>
@@ -255,11 +355,12 @@ pub(crate) fn add_an_event_listener(
 /// To remove an event listener, given an EventTarget object eventTarget and an
 /// event listener listener, run these steps:
 pub(crate) fn remove_an_event_listener(
-    target: &mut EventTargetImpl,
+    scope: &Scope<'_>,
+    target: &EventTarget<'_>,
     event_type: &str,
     callback: &Object<'_>,
     capture: bool,
-) {
+) -> Result<(), ExnThrown> {
     // Step 1: (ServiceWorkerGlobalScope warning — not applicable.)
 
     // Step 2: Set _listener_'s `removed` to true and `remove` _listener_ from _eventTarget_'s
@@ -267,12 +368,10 @@ pub(crate) fn remove_an_event_listener(
     //         live pointer (see `add_an_event_listener`).
     //         Listeners have no `removed` flag: dispatch re-locates each listener in the live
     //         list by id, so it skips any listener that is no longer in the list.
-    target.event_listener_list.retain(|l| {
-        l.handler
-            || !(l.event_type == event_type
-                && l.capture == capture
-                && l.callback.eq_stack(callback))
-    });
+    if let Some(id) = find_listener(scope, target, event_type, callback, capture)? {
+        remove_an_event_listener_by_id(target, id);
+    }
+    Ok(())
 }
 
 /// <https://html.spec.whatwg.org/multipage/webappapis.html#getting-the-current-value-of-the-event-handler>:
@@ -317,6 +416,8 @@ pub fn set_event_handler(
             id: next_listener_id(),
             event_type: event_type.to_string(),
             callback: Heap::from(handler),
+            weak: false,
+            resists_stop: false,
             capture: false,
             passive: None,
             once: false,
@@ -334,8 +435,22 @@ pub fn set_event_handler(
 /// This is the concrete action of the abort algorithm registered by
 /// "add an event listener" step 6: it removes a specific listener identified by
 /// its id (never reused), regardless of its type, callback, or capture.
+///
+/// Also updates the keep-alive interest of a `MessagePort` that loses a `message` listener.
 pub(crate) fn remove_an_event_listener_by_id(target: &EventTarget<'_>, id: u64) {
-    target.data_mut().event_listener_list.retain(|l| l.id != id);
+    let is_message = {
+        let mut data = target.data_mut();
+        let list = &mut data.event_listener_list;
+        let Some(position) = list.iter().position(|l| l.id == id) else {
+            return;
+        };
+        let is_message = list[position].event_type == "message";
+        list.remove(position);
+        is_message
+    };
+    if is_message {
+        crate::messaging::message_port::message_listeners_changed(target, false);
+    }
 }
 
 /// Whether the JavaScript execution context stack is empty, for [clean up after running script] to
@@ -377,12 +492,15 @@ impl ScriptStackState {
 ///
 /// This is a simplified implementation handling only AT_TARGET dispatch
 /// (no shadow DOM, no capturing/bubbling phase, no activation behavior).
+///
+/// Returns `Err` without a pending exception if a listener failed without one, as terminated
+/// JavaScript does. The event's flags are reset as in step 10 in that case too.
 pub(crate) fn dispatch(
     scope: &Scope<'_>,
     event: &Event<'_>,
     target: &EventTarget<'_>,
     script_stack_state: ScriptStackState,
-) -> bool {
+) -> Result<bool, ExnThrown> {
     // Step 1: Set _event_'s `dispatch flag`.
     event.start_dispatching();
 
@@ -391,7 +509,7 @@ pub(crate) fn dispatch(
     // Step 6: Simplified — set target and invoke at AT_TARGET only.
     event.data_mut().target = Some(Heap::from(*target));
 
-    invoke_listeners(scope, event, target, script_stack_state);
+    let invoked = invoke_listeners(scope, event, target, script_stack_state);
 
     // Step 7: Set _event_'s ``eventPhase`` attribute to ``NONE``.
     // (Omitted)
@@ -405,26 +523,29 @@ pub(crate) fn dispatch(
     // Step 10: Unset _event_'s `dispatch flag`, `stop propagation flag`, and `stop immediate
     //          propagation flag`.
     event.stop_dispatching();
+    invoked?;
 
     // Step 11: (clearTargets — not applicable without shadow DOM.)
     // Step 12: (activation behavior — not applicable.)
 
     // Step 13: Return false if _event_'s `canceled flag` is set; otherwise true.
-    !event.is_canceled()
+    Ok(!event.is_canceled())
 }
 
 /// Invoke event listeners on a single target.
 ///
 /// Based on the "inner invoke" algorithm:
 /// <https://dom.spec.whatwg.org/#concept-event-listener-inner-invoke>
+///
+/// Returns `Err` from [`report_listener_failure`] without running the remaining listeners.
 fn invoke_listeners(
     scope: &Scope<'_>,
     event: &Event<'_>,
     target: &EventTarget<'_>,
     script_stack_state: ScriptStackState,
-) {
+) -> Result<(), ExnThrown> {
     if event.is_propagation_stopped() {
-        return;
+        return Ok(());
     }
 
     // Snapshot the ids and options of the listeners for the event's type, so listeners added
@@ -434,6 +555,7 @@ fn invoke_listeners(
         id: u64,
         passive: Option<bool>,
         once: bool,
+        resists_stop: bool,
     }
 
     let snapshots: SmallVec<[ListenerSnapshot; 8]> = {
@@ -447,11 +569,16 @@ fn invoke_listeners(
                 id: l.id,
                 passive: l.passive,
                 once: l.once,
+                resists_stop: l.resists_stop,
             })
             .collect()
     };
 
     for snap in &snapshots {
+        if event.is_immediate_propagation_stopped() && !snap.resists_stop {
+            continue;
+        }
+
         // Re-locate the listener in the live list; it may have been removed by
         // a previous callback.
         let Some(pos) = target
@@ -464,16 +591,32 @@ fn invoke_listeners(
         };
 
         // Root the callback before a `once` removal drops the listener's `Heap`.
-        let (callback, handler) = {
+        let (stored, handler, weak) = {
             let data = target.data();
             let listener = &data.event_listener_list[pos];
-            (listener.callback.get(scope), listener.handler)
+            (
+                listener.callback.get(scope),
+                listener.handler,
+                listener.weak,
+            )
         };
 
         // If listener's `once` is true, remove it.
         if snap.once {
-            target.data_mut().event_listener_list.remove(pos);
+            remove_an_event_listener_by_id(target, snap.id);
         }
+
+        let callback = match listener_callback(scope, stored, weak) {
+            Ok(Some(callback)) => callback,
+            Ok(None) => {
+                remove_an_event_listener_by_id(target, snap.id);
+                continue;
+            }
+            Err(ExnThrown) => {
+                report_listener_failure(scope)?;
+                continue;
+            }
+        };
 
         // Set in-passive-listener flag if passive.
         if snap.passive == Some(true) {
@@ -485,17 +628,37 @@ fn invoke_listeners(
         if call && call_event_listener(scope, target, callback, event).is_err() {
             // Per the spec, exceptions from event listeners are "reported"
             // but do not stop event dispatch.
-            js::exception::report_and_clear(scope, "event listener");
+            if let Err(error) = report_listener_failure(scope) {
+                event.set_in_passive_listener(false);
+                return Err(error);
+            }
         }
 
         script_stack_state.clean_up_after_running_script(scope);
 
         event.set_in_passive_listener(false);
-
-        if event.is_immediate_propagation_stopped() {
-            break;
-        }
     }
+    Ok(())
+}
+
+/// Report the pending exception of a listener and clear it. If a [`ListenerExtension`] is
+/// registered, a tick rethrows the exception, as in Node.js, which reports it as uncaught. Without
+/// an extension, and in a global without a tick queue, it is printed. A failure without a pending
+/// exception, such as terminated JavaScript, isn't reported and is returned as `Err`.
+///
+/// [`ListenerExtension`]: super::event_target::ListenerExtension
+fn report_listener_failure(scope: &Scope<'_>) -> Result<(), ExnThrown> {
+    if has_listener_extension() {
+        let error = js::exception::take_pending(scope).ok_or(ExnThrown)?;
+        if js::jobs::queue_throw(scope, error).is_ok() {
+            return Ok(());
+        }
+        js::exception::throw_value(scope, error);
+    } else if !js::exception::is_pending(scope) {
+        return Err(ExnThrown);
+    }
+    js::exception::report_and_clear(scope, "event listener");
+    Ok(())
 }
 
 /// <https://webidl.spec.whatwg.org/#call-a-user-objects-operation>, for the
@@ -548,5 +711,5 @@ pub(crate) fn fire_an_event(
 
     // Step 5: Return the result of `dispatching` _event_ at _target_, with _legacy target override
     //         flag_ set if set.
-    Ok(dispatch(scope, &event, target, script_stack_state))
+    dispatch(scope, &event, target, script_stack_state)
 }

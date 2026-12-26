@@ -226,6 +226,55 @@ fn dispatch_removes_once_listeners_from_the_list() {
     assert_eq!(target.listener_count(), 1);
 }
 
+/// An event whose propagation was stopped before dispatch runs no listener, and dispatch clears
+/// the stop propagation flag.
+#[test]
+fn dispatching_a_stopped_event_runs_no_listener() {
+    assert_eq!(
+        eval(
+            "const t = new EventTarget();
+             let called = 0;
+             t.addEventListener('x', () => called++);
+             const e = new Event('x');
+             e.stopPropagation();
+             [t.dispatchEvent(e), called, e.cancelBubble].join()"
+        ),
+        "true,0,false"
+    );
+}
+
+/// A time limit reached in a listener stops the script that dispatched the event, and the
+/// event's dispatch flag is unset afterwards.
+#[test]
+fn a_time_limit_reached_in_a_listener_stops_the_script() {
+    setup();
+    let rt = Runtime::init(&RuntimeConfig::default()).expect("runtime init");
+    let scope = rt.default_global();
+    let (result, terminated) =
+        js::watchdog::with_time_limit(&scope, std::time::Duration::from_millis(50), || {
+            js::compile::evaluate(
+                &scope,
+                "globalThis.t = new EventTarget();
+                 globalThis.e = new Event('x');
+                 t.addEventListener('x', () => { for (;;) {} }, { once: true });
+                 t.addEventListener('x', () => { globalThis.second = true; });
+                 try { t.dispatchEvent(e); } catch {}
+                 globalThis.after = true;",
+            )
+            .is_ok()
+        });
+    assert_eq!((result, terminated), (false, true));
+    let value = js::compile::evaluate(
+        &scope,
+        "[typeof second, typeof after, t.dispatchEvent(e)].join()",
+    )
+    .expect("reading the results");
+    assert_eq!(
+        String::from_jsval(&scope, value, ()).unwrap(),
+        "undefined,undefined,true"
+    );
+}
+
 // ── CustomEvent ──
 //
 // The only enabled WPT touching CustomEvent is one assertion in

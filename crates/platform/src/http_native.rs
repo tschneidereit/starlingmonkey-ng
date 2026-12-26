@@ -6,7 +6,8 @@
 use futures_lite::StreamExt as _;
 
 use crate::http::{
-    send_on, BodyBytes, Error, OutgoingBody, Request, Response, BODY_CHANNEL_CAPACITY,
+    send_on, BodyBytes, Cause, Error, Operation, OutgoingBody, Request, Response, SharedTrailers,
+    Trailers, BODY_CHANNEL_CAPACITY,
 };
 
 thread_local! {
@@ -27,7 +28,7 @@ thread_local! {
 pub async fn send(request: Request) -> Result<Response, Error> {
     let client = CLIENT.with(|c| c.clone());
     let method = reqwest::Method::from_bytes(request.method.as_bytes())
-        .map_err(|e| Error(format!("invalid method: {e}")))?;
+        .map_err(|e| Error::new(format!("invalid method: {e}")))?;
     let mut builder = client.request(method, &request.url);
     for (name, value) in &request.headers {
         builder = builder.header(name.as_str(), crate::http::isomorphic_encode(value));
@@ -43,12 +44,15 @@ pub async fn send(request: Request) -> Result<Response, Error> {
                 NativeBody::Transport(response) => {
                     builder.body(reqwest::Body::wrap_stream(response.bytes_stream()))
                 }
-                NativeBody::Channel(receiver) => builder.body(reqwest::Body::wrap_stream(receiver)),
+                NativeBody::Channel(receiver, _) => {
+                    builder.body(reqwest::Body::wrap_stream(receiver))
+                }
             }
         }
     }
     let response = builder.send().await.map_err(transport_error)?;
     let status = response.status().as_u16();
+    let reason = reason_phrase(&response);
     let headers = response
         .headers()
         .iter()
@@ -61,36 +65,61 @@ pub async fn send(request: Request) -> Result<Response, Error> {
         .collect();
     Ok(Response {
         status,
+        reason,
         headers,
         body: IncomingBody(NativeBody::Transport(response)),
     })
 }
 
+/// The reason phrase of `response`, or the empty string for HTTP/2 and later. hyper records only a
+/// phrase that isn't the standard one of the status.
+fn reason_phrase(response: &reqwest::Response) -> String {
+    if response.version() > reqwest::Version::HTTP_11 {
+        return String::new();
+    }
+    match response.extensions().get::<hyper::ext::ReasonPhrase>() {
+        Some(reason) => crate::http::isomorphic_decode(reason.as_bytes()),
+        None => crate::http::standard_reason(response.status().as_u16()),
+    }
+}
+
 /// The write end of a channel-backed [`IncomingBody`]. Sends await channel capacity, and
 /// dropping it ends the body.
-pub struct IncomingBodySender(futures_channel::mpsc::Sender<Result<BodyBytes, Error>>);
+pub struct IncomingBodySender {
+    chunks: futures_channel::mpsc::Sender<Result<BodyBytes, Error>>,
+    trailers: SharedTrailers,
+}
 
 impl IncomingBodySender {
     /// Append a body chunk, awaiting channel capacity. Returns `false` if the
     /// receiver was dropped, meaning nothing will read the chunk.
     pub async fn send_chunk(&mut self, chunk: BodyBytes) -> bool {
-        send_on(&mut self.0, Ok(chunk)).await
+        send_on(&mut self.chunks, Ok(chunk)).await
     }
 
     /// Abort the body with an error, awaiting capacity. The reader surfaces it as
     /// a failed [`IncomingBody::next_chunk`], so a truncated or over-long upload
     /// errors the consumer's stream instead of looking like a clean end of body.
     pub async fn send_error(&mut self, message: String) -> bool {
-        send_on(&mut self.0, Err(Error(message))).await
+        send_on(&mut self.chunks, Err(Error::new(message))).await
+    }
+
+    /// Set the trailers received after the body. Later calls have no effect.
+    pub fn set_trailers(&self, trailers: Trailers) {
+        let _ = self.trailers.set(trailers);
     }
 }
 
 /// Create a channel-backed incoming body and its write end.
 pub fn incoming_body_channel() -> (IncomingBodySender, IncomingBody) {
     let (sender, receiver) = futures_channel::mpsc::channel(BODY_CHANNEL_CAPACITY);
+    let trailers = SharedTrailers::default();
     (
-        IncomingBodySender(sender),
-        IncomingBody(NativeBody::Channel(receiver)),
+        IncomingBodySender {
+            chunks: sender,
+            trailers: trailers.clone(),
+        },
+        IncomingBody(NativeBody::Channel(receiver, trailers)),
     )
 }
 
@@ -102,8 +131,11 @@ enum NativeBody {
     /// A response from the HTTP client, read straight off its connection.
     Transport(reqwest::Response),
     /// Chunks delivered on a channel created by [`incoming_body_channel`]. A final `Err` aborts
-    /// the body, and closing the channel ends it.
-    Channel(futures_channel::mpsc::Receiver<Result<BodyBytes, Error>>),
+    /// the body, and closing the channel ends it. The trailers are set before that.
+    Channel(
+        futures_channel::mpsc::Receiver<Result<BodyBytes, Error>>,
+        SharedTrailers,
+    ),
 }
 
 impl IncomingBody {
@@ -111,7 +143,7 @@ impl IncomingBody {
     pub async fn read_all(self) -> Result<BodyBytes, Error> {
         match self.0 {
             NativeBody::Transport(response) => response.bytes().await.map_err(transport_error),
-            NativeBody::Channel(mut receiver) => {
+            NativeBody::Channel(mut receiver, _) => {
                 let mut buffer = bytes::BytesMut::new();
                 while let Some(chunk) = receiver.next().await {
                     buffer.extend_from_slice(&chunk?);
@@ -136,11 +168,19 @@ impl IncomingBody {
         }
     }
 
+    /// Take the body's trailers, once it ended. They are empty for a response from the HTTP client.
+    pub fn take_trailers(&mut self) -> Trailers {
+        match &self.0 {
+            NativeBody::Transport(_) => Vec::new(),
+            NativeBody::Channel(_, trailers) => trailers.get().cloned().unwrap_or_default(),
+        }
+    }
+
     /// Read the next chunk, or `Ok(None)` at end of body.
     pub async fn next_chunk(&mut self) -> Result<Option<BodyBytes>, Error> {
         match &mut self.0 {
             NativeBody::Transport(response) => response.chunk().await.map_err(transport_error),
-            NativeBody::Channel(receiver) => receiver.next().await.transpose(),
+            NativeBody::Channel(receiver, _) => receiver.next().await.transpose(),
         }
     }
 }
@@ -150,11 +190,49 @@ impl IncomingBody {
 fn transport_error(error: reqwest::Error) -> Error {
     let error = error.without_url();
     let mut message = error.to_string();
+    let mut io_error = None;
     let mut source = std::error::Error::source(&error);
     while let Some(cause) = source {
         message.push_str(": ");
         message.push_str(&cause.to_string());
+        io_error = cause.downcast_ref::<std::io::Error>().or(io_error);
         source = cause.source();
     }
-    Error(message)
+    let cause = cause_of(&error, &message, io_error);
+    Error { message, cause }
+}
+
+/// The cause of `error`, whose message with those of its sources is `message`, and whose innermost
+/// I/O error is `io_error`.
+fn cause_of(
+    error: &reqwest::Error,
+    message: &str,
+    io_error: Option<&std::io::Error>,
+) -> Option<Cause> {
+    let has = |text: &str| message.contains(text);
+    let (operation, code) = if has("dns error") || has("failed to lookup address information") {
+        (Operation::Lookup, "ENOTFOUND")
+    } else if has("invalid peer certificate") {
+        (Operation::Handshake, "UNABLE_TO_VERIFY_LEAF_SIGNATURE")
+    } else {
+        let operation = if error.is_connect() {
+            Operation::Connect
+        } else {
+            Operation::Transfer
+        };
+        let code = match io_error {
+            Some(io_error) if io_error.raw_os_error().is_some() => {
+                crate::fs::FsError::from_io(io_error).code
+            }
+            _ if error.is_timeout() => "ETIMEDOUT",
+            _ if has("connection closed before message completed")
+                || has("error reading a body from connection") =>
+            {
+                "ECONNRESET"
+            }
+            _ => return None,
+        };
+        (operation, code)
+    };
+    Some(Cause { operation, code })
 }

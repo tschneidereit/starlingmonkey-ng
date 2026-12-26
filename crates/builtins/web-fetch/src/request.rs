@@ -11,6 +11,7 @@ use crate::body_mixin::BodyInit;
 use crate::body_mixin::BodyStorage;
 use crate::content_coding::HostBody;
 use crate::incoming_body::HostBackedBodyOwner;
+use crate::observe::ReceivedBody;
 use core_runtime::config;
 use core_runtime::{webidl_dictionary, webidl_interface, webidl_methods, webidl_union};
 use js::class::create_instance_with;
@@ -240,9 +241,6 @@ fn parse_received_url(input: &str) -> Option<Url> {
         parse_url(target, Some(base))
     })
 }
-
-/// The [default `User-Agent` value](https://fetch.spec.whatwg.org/#default-user-agent-value).
-const USER_AGENT: &str = "StarlingMonkey";
 
 /// Returns `init` if present, unless it has no present member.
 fn request_init_if_not_empty(init: Option<RequestInit>) -> Option<RequestInit> {
@@ -783,7 +781,7 @@ impl Request {
             request: record,
             body: BodyStorage {
                 host: body.map(|body| HostBody {
-                    body,
+                    body: ReceivedBody::Host(body),
                     codings: Vec::new(),
                 }),
                 ..BodyStorage::new(body_record, None)
@@ -795,21 +793,21 @@ impl Request {
 
     /// <https://fetch.spec.whatwg.org/#dom-request-method>
     #[getter]
-    pub(crate) fn method(&self) -> Ref<'_, str> {
+    pub fn method(&self) -> Ref<'_, str> {
         // Step 1: Return `this`’s `request`’s `method`.
         Ref::map(self.data(), |data| data.request.method.as_str())
     }
 
     /// <https://fetch.spec.whatwg.org/#dom-request-url>
     #[getter]
-    fn url(&self) -> Ref<'_, str> {
+    pub fn url(&self) -> Ref<'_, str> {
         // Step 1: Return `this`’s `request`’s `URL`, `serialized`.
         Ref::map(self.data(), |data| data.request.current_url().as_str())
     }
 
     /// <https://fetch.spec.whatwg.org/#dom-request-headers>
     #[getter]
-    fn headers<'r>(&self, scope: &'r Scope<'_>) -> Headers<'r> {
+    pub fn headers<'r>(&self, scope: &'r Scope<'_>) -> Headers<'r> {
         // Step 1: Return `this`’s `headers`.
         self.data().headers.get(scope)
     }
@@ -844,7 +842,7 @@ impl Request {
 
     /// <https://fetch.spec.whatwg.org/#dom-request-mode>
     #[getter]
-    pub(crate) fn mode(&self) -> RequestMode {
+    pub fn mode(&self) -> RequestMode {
         // Step 1: Return `this`’s `request`’s `mode`.
         self.data().request.mode
     }
@@ -865,7 +863,7 @@ impl Request {
 
     /// <https://fetch.spec.whatwg.org/#dom-request-redirect>
     #[getter]
-    pub(crate) fn redirect(&self) -> RequestRedirect {
+    pub fn redirect(&self) -> RequestRedirect {
         // Step 1: Return `this`’s `request`’s `redirect mode`.
         self.data().request.redirect_mode
     }
@@ -1025,15 +1023,62 @@ impl Request {
     }
 }
 
+/// Add the headers to `headers` that ask caches between the runtime and the server for what `mode`
+/// means, per the [`HTTP-network-or-cache fetch`](https://fetch.spec.whatwg.org/#concept-http-network-or-cache-fetch).
+/// The runtime has no HTTP cache itself.
+fn add_cache_headers(mode: RequestCache, headers: &mut Vec<(String, String)>) {
+    let contains = |headers: &[(String, String)], names: &[&str]| {
+        headers
+            .iter()
+            .any(|(name, _)| names.iter().any(|known| name.eq_ignore_ascii_case(known)))
+    };
+    // [inlined] If _httpRequest_'s `cache mode` is "`default`" and its `header list` `contains`
+    //     `If-Modified-Since`, `If-None-Match`, `If-Unmodified-Since`, `If-Match`, or `If-Range`,
+    //     then set _httpRequest_'s `cache mode` to "`no-store`".
+    let conditional = [
+        "if-modified-since",
+        "if-none-match",
+        "if-unmodified-since",
+        "if-match",
+        "if-range",
+    ];
+    let mode = if mode == RequestCache::Default && contains(headers, &conditional) {
+        RequestCache::NoStore
+    } else {
+        mode
+    };
+    let has_cache_control = contains(headers, &["cache-control"]);
+    match mode {
+        // [inlined] If _httpRequest_'s `cache mode` is "`no-cache`" and its `header list` `does not
+        //     contain` `Cache-Control`, then `append` (`Cache-Control`, `max-age=0`).
+        RequestCache::NoCache if !has_cache_control => {
+            headers.push(("cache-control".to_string(), "max-age=0".to_string()));
+        }
+        // [inlined] If _httpRequest_'s `cache mode` is "`no-store`" or "`reload`", then:
+        RequestCache::NoStore | RequestCache::Reload => {
+            // [inlined] If the `header list` `does not contain` `Pragma`, then `append` (`Pragma`,
+            //     `no-cache`).
+            if !contains(headers, &["pragma"]) {
+                headers.push(("pragma".to_string(), "no-cache".to_string()));
+            }
+            // [inlined] If the `header list` `does not contain` `Cache-Control`, then `append`
+            //     (`Cache-Control`, `no-cache`).
+            if !has_cache_control {
+                headers.push(("cache-control".to_string(), "no-cache".to_string()));
+            }
+        }
+        _ => {}
+    }
+}
+
 impl Request<'_> {
-    /// Build the [`platform::http::Request`] for sending this request.
-    ///
-    /// An in-memory byte source is sent as its bytes. An unread host body, which an incoming server
-    /// request has, is passed on unread. A `ReadableStream` body is pumped.
+    /// Build the [`platform::http::Request`] for sending this request, without its body, which
+    /// [`Request::take_platform_body`] returns afterwards.
     pub(crate) fn platform_request(&self, scope: &Scope<'_>) -> platform::http::Request {
         let method = self.data().request.method.clone();
         let url = self.data().request.current_url().to_string();
         let mut has_accept = false;
+        let mut has_accept_language = false;
         let mut has_user_agent = false;
         let mut has_content_length = false;
 
@@ -1045,6 +1090,8 @@ impl Request<'_> {
             .map(|(name, value)| {
                 if name.eq_ignore_ascii_case("accept") {
                     has_accept = true;
+                } else if name.eq_ignore_ascii_case("accept-language") {
+                    has_accept_language = true;
                 } else if name.eq_ignore_ascii_case("user-agent") {
                     has_user_agent = true;
                 } else if name.eq_ignore_ascii_case("content-length") {
@@ -1058,14 +1105,28 @@ impl Request<'_> {
         // [inlined fetch] Step 12.1: Let _value_ be `*/*`.
         // [inlined fetch] Step 12.4: `Append` (`Accept`, _value_) to _request_'s `header list`.
         if !has_accept {
-            headers.push(("Accept".to_string(), "*/*".to_string()));
+            headers.push(("accept".to_string(), "*/*".to_string()));
+        }
+        if crate::behavior::behavior().fetch_metadata {
+            // [inlined fetch] Step 13: If _request_'s `header list` `does not contain`
+            //     `Accept-Language`, then `user agents` should `append`
+            //     (`Accept-Language`, an appropriate `header value`) to _request_'s `header list`.
+            if !has_accept_language {
+                headers.push(("accept-language".to_string(), "*".to_string()));
+            }
+            // <https://w3c.github.io/webappsec-fetch-metadata/#sec-fetch-mode-header>
+            let mode = self.data().request.mode.to_string();
+            headers.retain(|(name, _)| !name.eq_ignore_ascii_case("sec-fetch-mode"));
+            headers.push(("sec-fetch-mode".to_string(), mode));
         }
         // [inlined `HTTP-network-or-cache fetch`](https://fetch.spec.whatwg.org/#concept-http-network-or-cache-fetch):
         // if the `header list` `does not contain` `User-Agent`, then `append` (`User-Agent`, `default
         // User-Agent value`).
         if !has_user_agent {
-            headers.push(("User-Agent".to_string(), USER_AGENT.to_string()));
+            let user_agent = crate::behavior::behavior().user_agent;
+            headers.push(("user-agent".to_string(), user_agent.to_string()));
         }
+        add_cache_headers(self.data().request.cache_mode, &mut headers);
         // [inlined `HTTP-network-or-cache fetch`](https://fetch.spec.whatwg.org/#concept-http-network-or-cache-fetch):
         // if the body is null and the method is `POST` or `PUT`,
         // the Content-Length is 0; if the body is non-null with a non-null source, it is the
@@ -1080,23 +1141,53 @@ impl Request<'_> {
                 BodySource::Null => None,
             },
         };
-        let body = crate::outgoing_body::consume_outgoing_body(scope, self, true);
         if let Some(content_length) = content_length {
             if !has_content_length {
-                headers.push(("Content-Length".to_string(), content_length.to_string()));
+                headers.push(("content-length".to_string(), content_length.to_string()));
             }
         }
         platform::http::Request {
             method,
             url,
             headers,
-            body,
+            body: platform::http::OutgoingBody::Consumed,
+            refused_headers: platform::http::RefusedHeaders::Fail,
         }
     }
 
+    /// Take the body for sending this request.
+    ///
+    /// An in-memory byte source is sent as its bytes. An unread host body, which an incoming server
+    /// request has, is passed on unread. A `ReadableStream` body is pumped, and `observer` gets a
+    /// [`RequestEvent::BodySent`](crate::behavior::RequestEvent::BodySent) once it was read.
+    pub(crate) fn take_platform_body(
+        &self,
+        scope: &Scope<'_>,
+        observer: Option<js::Object<'_>>,
+    ) -> platform::http::OutgoingBody {
+        crate::outgoing_body::consume_outgoing_body(scope, self, true, observer)
+    }
+
+    /// Whether the request has a body.
+    pub(crate) fn has_body(&self) -> bool {
+        self.data().body.record.is_some()
+    }
+
     /// The request's current URL.
-    pub(crate) fn current_url(&self) -> Url {
+    pub fn current_url(&self) -> Url {
         self.data().request.current_url().clone()
+    }
+
+    /// The body of an incoming request as the host delivers it, for a consumer that reads it
+    /// natively, while no `body` stream was created for it. Taking it marks the body disturbed.
+    pub fn take_incoming_body(&self) -> Option<platform::http::IncomingBody> {
+        let body = self.take_unread_host_body()?;
+        BodyMixin::set_source_disturbed(self);
+        // An incoming request's body has no codings to decode.
+        match body.body {
+            ReceivedBody::Host(body) => Some(body),
+            ReceivedBody::Observed(_) => unreachable!("only the bodies of responses are observed"),
+        }
     }
 }
 

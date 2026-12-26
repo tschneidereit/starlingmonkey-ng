@@ -49,6 +49,37 @@ pub mod base64_globals {
     }
 }
 
+/// The realm object marker of the `atob` function [`add_to_global`] installs.
+struct AtobFunction;
+
+/// The realm object marker of the `btoa` function [`add_to_global`] installs.
+struct BtoaFunction;
+
+/// Install `atob` and `btoa` on `global`.
+pub fn add_to_global(scope: &js::gc::scope::Scope<'_>, global: js::Object<'_>) {
+    base64_globals::add_to_global(scope, global);
+    let installed = |name| {
+        let value = global
+            .get_property(scope, name)
+            .expect("failed to read an installed base64 global");
+        js::Object::from_raw_value(scope, *value).expect("base64 globals are functions")
+    };
+    js::class::register_realm_object::<AtobFunction>(scope, installed(c"atob"));
+    js::class::register_realm_object::<BtoaFunction>(scope, installed(c"btoa"));
+}
+
+/// The `atob` function [`add_to_global`] installed on the current global, even if the global's
+/// `atob` property was reassigned since.
+pub fn atob_function<'s>(scope: &'s js::gc::scope::Scope<'_>) -> Option<js::Object<'s>> {
+    js::class::realm_object::<AtobFunction>(scope)
+}
+
+/// The `btoa` function [`add_to_global`] installed on the current global, even if the global's
+/// `btoa` property was reassigned since.
+pub fn btoa_function<'s>(scope: &'s js::gc::scope::Scope<'_>) -> Option<js::Object<'s>> {
+    js::class::realm_object::<BtoaFunction>(scope)
+}
+
 /// `bytes` as base64: in the standard alphabet with `=` padding, or with `url`, in the URL-safe
 /// alphabet without padding. `None` if allocating the text fails.
 pub fn encode(bytes: &[u8], url: bool) -> Option<String> {
@@ -101,7 +132,7 @@ impl ThrowException for BtoaError {
 /// The input string must contain only code points in the range U+0000..U+00FF
 /// (i.e., it must be a "byte string"). If any code point exceeds U+00FF, an
 /// `InvalidCharacterError` is thrown.
-pub(crate) fn btoa(data: &str) -> Result<String, BtoaError> {
+pub fn btoa(data: &str) -> Result<String, BtoaError> {
     // Validate that all characters are ≤ U+00FF (Latin-1 range).
     let mut length = 0;
     for ch in data.chars() {
@@ -124,7 +155,7 @@ pub(crate) fn btoa(data: &str) -> Result<String, BtoaError> {
 ///
 /// Forgiving-base64 decodes `data` and returns the decoded byte string as a
 /// Latin-1 string (each byte maps directly to a code point in U+0000..U+00FF).
-pub(crate) fn atob(data: &str) -> Result<String, String> {
+pub fn atob(data: &str) -> Result<String, String> {
     let bytes = forgiving_base64_decode(data)?;
     // Convert bytes to a Latin-1 string. In UTF-8 encoding, some non-ASCII characters
     // have multi-byte representantation, so we need to loop over the vec instead of

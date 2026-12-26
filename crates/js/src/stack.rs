@@ -61,18 +61,27 @@ pub fn current_origin() -> Option<Rc<str>> {
     }
     // SAFETY: `cx` is valid, as above, and has a realm entered.
     let scope = unsafe { RootScope::from_current_realm(cx) };
-    let frame = match capture_saved_frame(&scope, MAX_FRAMES) {
+    current_stack(&scope, MAX_FRAMES).map(Rc::from)
+}
+
+/// Up to `max_frames` frames of the current JS call stack, in the format of
+/// `Error.prototype.stack`. Returns `None` if no script is running or capturing the stack fails. A
+/// failed capture's exception is cleared, so no exception may be pending.
+pub fn current_stack(scope: &Scope<'_>, max_frames: u32) -> Option<String> {
+    let frame = match capture_saved_frame(scope, max_frames) {
         Ok(frame) => frame?,
         Err(ExnThrown) => {
-            crate::exception::clear(&scope);
+            crate::exception::clear(scope);
             return None;
         }
     };
-    mozjs::rooted!(in(cx) let mut formatted = std::ptr::null_mut::<JSString>());
+    // SAFETY: the pointer is only used to root `formatted` in this frame.
+    let raw = unsafe { scope.cx_mut().raw_cx() };
+    mozjs::rooted!(in(raw) let mut formatted = std::ptr::null_mut::<JSString>());
     // SAFETY: null principals request unfiltered frames, and `frame` is a rooted `SavedFrame`.
     let built = unsafe {
         build_stack_string(
-            &scope,
+            scope,
             std::ptr::null_mut(),
             frame.handle(),
             formatted.handle_mut(),
@@ -81,13 +90,13 @@ pub fn current_origin() -> Option<Rc<str>> {
         )
     };
     if built.is_err() {
-        crate::exception::clear(&scope);
+        crate::exception::clear(scope);
         return None;
     }
     let formatted = std::ptr::NonNull::new(formatted.get())?;
-    let text = crate::conversion::jsstr_to_string(&scope, formatted);
+    let text = crate::conversion::jsstr_to_string(scope, formatted);
     let text = text.trim_end();
-    (!text.is_empty()).then(|| Rc::from(text))
+    (!text.is_empty()).then(|| text.to_string())
 }
 
 /// Capture the current JavaScript call stack.
@@ -134,6 +143,31 @@ pub fn capture_saved_frame<'s>(
     };
     // SAFETY: `frame` is null or a live `SavedFrame`, which `from_raw` roots in `scope`.
     Ok(unsafe { crate::Object::from_raw(scope, frame.get()) })
+}
+
+/// The source URL of the innermost frame of the current JS stack, or `None` if no script is
+/// running.
+pub fn current_frame_source(scope: &Scope<'_>) -> Result<Option<String>, ExnThrown> {
+    let Some(frame) = capture_saved_frame(scope, 1)? else {
+        return Ok(None);
+    };
+    // SAFETY: the pointer is only used to root `source` in this frame.
+    let raw = unsafe { scope.cx_mut().raw_cx() };
+    mozjs::rooted!(in(raw) let mut source = std::ptr::null_mut::<mozjs::jsapi::JSString>());
+    // SAFETY: `frame` is a rooted `SavedFrame`, and `source` a rooted location.
+    unsafe {
+        get_saved_frame_source(
+            scope,
+            std::ptr::null_mut(),
+            frame.handle(),
+            source.handle_mut(),
+            mozjs::jsapi::SavedFrameSelfHosted::Exclude,
+        )
+    };
+    match std::ptr::NonNull::new(source.get()) {
+        Some(source) => Ok(Some(crate::conversion::jsstr_to_string(scope, source))),
+        None => Ok(None),
+    }
 }
 
 /// Build a string representation of a stack trace.

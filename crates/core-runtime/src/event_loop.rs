@@ -54,11 +54,12 @@ pub mod timer;
 
 use platform::clock::Instant;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::{Rc, Weak};
 use std::time::Duration;
 
 use event_listener::{Event, EventListener};
+use js::async_context::Snapshot;
 use js::error::ExnThrown;
 use js::native::JSTracer;
 
@@ -126,6 +127,152 @@ js::instance_local! {
 /// [`without_event_loop`].
 pub fn blocking_allowed() -> bool {
     NO_LOOP_REASON.with(|cell| cell.get().is_none())
+}
+
+js::instance_local! {
+    /// Set once the runtime serves requests, which can run concurrently.
+    static SERVING_REQUESTS: Cell<bool> = const { Cell::new(false) };
+    /// The id of the event loop [`let_startup_finish`] was called with, until it has no startup work
+    /// left.
+    static STARTUP_LOOP: Cell<Option<u64>> = const { Cell::new(None) };
+    /// Whether more than one request is in flight.
+    static REQUESTS_OVERLAP: Cell<bool> = const { Cell::new(false) };
+    /// Whether blocking on host I/O is allowed while serving requests, from
+    /// `--allow-blocking-host-io`.
+    static BLOCKING_HOST_IO_WHILE_SERVING: Cell<bool> = const { Cell::new(false) };
+    /// Set when the runtime runs its script as a command, where nothing serves requests.
+    static RUNNING_AS_COMMAND: Cell<bool> = const { Cell::new(false) };
+    /// Set when the runtime is a component without a `wasi:http/handler` export.
+    static WITHOUT_REQUEST_HANDLER: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Record that the runtime runs its script as a command, so it serves no requests.
+pub fn set_running_as_command() {
+    RUNNING_AS_COMMAND.with(|cell| cell.set(true));
+}
+
+/// Whether the runtime runs its script as a command, so it serves no requests.
+pub fn running_as_command() -> bool {
+    RUNNING_AS_COMMAND.with(Cell::get)
+}
+
+/// Record that the runtime is a component without a `wasi:http/handler` export, so it serves no
+/// requests.
+pub fn set_without_request_handler() {
+    WITHOUT_REQUEST_HANDLER.with(|cell| cell.set(true));
+}
+
+/// Whether the runtime is a component without a `wasi:http/handler` export, so it serves no
+/// requests.
+pub fn without_request_handler() -> bool {
+    WITHOUT_REQUEST_HANDLER.with(Cell::get)
+}
+
+/// Record that the runtime serves requests from now on. Called when the first request is dispatched.
+pub fn set_serving_requests() {
+    SERVING_REQUESTS.with(|serving| serving.set(true));
+}
+
+/// Record that `event_loop` is the loop of the script's top level, which has a `fetch` listener but
+/// can have [startup work](EventLoop::has_startup_work) left. Until that is finished, the loop's code
+/// can block on host I/O unless two requests are in flight.
+pub fn let_startup_finish(event_loop: &EventLoop) {
+    if event_loop.has_startup_work() {
+        STARTUP_LOOP.set(Some(event_loop.loop_id));
+    }
+}
+
+/// Record whether more than one request is in flight.
+pub fn set_requests_overlap(overlap: bool) {
+    REQUESTS_OVERLAP.set(overlap);
+}
+
+/// Whether the code running now belongs to unfinished startup work that can only stall one request
+/// (see [`let_startup_finish`]).
+///
+/// Note: the reactions to a promise run in the event loop that settles it. So this is also `true` for
+/// a request handler that continues because startup work settled the promise it awaited.
+fn is_finishing_startup() -> bool {
+    let startup = STARTUP_LOOP.get();
+    startup.is_some()
+        && !REQUESTS_OVERLAP.get()
+        && startup == with_active_event_loop(|event_loop| event_loop.loop_id)
+}
+
+/// Allow blocking on host I/O while serving requests, as `--allow-blocking-host-io` does.
+pub fn set_blocking_host_io_while_serving(allowed: bool) {
+    BLOCKING_HOST_IO_WHILE_SERVING.with(|cell| cell.set(allowed));
+}
+
+/// Why code running now must not block the current task on host I/O, such as a synchronous file
+/// read, or `None` if it may.
+///
+/// Blocking is refused inside synchronous exports, which must not block at all, and from the first
+/// request on, unless `--allow-blocking-host-io` allows it: a blocked task holds the component
+/// instance's lock, which stalls every other request the instance serves. The startup work that the
+/// script's top level left can still block while at most one request is in flight (see
+/// [`let_startup_finish`]).
+pub fn blocking_host_io_refusal() -> Option<&'static str> {
+    if !blocking_allowed() {
+        return Some("inside a synchronous export, which must not block");
+    }
+    let serving = SERVING_REQUESTS.with(Cell::get);
+    if serving && !BLOCKING_HOST_IO_WHILE_SERVING.with(Cell::get) && !is_finishing_startup() {
+        return Some(
+            "while serving requests, where it would stall every concurrent request \
+             (--allow-blocking-host-io allows it)",
+        );
+    }
+    None
+}
+
+/// The maximum number of refused calls [`refuse_blocking_host_io`] reports.
+const MAX_REPORTED_REFUSALS: usize = 20;
+
+js::instance_local! {
+    /// The refused calls [`refuse_blocking_host_io`] reported: the message and innermost frames of
+    /// each.
+    static REPORTED_REFUSALS: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+}
+
+/// If `what`, such as `fs.readFileSync`, must not block the current task on host I/O (see
+/// [`blocking_host_io_refusal`]), return the message of the error to throw for it.
+///
+/// Libraries often catch the error and report another problem, such as a missing file. So the first
+/// refusal at each call site is also written to stderr with the JS call stack, up to a maximum
+/// number of call sites.
+pub fn refuse_blocking_host_io(scope: &Scope<'_>, what: &str) -> Option<String> {
+    /// The number of frames a report has, and of those that tell call sites apart.
+    const REPORTED_FRAMES: u32 = 16;
+    const CALL_SITE_FRAMES: usize = 3;
+
+    let message = format!("{what} would block {}", blocking_host_io_refusal()?);
+    if REPORTED_REFUSALS.with_borrow(HashSet::len) > MAX_REPORTED_REFUSALS {
+        return Some(message);
+    }
+    let stack = js::stack::current_stack(scope, REPORTED_FRAMES).unwrap_or_default();
+    let mut call_site = message.clone();
+    for frame in stack.lines().take(CALL_SITE_FRAMES) {
+        call_site.push('\n');
+        call_site.push_str(frame);
+    }
+    let reported = REPORTED_REFUSALS
+        .with_borrow_mut(|reported| reported.insert(call_site).then_some(reported.len()));
+    match reported {
+        None => {}
+        Some(count) if count > MAX_REPORTED_REFUSALS => {
+            eprintln!("Refused more blocking calls. Further ones aren't reported.");
+        }
+        Some(_) => {
+            let mut report = format!("Refused a blocking call: {message}");
+            for frame in stack.lines() {
+                report.push_str("\n    ");
+                report.push_str(frame.trim_start());
+            }
+            eprintln!("{report}");
+        }
+    }
+    Some(message)
 }
 
 js::instance_local! {
@@ -296,6 +443,39 @@ pub fn with_active_event_loop<R>(f: impl FnOnce(&EventLoop) -> R) -> Option<R> {
     })
 }
 
+/// Run `f` as a task of the active event loop, with `context` as the async context, and complete
+/// with the value it returns. A future that the event loop polls uses this to run JavaScript.
+///
+/// Completes with `None` if `f` threw, which is reported as an uncaught exception, or if the event
+/// loop dropped the task. `f` doesn't run if this future is dropped before the task's turn.
+pub async fn call_in_task<T: 'static>(
+    context: Snapshot,
+    f: impl FnOnce(&Scope<'_>) -> Result<T, ExnThrown> + 'static,
+) -> Option<T> {
+    let (sender, receiver) = futures_channel::oneshot::channel();
+    let task = CallTask(move |scope: &Scope<'_>| {
+        if !sender.is_canceled() {
+            let _ = sender.send(f(scope)?);
+        }
+        Ok(())
+    });
+    context.run(|| with_active_event_loop(|event_loop| event_loop.queue_ready(Box::new(task))));
+    receiver.await.ok()
+}
+
+/// The task of a [`call_in_task`] call.
+struct CallTask<F>(F);
+
+impl<F: FnOnce(&Scope<'_>) -> Result<(), ExnThrown>> Task for CallTask<F> {
+    fn kind(&self) -> &'static str {
+        "call"
+    }
+
+    fn run(self: Box<Self>, scope: &Scope<'_>, _id: TaskId) -> Result<(), ExnThrown> {
+        (self.0)(scope)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // TaskId
 // ---------------------------------------------------------------------------
@@ -338,32 +518,23 @@ pub enum StepOutcome {
     Progressed,
 }
 
-/// A global's `setTimeout` and `setInterval` timers.
+/// A global's identity for its JS timers, created by [`js::class::global_state`].
 #[derive(Default)]
-struct GlobalTimers {
-    /// The last timer id the global's `setTimeout` or `setInterval` returned.
-    last_id: Cell<u64>,
-    /// HTML's "map of setTimeout and setInterval IDs": the timer ids JS sees, mapped to the
-    /// loop and task each controls.
-    timers: RefCell<HashMap<u64, GlobalTimer>>,
-}
+struct TimerGlobal;
 
-/// An entry of [`GlobalTimers::timers`].
-struct GlobalTimer {
-    /// The tasks of the loop that holds the timer.
-    tasks: Weak<LoopTasks>,
+/// A `setTimeout`/`setInterval` timer, keyed by the id JS sees.
+struct JsTimer {
+    /// The global whose `setTimeout` or `setInterval` created the timer.
+    global: Weak<TimerGlobal>,
     /// The task the timer controls. An interval re-queues itself under the same one.
     task: TaskId,
-}
-
-/// A JS timer an [`EventLoop`] holds, keyed by the task it controls.
-struct LoopTimer {
-    /// The timers of the global that created the timer.
-    global: Weak<GlobalTimers>,
-    /// The id JS sees.
-    timer_id: u64,
     /// Where the timer was created, kept for each re-queue of an interval.
     origin: Option<Rc<str>>,
+    /// Whether the timer keeps the loop alive. See [`EventLoop::set_js_timer_ref`].
+    keeps_alive: bool,
+    /// The async context current when the timer was created, kept for each re-queue of an
+    /// interval.
+    context: Snapshot,
 }
 
 // ---------------------------------------------------------------------------
@@ -427,6 +598,11 @@ pub trait Task {
         false
     }
 
+    /// Whether the task never becomes ready, and only keeps the loop alive.
+    fn never_runs(&self) -> bool {
+        false
+    }
+
     /// Trace any GC-managed pointers held by this task.
     ///
     /// Called by SpiderMonkey during garbage collection. Implementations
@@ -458,6 +634,10 @@ struct TaskEntry {
     /// Where the task was queued, if origins were being recorded then. See
     /// [`js::stack::record_origins`].
     origin: Option<Rc<str>>,
+    /// Whether the task keeps the loop alive. Only unreferenced JS timers don't.
+    keeps_alive: bool,
+    /// The async context current when the task was queued, which is current while it runs.
+    context: Snapshot,
 }
 
 impl TaskEntry {
@@ -478,6 +658,8 @@ struct TaskQueue {
     ready: BTreeSet<(Option<Instant>, u64)>,
     /// The timers that are not ready yet, by deadline then id.
     timers: BTreeSet<(Instant, u64)>,
+    /// The number of entries that keep the loop alive.
+    keep_alive: usize,
 }
 
 impl TaskQueue {
@@ -487,17 +669,45 @@ impl TaskQueue {
         } else if let Some(deadline) = entry.deadline {
             self.timers.insert((deadline, entry.id.0));
         }
+        self.keep_alive += entry.keeps_alive as usize;
         self.entries.insert(entry.id, entry);
     }
 
     fn remove(&mut self, id: TaskId) -> Option<TaskEntry> {
         let entry = self.entries.remove(&id)?;
+        self.keep_alive -= entry.keeps_alive as usize;
         if entry.ready {
             self.ready.remove(&entry.ready_key());
         } else if let Some(deadline) = entry.deadline {
             self.timers.remove(&(deadline, id.0));
         }
         Some(entry)
+    }
+
+    /// The async context of the entry `id` if it is ready.
+    fn ready_context(&self, id: TaskId) -> Option<Snapshot> {
+        let entry = self.entries.get(&id)?;
+        entry.ready.then(|| entry.context.clone())
+    }
+
+    /// Set whether the entry `id`, if it is queued, keeps the loop alive.
+    fn set_keeps_alive(&mut self, id: TaskId, keeps_alive: bool) {
+        if let Some(entry) = self.entries.get_mut(&id) {
+            self.keep_alive = self.keep_alive - entry.keeps_alive as usize + keeps_alive as usize;
+            entry.keeps_alive = keeps_alive;
+        }
+    }
+
+    /// Make the queued timer task `id` due at `deadline` instead, and not ready. Returns whether
+    /// the task was queued.
+    fn reschedule(&mut self, id: TaskId, deadline: Instant) -> bool {
+        let Some(mut entry) = self.remove(id) else {
+            return false;
+        };
+        entry.ready = false;
+        entry.deadline = Some(deadline);
+        self.insert(entry);
+        true
     }
 
     /// Mark `id` ready. Returns whether a task not yet ready was found.
@@ -534,33 +744,103 @@ impl TaskQueue {
 // EventLoop
 // ---------------------------------------------------------------------------
 
-/// The tasks and JS timers of an [`EventLoop`], shared with [`GlobalTimers`] so that a timer can
-/// be cleared while another loop is active.
+js::instance_local! {
+    /// The last JS timer id [`reserve_js_timer_id`] returned.
+    static LAST_JS_TIMER_ID: Cell<u64> = const { Cell::new(0) };
+}
+
+js::instance_local! {
+    /// The state of the loop that holds each queued or running JS timer, by timer id.
+    static JS_TIMER_LOOPS: RefCell<HashMap<u64, Weak<LoopTasks>>> =
+        RefCell::new(HashMap::new());
+}
+
+/// A JS timer id, greater than zero, that no earlier call or timer in this instance got, for a
+/// timer that [`timer::start_timer`] queues later under it. Ids are unique across globals and
+/// event loops, so that [`JS_TIMER_LOOPS`] finds the loop that holds a timer by its id alone.
+pub fn reserve_js_timer_id() -> u64 {
+    let id = LAST_JS_TIMER_ID.with(Cell::get) + 1;
+    assert!(
+        id < js::conversion::Number::MAX,
+        "JS timer ids wrapped around"
+    );
+    LAST_JS_TIMER_ID.with(|last| last.set(id));
+    id
+}
+
+/// The tasks and JS timers of an [`EventLoop`], shared with [`JS_TIMER_LOOPS`] so that a timer
+/// can be cleared, referenced, unreferenced and rescheduled while another loop is active.
 struct LoopTasks {
     /// All live tasks.
     tasks: RefCell<TaskQueue>,
-    /// The JS timers this loop holds, by the task each controls.
-    js_timers: RefCell<HashMap<TaskId, LoopTimer>>,
+    /// HTML's "map of setTimeout and setInterval IDs": the timer ids
+    /// JS sees, mapped to the internal task they control.
+    js_timers: RefCell<HashMap<u64, JsTimer>>,
     /// The owning loop's driver notification.
     notify: Rc<Event>,
 }
 
 impl LoopTasks {
-    /// Remove the JS timer that controls `task` from this loop and from its global's map.
-    fn release_js_timer(&self, task: TaskId) {
-        let removed = self.js_timers.borrow_mut().remove(&task);
-        if let Some(timer) = removed {
-            timer.release();
-        }
+    /// Cancel the JS timer `timer_id`. Returns whether this loop holds it.
+    fn clear_js_timer(self: &Rc<Self>, timer_id: u64) -> bool {
+        let removed = self.js_timers.borrow_mut().remove(&timer_id);
+        let Some(timer) = removed else {
+            return false;
+        };
+        self.unregister_js_timer(timer_id);
+        // If the task is still queued, remove it. If it is currently
+        // running (an interval clearing itself from its own callback),
+        // the now-missing map entry suppresses the re-queue instead.
+        self.tasks.borrow_mut().remove(timer.task);
+        true
     }
-}
 
-impl LoopTimer {
-    /// Remove the timer from its global's map.
-    fn release(self) {
-        if let Some(global) = self.global.upgrade() {
-            global.timers.borrow_mut().remove(&self.timer_id);
-        }
+    /// Set whether the JS timer `timer_id` keeps the loop alive. Returns whether this loop holds
+    /// it.
+    fn set_js_timer_ref(&self, timer_id: u64, referenced: bool) -> bool {
+        let mut timers = self.js_timers.borrow_mut();
+        let Some(timer) = timers.get_mut(&timer_id) else {
+            return false;
+        };
+        timer.keeps_alive = referenced;
+        self.tasks
+            .borrow_mut()
+            .set_keeps_alive(timer.task, referenced);
+        true
+    }
+
+    /// Make the queued JS timer `timer_id` due at `deadline` instead. Returns whether this loop
+    /// holds it queued.
+    fn reschedule_js_timer(&self, timer_id: u64, deadline: Instant) -> bool {
+        let Some(task) = self
+            .js_timers
+            .borrow()
+            .get(&timer_id)
+            .map(|timer| timer.task)
+        else {
+            return false;
+        };
+        self.tasks.borrow_mut().reschedule(task, deadline)
+    }
+
+    /// Record in [`JS_TIMER_LOOPS`] that this loop holds the JS timer `timer_id`.
+    fn register_js_timer(self: &Rc<Self>, timer_id: u64) {
+        JS_TIMER_LOOPS.with(|loops| {
+            loops.borrow_mut().insert(timer_id, Rc::downgrade(self));
+        });
+    }
+
+    /// Remove the [`JS_TIMER_LOOPS`] entry of the JS timer `timer_id` if it is this loop's.
+    fn unregister_js_timer(self: &Rc<Self>, timer_id: u64) {
+        JS_TIMER_LOOPS.with(|loops| {
+            let mut loops = loops.borrow_mut();
+            if loops
+                .get(&timer_id)
+                .is_some_and(|owner| std::ptr::eq(owner.as_ptr(), Rc::as_ptr(self)))
+            {
+                loops.remove(&timer_id);
+            }
+        });
     }
 }
 
@@ -609,6 +889,11 @@ pub struct EventLoop {
     /// driver to take, each with the JS call stack that registered it, if
     /// origins recording was active during registration.
     pending_sends: RefCell<Vec<(PendingSend, Option<Rc<str>>)>>,
+    /// The [`platform::clock::monotonic_ns`] reading at the loop's first [`step`](Self::step).
+    started_ns: Cell<Option<u64>>,
+    /// The nanoseconds the loop's driver spent waiting for work, as [`idle_ns`](Self::idle_ns)
+    /// reports them.
+    idle_ns: Cell<u64>,
 }
 
 /// A send that the loop's work can feed, such as sending a response body. The
@@ -624,8 +909,9 @@ impl EventLoop {
     pub fn new() -> Self {
         static NEXT_LOOP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let notify = Rc::new(Event::new());
+        let loop_id = NEXT_LOOP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Self {
-            loop_id: NEXT_LOOP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            loop_id,
             next_id: Cell::new(0),
             shared: Rc::new(LoopTasks {
                 tasks: RefCell::new(TaskQueue::default()),
@@ -634,10 +920,29 @@ impl EventLoop {
             }),
             batch_buf: RefCell::new(Vec::new()),
             stop_requested: Cell::new(false),
-            interest: InterestTracker::new(Rc::clone(&notify)),
+            interest: InterestTracker::new(loop_id, Rc::clone(&notify)),
             notify,
             pending_sends: RefCell::new(Vec::new()),
+            started_ns: Cell::new(None),
+            idle_ns: Cell::new(0),
         }
+    }
+
+    /// The loop's process-unique id.
+    pub fn id(&self) -> u64 {
+        self.loop_id
+    }
+
+    /// The [`platform::clock::monotonic_ns`] reading at the loop's first [`step`](Self::step), or
+    /// `None` before it.
+    pub fn started_ns(&self) -> Option<u64> {
+        self.started_ns.get()
+    }
+
+    /// The nanoseconds the loop's driver spent waiting for a timer, a task or I/O, between steps
+    /// that found nothing to run.
+    pub fn idle_ns(&self) -> u64 {
+        self.idle_ns.get()
     }
 
     /// Queue a task for later execution.
@@ -667,6 +972,8 @@ impl EventLoop {
             ready,
             deadline: None,
             origin: None,
+            keeps_alive: true,
+            context: Snapshot::capture(),
         });
         self.record_origin(id);
         if ready {
@@ -694,7 +1001,7 @@ impl EventLoop {
     /// similar, use a deadline of `Instant::now()`.
     pub fn queue_timer(&self, task: Box<dyn Task>, deadline: Instant) -> TaskId {
         let id = self.next_task_id();
-        self.insert_timer(id, task, deadline, None);
+        self.insert_timer(id, task, deadline, None, true, Snapshot::capture());
         self.record_origin(id);
         id
     }
@@ -707,6 +1014,8 @@ impl EventLoop {
         task: Box<dyn Task>,
         deadline: Instant,
         origin: Option<Rc<str>>,
+        keeps_alive: bool,
+        context: Snapshot,
     ) {
         self.shared.tasks.borrow_mut().insert(TaskEntry {
             id,
@@ -714,6 +1023,8 @@ impl EventLoop {
             ready: false,
             deadline: Some(deadline),
             origin,
+            keeps_alive,
+            context,
         });
         self.notify.notify(1);
     }
@@ -735,31 +1046,36 @@ impl EventLoop {
         deadline: Instant,
         make_task: impl FnOnce(u64) -> Box<dyn Task>,
     ) -> u64 {
-        let global = js::class::global_state::<GlobalTimers>(scope);
-        let timer_id = global.last_id.get() + 1;
-        assert!(
-            timer_id < js::conversion::Number::MAX,
-            "JS timer ids wrapped around"
-        );
-        global.last_id.set(timer_id);
+        self.queue_js_timer_with_id(scope, None, deadline, make_task)
+    }
+
+    /// Queue a `setTimeout`/`setInterval` task of the scope's global under the JS timer id `id`,
+    /// which must not belong to a queued timer, or under a fresh id if `id` is `None`. Returns the
+    /// id.
+    pub fn queue_js_timer_with_id(
+        &self,
+        scope: &Scope<'_>,
+        id: Option<u64>,
+        deadline: Instant,
+        make_task: impl FnOnce(u64) -> Box<dyn Task>,
+    ) -> u64 {
+        let timer_id = id.unwrap_or_else(reserve_js_timer_id);
         let task = self.next_task_id();
         let origin = js::stack::current_origin();
-        self.insert_timer(task, make_task(timer_id), deadline, origin.clone());
-        global.timers.borrow_mut().insert(
-            timer_id,
-            GlobalTimer {
-                tasks: Rc::downgrade(&self.shared),
-                task,
-            },
-        );
+        let context = Snapshot::capture();
+        let made = make_task(timer_id);
+        self.insert_timer(task, made, deadline, origin.clone(), true, context.clone());
         self.shared.js_timers.borrow_mut().insert(
-            task,
-            LoopTimer {
-                global: Rc::downgrade(&global),
-                timer_id,
+            timer_id,
+            JsTimer {
+                global: Rc::downgrade(&js::class::global_state::<TimerGlobal>(scope)),
+                task,
                 origin,
+                keeps_alive: true,
+                context,
             },
         );
+        self.shared.register_js_timer(timer_id);
         timer_id
     }
 
@@ -769,48 +1085,114 @@ impl EventLoop {
     /// If the timer was cleared while its callback ran (via `clearInterval`
     /// from within the callback), this loop no longer holds it, and the
     /// task is silently dropped instead of re-queued.
-    pub fn requeue_js_timer(&self, id: TaskId, task: Box<dyn Task>, deadline: Instant) {
-        let Some(origin) = self
-            .shared
+    pub fn requeue_js_timer(
+        &self,
+        timer_id: u64,
+        id: TaskId,
+        task: Box<dyn Task>,
+        deadline: Instant,
+    ) {
+        let (origin, keeps_alive, context) = match self.shared.js_timers.borrow().get(&timer_id) {
+            Some(timer) if timer.task == id => (
+                timer.origin.clone(),
+                timer.keeps_alive,
+                timer.context.clone(),
+            ),
+            _ => return,
+        };
+        self.insert_timer(id, task, deadline, origin, keeps_alive, context);
+    }
+
+    /// Run `op` on the tasks of the loop that holds the JS timer `timer_id`, and return its
+    /// result: this loop's if it holds the timer, and otherwise those of the live loop
+    /// [`JS_TIMER_LOOPS`] maps it to, whose driver is woken afterwards. Returns `false` if no live
+    /// loop holds the timer.
+    fn with_js_timer_loop(&self, timer_id: u64, op: impl FnOnce(&Rc<LoopTasks>) -> bool) -> bool {
+        if self.shared.js_timers.borrow().contains_key(&timer_id) {
+            return op(&self.shared);
+        }
+        let owner =
+            JS_TIMER_LOOPS.with(|loops| loops.borrow().get(&timer_id).and_then(Weak::upgrade));
+        let Some(owner) = owner else {
+            return false;
+        };
+        let done = op(&owner);
+        owner.notify.notify(1);
+        done
+    }
+
+    /// Set whether the JS timer `timer_id` keeps the event loop that holds it alive, which it does
+    /// when created. An unreferenced timer still runs while other work keeps the loop alive.
+    ///
+    /// Invalid IDs are ignored.
+    pub fn set_js_timer_ref(&self, timer_id: u64, referenced: bool) {
+        self.with_js_timer_loop(timer_id, |tasks| {
+            tasks.set_js_timer_ref(timer_id, referenced)
+        });
+    }
+
+    /// Make the queued JS timer `timer_id` due `delay` from now instead, on the event loop that
+    /// holds it. Does nothing and returns `false` if no loop holds the timer queued, which
+    /// includes a timer whose callback is running.
+    pub fn restart_js_timer(&self, timer_id: u64, delay: Duration) -> bool {
+        let deadline = Instant::now() + delay;
+        self.with_js_timer_loop(timer_id, |tasks| {
+            tasks.reschedule_js_timer(timer_id, deadline)
+        })
+    }
+
+    /// Whether the JS timer `timer_id` is queued or running.
+    pub fn has_js_timer(&self, timer_id: u64) -> bool {
+        self.shared.js_timers.borrow().contains_key(&timer_id)
+    }
+
+    /// The ids of the JS timers that are queued or running and keep the loop alive.
+    pub fn referenced_js_timers(&self) -> Vec<u64> {
+        self.shared
             .js_timers
             .borrow()
-            .get(&id)
-            .map(|timer| timer.origin.clone())
-        else {
-            return;
-        };
-        self.insert_timer(id, task, deadline, origin);
+            .iter()
+            .filter(|(_, timer)| timer.keeps_alive)
+            .map(|(id, _)| *id)
+            .collect()
     }
 
-    /// Cancel the JS timer of the scope's global with the `setTimeout`/`setInterval` id
-    /// `timer_id`, on the event loop that holds it. The driver of a loop other than this one is
-    /// woken afterwards.
+    /// Cancel a JS timer by its `setTimeout`/`setInterval` id, on the event loop that holds it.
     ///
     /// Invalid IDs are silently ignored per spec.
-    pub fn clear_js_timer(&self, scope: &Scope<'_>, timer_id: u64) {
-        let global = js::class::global_state::<GlobalTimers>(scope);
-        let Some(timer) = global.timers.borrow_mut().remove(&timer_id) else {
-            return;
-        };
-        let Some(tasks) = timer.tasks.upgrade() else {
-            return;
-        };
-        tasks.js_timers.borrow_mut().remove(&timer.task);
-        // If the task is still queued, remove it. If it is currently
-        // running (an interval clearing itself from its own callback),
-        // the now-missing timer suppresses the re-queue instead.
-        tasks.tasks.borrow_mut().remove(timer.task);
-        if !Rc::ptr_eq(&tasks, &self.shared) {
-            tasks.notify.notify(1);
-        }
+    pub fn clear_js_timer(&self, timer_id: u64) {
+        self.with_js_timer_loop(timer_id, |tasks| tasks.clear_js_timer(timer_id));
     }
 
-    /// Release the id of the one-shot JS timer that controls the task `id`, after it fired.
+    /// Like [`EventLoop::clear_js_timer`], but a timer that another global's `setTimeout` or
+    /// `setInterval` created is ignored, as HTML's `clearTimeout` and `clearInterval` require.
+    pub fn clear_global_js_timer(&self, scope: &Scope<'_>, timer_id: u64) {
+        let global = js::class::global_state::<TimerGlobal>(scope);
+        self.with_js_timer_loop(timer_id, |tasks| {
+            let created_by_global = tasks
+                .js_timers
+                .borrow()
+                .get(&timer_id)
+                .is_some_and(|timer| std::ptr::eq(timer.global.as_ptr(), Rc::as_ptr(&global)));
+            created_by_global && tasks.clear_js_timer(timer_id)
+        });
+    }
+
+    /// Release a one-shot JS timer's id after its task `task` fired. An id that was queued again
+    /// under another task while `task` ran stays.
     ///
     /// Mirrors HTML's "remove global's map of `setTimeout` and `setInterval`
     /// `IDs[id]`" task substep for non-repeating timers.
-    pub fn js_timer_fired(&self, id: TaskId) {
-        self.shared.release_js_timer(id);
+    pub fn js_timer_fired(&self, timer_id: u64, task: TaskId) {
+        let mut timers = self.shared.js_timers.borrow_mut();
+        if timers
+            .get(&timer_id)
+            .is_some_and(|timer| timer.task == task)
+        {
+            timers.remove(&timer_id);
+            drop(timers);
+            self.shared.unregister_js_timer(timer_id);
+        }
     }
 
     /// Mark a queued task as ready to run.
@@ -856,9 +1238,10 @@ impl EventLoop {
         Some(deadline.saturating_duration_since(Instant::now()))
     }
 
-    /// Returns `true` if there are any tasks (ready or not) in the queue.
+    /// Returns `true` if any task (ready or not) in the queue keeps the loop alive. Every task
+    /// does except unreferenced JS timers.
     pub fn has_pending(&self) -> bool {
-        !self.shared.tasks.borrow().entries.is_empty()
+        self.shared.tasks.borrow().keep_alive > 0
     }
 
     /// Returns `true` if at least one task is in the ready state.
@@ -872,7 +1255,7 @@ impl EventLoop {
     }
 
     /// Whether the loop has nothing to do until a timer is due: it has no interest, no futures and no
-    /// tasks other than timers that aren't due yet.
+    /// tasks other than timers that aren't due yet and tasks that never become ready.
     pub fn only_waits_for_timers(&self) -> bool {
         !self.has_interest() && self.is_quiet()
     }
@@ -883,22 +1266,21 @@ impl EventLoop {
     pub fn is_quiet(&self) -> bool {
         let tasks = self.shared.tasks.borrow();
         !self.has_pending_sends()
-            && !js::promise::has_pending_futures(self.loop_id)
+            && !js::promise::has_unsettled_futures(self.loop_id)
             && tasks.ready.is_empty()
-            && tasks.entries.values().all(|entry| entry.deadline.is_some())
+            && tasks
+                .entries
+                .values()
+                .all(|entry| entry.deadline.is_some() || entry.task.never_runs())
     }
 
-    /// Whether the loop has a timer that doesn't repeat.
+    /// Whether the loop has a referenced timer that doesn't repeat.
     pub fn has_one_shot_timer(&self) -> bool {
         let tasks = self.shared.tasks.borrow();
-        let is_one_shot = |entry: &TaskEntry| entry.deadline.is_some() && !entry.task.repeats();
+        let is_one_shot = |entry: &TaskEntry| {
+            entry.keeps_alive && entry.deadline.is_some() && !entry.task.repeats()
+        };
         tasks.entries.values().any(is_one_shot)
-    }
-
-    /// Whether this loop takes no further steps, because [`request_stop`](Self::request_stop) or
-    /// [`terminate`] was called.
-    pub fn is_stopped(&self) -> bool {
-        self.stop_requested.get() || is_terminated()
     }
 
     /// Returns `true` if the event loop has no tasks.
@@ -951,6 +1333,11 @@ impl EventLoop {
         self.has_pending() || self.has_interest() || js::promise::has_pending_futures(self.loop_id)
     }
 
+    /// Whether the loop has work that can finish: referenced work other than intervals.
+    pub fn has_startup_work(&self) -> bool {
+        self.is_alive() && (!self.only_waits_for_timers() || self.has_one_shot_timer())
+    }
+
     /// Whether any futures backed by external async tasks are active in this event loop.
     /// This includes things like filesystem or network I/O.
     pub fn has_active_external_async_tasks(&self) -> bool {
@@ -961,9 +1348,10 @@ impl EventLoop {
     /// describing each piece of it and where it was created, for a caller about to take a Wizer
     /// snapshot, which cannot hold that work.
     ///
-    /// Timers are not reported: a snapshot holds them, and an instance resumed from it runs each
-    /// one when the time it had left has passed. The work that is reported holds host resources,
-    /// such as I/O in flight, that a resumed instance doesn't have.
+    /// Timers, referenced and unreferenced, are not reported: a snapshot holds them, and an
+    /// instance resumed from it runs each one when the time it had left has passed. The work
+    /// that is reported holds host resources, such as I/O in flight, that a resumed instance
+    /// doesn't have.
     pub fn ensure_idle_for_snapshot(&self) -> Result<(), String> {
         use std::fmt::Write as _;
 
@@ -1069,6 +1457,12 @@ impl EventLoop {
     pub fn request_stop(&self) {
         self.stop_requested.set(true);
     }
+
+    /// Whether this loop takes no further steps, because [`request_stop`](Self::request_stop) or
+    /// [`terminate`] was called.
+    pub fn is_stopped(&self) -> bool {
+        self.stop_requested.get() || is_terminated()
+    }
 }
 
 /// Request that the active loop's [`run_to_completion`] return after the
@@ -1101,7 +1495,26 @@ pub async unsafe fn run_to_completion<S, F>(
     unsafe { run_until(raw_cx, event_loop, sleep, |_| false).await }
 }
 
-/// Run the event loop as [`run_to_completion`] does, except that timers don't count as work. The loop
+/// Run the event loop as [`run_to_completion`] does, except that unreferenced JS timers and futures
+/// count as work: the loop keeps running while it holds only those, and returns once it holds no task, no
+/// interest and no futures in flight.
+///
+/// # Safety
+///
+/// `raw_cx` must be a valid JSContext pointer that remains valid for the
+/// lifetime of this future (i.e. the `Runtime` must not be dropped).
+pub async unsafe fn run_until_empty<S, F>(
+    raw_cx: *mut js::native::RawJSContext,
+    event_loop: &EventLoop,
+    sleep: S,
+) where
+    S: Fn(Duration) -> F,
+    F: std::future::Future<Output = ()>,
+{
+    unsafe { drive(raw_cx, event_loop, sleep, |_| false, true).await }
+}
+
+/// Run the event loop as [`run_until_empty`] does, except that timers don't count as work. The loop
 /// can hold timers afterwards, which run once it is run again.
 ///
 /// # Safety
@@ -1117,7 +1530,27 @@ pub async unsafe fn run_until_timers<S, F>(
     F: std::future::Future<Output = ()>,
 {
     let should_stop = |_: &Scope<'_>| event_loop.only_waits_for_timers();
-    unsafe { run_until(raw_cx, event_loop, sleep, should_stop).await }
+    unsafe { drive(raw_cx, event_loop, sleep, should_stop, true).await }
+}
+
+/// Run the timers of the event loop until it has no referenced timer left that doesn't repeat, or
+/// has other work.
+///
+/// # Safety
+///
+/// `raw_cx` must be a valid JSContext pointer that remains valid for the
+/// lifetime of this future (i.e. the `Runtime` must not be dropped).
+pub async unsafe fn run_one_shot_timers<S, F>(
+    raw_cx: *mut js::native::RawJSContext,
+    event_loop: &EventLoop,
+    sleep: S,
+) where
+    S: Fn(Duration) -> F,
+    F: std::future::Future<Output = ()>,
+{
+    let should_stop =
+        |_: &Scope<'_>| !event_loop.only_waits_for_timers() || !event_loop.has_one_shot_timer();
+    unsafe { drive(raw_cx, event_loop, sleep, should_stop, true).await }
 }
 
 /// The prefix [`trace_idle`] writes before its tag.
@@ -1140,8 +1573,22 @@ pub fn trace_idle(tag: impl std::fmt::Display) {
     }
 }
 
+/// The line [`trace_startup_finished`] prints.
+pub const STARTUP_FINISHED_TRACE: &str = "starling: startup event loop finished";
+
+/// Report that the event loop of the content script's top level only has unreferenced work left
+/// while the runtime serves requests. The Node.js test harness ends a served test then.
+///
+/// Off unless `STARLING_TRACE_IDLE` is set.
+pub fn trace_startup_finished() {
+    if std::env::var_os("STARLING_TRACE_IDLE").is_some() {
+        eprintln!("{STARTUP_FINISHED_TRACE}");
+    }
+}
+
 /// Drive `event_loop` until `evaluation`'s content script has finished evaluating, including
-/// awaited (and only those) async functions and promises.
+/// awaited (and only those) async functions and promises. If its top-level `await` rejected, the
+/// reason is passed to the `uncaught` lifecycle hook.
 ///
 /// # Safety
 ///
@@ -1162,6 +1609,11 @@ pub async unsafe fn run_until_evaluated<S, F>(
         })
         .await
     }
+    with_event_loop(event_loop, |_| {
+        // SAFETY: guaranteed by this function's caller.
+        let scope = unsafe { js::gc::scope::RootScope::from_current_realm(raw_cx) };
+        evaluation.report_rejection(&scope);
+    });
 }
 
 /// Settle `completed` async-promise futures with `event_loop` active, so a reaction (a timer, or
@@ -1249,11 +1701,6 @@ pub async unsafe fn finish_pending_sends<S, F>(
     }
 }
 
-/// How long the event loop runs tasks before it gives the executor a turn. `wasmtime serve` starts
-/// another instance for a request that arrives after an instance yielded and before it continues,
-/// so we don't yield after every step.
-const YIELD_INTERVAL_NS: u64 = 1_000_000;
-
 /// Runs the event loop in an async loop, calling `should_stop` each turn, and returns when it
 /// returns true.
 ///
@@ -1266,6 +1713,30 @@ pub async unsafe fn run_until<S, F>(
     event_loop: &EventLoop,
     sleep: S,
     should_stop: impl Fn(&Scope<'_>) -> bool,
+) where
+    S: Fn(Duration) -> F,
+    F: std::future::Future<Output = ()>,
+{
+    unsafe { drive(raw_cx, event_loop, sleep, should_stop, false).await }
+}
+
+/// How long the event loop runs tasks before it gives the executor a turn. `wasmtime serve` starts
+/// another instance for a request that arrives after an instance yielded and before it continues,
+/// so we don't yield after every step.
+const YIELD_INTERVAL_NS: u64 = 1_000_000;
+
+/// [`run_until`], which with `keep_unreferenced` also keeps running while the loop holds only
+/// unreferenced JS timers and futures.
+///
+/// # Safety
+///
+/// As for [`run_until`].
+async unsafe fn drive<S, F>(
+    raw_cx: *mut js::native::RawJSContext,
+    event_loop: &EventLoop,
+    sleep: S,
+    should_stop: impl Fn(&Scope<'_>) -> bool,
+    keep_unreferenced: bool,
 ) where
     S: Fn(Duration) -> F,
     F: std::future::Future<Output = ()>,
@@ -1290,7 +1761,7 @@ pub async unsafe fn run_until<S, F>(
 
         // A step may request the loop end, e.g. in WPT mode once a test's completion callback
         // fired even though there are still async tasks, such as timers, pending.
-        if event_loop.stop_requested.get() || is_terminated() {
+        if event_loop.is_stopped() {
             event_loop.cancel_pending_futures();
             return;
         }
@@ -1306,10 +1777,20 @@ pub async unsafe fn run_until<S, F>(
         // loop must stay alive — and keep polling them — while any of *its own* is in
         // flight, even when `step` reports `Done`.
         let owner = event_loop.loop_id;
-        let have_futures = js::promise::has_pending_futures(owner);
+        let have_futures = if keep_unreferenced {
+            js::promise::has_unsettled_futures(owner)
+        } else {
+            js::promise::has_pending_futures(owner)
+        };
 
+        // With `keep_unreferenced`, a loop that is `Done` but not empty holds only unreferenced
+        // timers, and the await arm below waits for the next one.
         match outcome {
-            StepOutcome::Done if !have_futures => return,
+            StepOutcome::Done
+                if !have_futures && !(keep_unreferenced && !event_loop.is_empty()) =>
+            {
+                return
+            }
             StepOutcome::Progressed => {
                 // A perpetually-ready task chain — a self-rescheduling timer
                 // whose handler outlasts the 4ms nested-timer clamp — never
@@ -1388,6 +1869,7 @@ pub async unsafe fn run_until<S, F>(
 
                 // Immediately before the await below, so nothing of this loop's runs in between.
                 trace_idle(format_args!("loop:{}", event_loop.loop_id));
+                let wait_start = platform::clock::monotonic_ns();
                 // Race: first one to complete wins.
                 futures_lite::future::or(
                     futures_lite::future::or(timer_wait, notified),
@@ -1395,6 +1877,10 @@ pub async unsafe fn run_until<S, F>(
                 )
                 .await;
                 running_since = platform::clock::monotonic_ns();
+                let waited = running_since.saturating_sub(wait_start);
+                event_loop
+                    .idle_ns
+                    .set(event_loop.idle_ns.get().saturating_add(waited));
 
                 if is_suspended() {
                     // A poll only completes futures while no suspension is in effect, and a
@@ -1420,10 +1906,21 @@ pub async unsafe fn run_until<S, F>(
 /// the event loop to continue. This is called by [`EventLoop::step`] when a
 /// task or microtask throws.
 pub fn handle_and_clear_exception(scope: &Scope<'_>) {
-    if js::exception::is_pending(scope) {
-        let captured = js::error::ExnThrown::capture(scope);
-        js::exception::report(&format!("Uncaught {}", captured.to_string().trim_end()));
+    if !js::exception::is_pending(scope) {
+        return;
     }
+    if crate::lifecycle::has_hooks() {
+        if let Some(error) = js::exception::take_pending(scope) {
+            let error = scope.root_value(error.get());
+            let origin = crate::lifecycle::UncaughtOrigin::Exception;
+            if crate::lifecycle::uncaught(scope, error, origin) {
+                return;
+            }
+            js::exception::throw_value(scope, error);
+        }
+    }
+    let captured = js::error::ExnThrown::capture(scope);
+    js::exception::report(&format!("Uncaught {}", captured.to_string().trim_end()));
 }
 
 impl EventLoop {
@@ -1432,7 +1929,7 @@ impl EventLoop {
     /// no further task runs. The [`StepOutcome`] tells the driver what to do next.
     pub fn step(&self, scope: &Scope<'_>) -> StepOutcome {
         debug_assert!(
-            is_terminated() || !js::jobs::has_pending_jobs(scope),
+            is_terminated() || !js::jobs::has_pending_jobs(scope) || js::jobs::drain_stopped(),
             "Pending microtask detected"
         );
         debug_assert!(
@@ -1445,6 +1942,9 @@ impl EventLoop {
             } else {
                 StepOutcome::Done
             };
+        }
+        if self.started_ns.get().is_none() {
+            self.started_ns.set(Some(platform::clock::monotonic_ns()));
         }
         self.advance_timers();
 
@@ -1471,28 +1971,52 @@ impl EventLoop {
             if is_terminated() {
                 break;
             }
-            // Take the task out before running it, ending the borrow: the
-            // task's JS can re-enter this loop (setTimeout, clearTimeout)
-            // through `with_active_event_loop`. Re-locate by id — an earlier
-            // task in the batch may have cancelled this one.
-            let Some(entry) = self.shared.tasks.borrow_mut().remove(id) else {
+            // Re-locate by id: an earlier task in the batch may have cancelled or restarted this
+            // one.
+            let context = self.shared.tasks.borrow().ready_context(id);
+            let Some(context) = context else {
                 continue;
             };
-            if entry.task.run(scope, id).is_err() {
+            // The callback hooks can trigger a GC, so the task is traced as part of the queue
+            // until they have run.
+            let previous = context.enter_callback(scope);
+            // Take the task out before running it, ending the borrow: the
+            // task's JS can re-enter this loop (setTimeout, clearTimeout)
+            // through `with_active_event_loop`.
+            let entry = self.shared.tasks.borrow_mut().remove(id);
+            let entry = entry.expect("the callback hooks don't change the queue");
+            let result = entry.task.run(scope, id);
+            let uncatchable = result.is_err() && !js::exception::is_pending(scope);
+            // An exception the task threw is handled with the task's async context current.
+            if result.is_err() {
                 handle_and_clear_exception(scope);
             }
+            previous.leave_callback(scope);
             ran_any = true;
+
+            // A task or microtask that fails without a pending exception ends the batch, and the
+            // tasks and jobs after it stay queued.
+            if uncatchable {
+                js::jobs::stop_draining();
+                break;
+            }
 
             // After each task, drain microtasks — the task may have
             // resolved promises or scheduled reactions.
-            run_microtasks(scope);
+            let drained = run_microtasks(scope);
 
             if js::exception::is_pending(scope) {
                 handle_and_clear_exception(scope);
             }
+            if !drained {
+                break;
+            }
         }
         batch.clear();
         *self.batch_buf.borrow_mut() = batch;
+        if STARTUP_LOOP.get() == Some(self.loop_id) && !self.has_startup_work() {
+            STARTUP_LOOP.set(None);
+        }
 
         if ran_any {
             return StepOutcome::Progressed;
@@ -1537,9 +2061,9 @@ impl Default for EventLoop {
 
 impl Drop for EventLoop {
     fn drop(&mut self) {
-        let timers = std::mem::take(&mut *self.shared.js_timers.borrow_mut());
-        for timer in timers.into_values() {
-            timer.release();
+        let ids: Vec<u64> = self.shared.js_timers.borrow().keys().copied().collect();
+        for id in ids {
+            self.shared.unregister_js_timer(id);
         }
     }
 }
@@ -1559,33 +2083,69 @@ impl Drop for EventLoop {
 /// [`crate::finalization::run_pending`]), so a callback's own microtasks are
 /// drained in the same turn. A promise rejected
 /// with no handler attached by the end of the drain is reported by
-/// [`report_unhandled_rejections`]. The messages
+/// [`report_unhandled_rejections`]. The microtasks the lifecycle hooks queued
+/// while it ran are then drained, and the promises they rejected are reported,
+/// until none are left. The messages
 /// [`crate::diagnostics::report_later`] queued are reported last.
 ///
-/// Does nothing once [`terminate`] was called.
-pub fn run_microtasks(scope: &Scope<'_>) {
+/// A job that fails without a pending exception stops the draining (see [`jobs::run_jobs`]): the
+/// jobs after it stay queued, no rejections are reported, and this returns `false`. Once
+/// [`terminate`] was called, this does nothing and returns `false`.
+pub fn run_microtasks(scope: &Scope<'_>) -> bool {
     debug_assert!(
         !js::exception::is_pending(scope),
         "Cannot run microtasks with pending exception"
     );
     if is_terminated() {
-        return;
+        return false;
     }
     crate::finalization::run_pending(scope);
-    jobs::run_jobs(scope);
-    // Weak-ref set is cleared by run_jobs.
-    report_unhandled_rejections(scope);
+    let drained = loop {
+        let drained = jobs::run_jobs(scope);
+        // Weak-ref set is cleared by run_jobs.
+        if !drained || !report_unhandled_rejections(scope) || is_terminated() {
+            break drained;
+        }
+    };
     crate::diagnostics::report_queued();
+    drained
 }
 
-/// Report each promise in the compartment of `scope`'s realm that was rejected with no handler
-/// attached, and still has none, with the rejection reason's message and stack, through
-/// [`js::exception::report`].
-pub fn report_unhandled_rejections(scope: &Scope<'_>) {
-    for rejection in jobs::take_unhandled_rejections(scope) {
-        let Some(reason) = rejection.result(scope) else {
+/// Report the rejections of the promises in the compartment of `scope`'s realm.
+///
+/// Calls the `rejection_handled` lifecycle hook for each promise that got a handler after this
+/// reported its rejection. Then reports each promise that was rejected with no handler attached,
+/// and still has none, to the `uncaught` lifecycle hook, and with the rejection reason's message
+/// and stack through [`js::exception::report`] if the hook doesn't handle it. The `uncaught` hook runs
+/// with the async context that was current when the promise was rejected. Returns whether there
+/// was such a promise of either kind.
+pub fn report_unhandled_rejections(scope: &Scope<'_>) -> bool {
+    let handled = jobs::take_handled_rejections(scope);
+    let mut reported = !handled.is_empty();
+    for (promise, id) in handled {
+        crate::lifecycle::rejection_handled(scope, promise, id);
+    }
+    let rejections = jobs::take_unhandled_rejections(scope);
+    reported |= !rejections.is_empty();
+    for rejection in rejections {
+        let promise = rejection.promise;
+        let Some(reason) = promise.result(scope) else {
             continue;
         };
+        let promise_value = js::conversion::ToJSVal::to_jsval_throwing(&promise, scope);
+        if let Ok(promise_value) = promise_value {
+            let previous = rejection.context.enter();
+            let hooked = crate::lifecycle::Rejection {
+                promise: promise_value,
+                id: rejection.id,
+            };
+            let origin = crate::lifecycle::UncaughtOrigin::Rejection(hooked);
+            let handled = crate::lifecycle::uncaught(scope, reason, origin);
+            previous.enter();
+            if handled {
+                continue;
+            }
+        }
         js::exception::set_pending(scope, reason, js::native::ExceptionStackBehavior::Capture);
         let captured = js::error::ExnThrown::capture(scope);
         js::exception::report(&format!(
@@ -1593,4 +2153,5 @@ pub fn report_unhandled_rejections(scope: &Scope<'_>) {
             captured.to_string().trim_end()
         ));
     }
+    reported
 }

@@ -6,11 +6,12 @@ use core_runtime::jsglobals;
 
 #[jsglobals]
 pub mod globals {
+    use crate::behavior::{behavior, NetworkError, RequestEvent, RequestHead};
+    use crate::observe::{report, throw_failure, Observation};
     use crate::request::{request_info, Request, RequestInit};
     use crate::response::response_from_platform;
     use js::conversion::ToJSVal;
     use js::error::ExnThrown;
-    use js::error::{ThrowException, TypeError};
     use js::gc::handle::RootedHeap;
     use js::gc::scope::Scope;
     use js::prelude::HandleValue;
@@ -121,7 +122,9 @@ pub mod globals {
             // take it as the rejection value.
             crate::algorithms::FetchOutcome::NetworkError(message) => {
                 abort_state.detach(scope);
-                TypeError(format!("Failed to fetch: {message}")).throw(scope);
+                let url = request.current_url();
+                let error = platform::http::Error::new(message);
+                (behavior().throw_network_error)(scope, NetworkError { url, error });
                 p.reject_with_pending(scope)?;
                 return Ok(p);
             }
@@ -134,8 +137,30 @@ pub mod globals {
         // _processResponse_: `response_from_platform` creates the `Response` object with an
         // "`immutable`" headers guard and _p_ resolves with it; a transport error is a `network
         // error`, rejecting _p_ with a `TypeError`.
-        let platform_request = request.platform_request(scope);
-        let url = request.current_url();
+        let mut platform_request = request.platform_request(scope);
+        let mut url_list = vec![request.current_url()];
+        let head = RequestHead {
+            url: &url_list[0],
+            method: &platform_request.method,
+            headers: &platform_request.headers,
+            has_body: request.has_body(),
+        };
+        let observer = match (behavior().observe_request)(scope, head) {
+            Ok(observer) => observer,
+            Err(_) => {
+                abort_state.detach(scope);
+                p.reject_with_pending(scope)?;
+                return Ok(p);
+            }
+        };
+        abort_state.set_observer(observer);
+        // Creating the observer can run code that aborts the request.
+        if let Some(observer) = observer.filter(|_| signal.aborted()) {
+            report(scope, observer, RequestEvent::Aborted(signal.reason(scope)))?;
+            return Ok(p);
+        }
+        platform_request.body = request.take_platform_body(scope, observer);
+        let observation = Observation::of(scope, abort_state);
         let redirect_mode = request.redirect();
         let mode = request.mode();
         // The request's `origin` is "`client`", i.e. the requester's own origin, which is the
@@ -152,13 +177,15 @@ pub mod globals {
                 platform_request,
                 redirect_mode,
                 mode,
-                url,
+                &mut url_list,
                 request_origin,
+                observation,
             )
             .await
             {
-                Ok((response, url_list, tainting)) => {
+                Ok((response, tainting)) => {
                     PromiseOutcome::Resolve(Box::new(move |scope: &Scope<'_>| {
+                        let observer = abort_state.get(scope).observer(scope);
                         let response = response_from_platform(
                             scope,
                             response,
@@ -166,6 +193,7 @@ pub mod globals {
                             &method,
                             redirect_mode,
                             tainting,
+                            observer,
                         );
                         match &response {
                             Ok(response) => abort_state.get(scope).deliver(scope, response),
@@ -186,8 +214,11 @@ pub mod globals {
                     }))
                 }
                 Err(error) => PromiseOutcome::Resolve(Box::new(move |scope: &Scope<'_>| {
-                    abort_state.get(scope).detach(scope);
-                    Err(TypeError(format!("Failed to fetch: {error}")).throw(scope))
+                    let abort_state = abort_state.get(scope);
+                    abort_state.detach(scope);
+                    let url = url_list.pop().expect("the URL list is never empty");
+                    let failure = NetworkError { url, error };
+                    Err(throw_failure(scope, abort_state.observer(scope), failure))
                 })),
             }
         };

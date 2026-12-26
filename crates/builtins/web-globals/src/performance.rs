@@ -14,12 +14,13 @@
 pub mod entry;
 pub mod observer;
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::rc::{Rc, Weak};
 
 use core_runtime::{webidl_dictionary, webidl_interface, webidl_methods, webidl_union};
-use js::conversion::{Finite, FromJSVal};
-use js::error::{throw_type_error, ExnThrown};
+use js::conversion::{Finite, FromJSVal, ToJSVal};
+use js::error::{BindingError, BindingSite, ExnThrown, JSExnType, OperationError, ThrowException};
 use js::gc::handle::Heap;
 use js::gc::scope::Scope;
 use js::heap::RootedTraceableBox;
@@ -69,14 +70,14 @@ fn elapsed_ms(origin: &TimeOriginSnapshot) -> f64 {
 /// The resolution, in nanoseconds, that [`relative_ms`] coarsens timestamps to: 100
 /// microseconds, the resolution of <https://w3c.github.io/hr-time/#dfn-coarsen-time> without
 /// cross-origin isolated capability.
-const COARSENED_RESOLUTION_NS: u64 = 100_000;
+const COARSENED_RESOLUTION_NS: i128 = 100_000;
 
 /// The timestamp `ns` nanoseconds after the time origin, in milliseconds. While the web security
 /// restrictions apply (see [`core_runtime::config::web_security_restrictions`]), it is coarsened
 /// to [`COARSENED_RESOLUTION_NS`], rounding down.
-fn relative_ms(ns: u64) -> f64 {
+fn relative_ms(ns: i128) -> f64 {
     let ns = if core_runtime::config::web_security_restrictions() {
-        ns / COARSENED_RESOLUTION_NS * COARSENED_RESOLUTION_NS
+        ns.div_euclid(COARSENED_RESOLUTION_NS) * COARSENED_RESOLUTION_NS
     } else {
         ns
     };
@@ -134,18 +135,107 @@ pub struct Performance {
 /// time origin, coarsened as [`relative_ms`] describes.
 pub fn now() -> f64 {
     let origin = time_origin().monotonic_ns;
-    relative_ms(platform::clock::monotonic_ns().saturating_sub(origin))
+    relative_ms(i128::from(
+        platform::clock::monotonic_ns().saturating_sub(origin),
+    ))
 }
 
-/// The entry types that `PerformanceObserver.supportedEntryTypes` lists. Observers ignore other
-/// types.
+/// The milliseconds from the time origin to the [`platform::clock::monotonic_ns`] reading
+/// `monotonic_ns`, negative for a reading before it, coarsened as [`relative_ms`] describes.
+pub fn ms_since_origin(monotonic_ns: u64) -> f64 {
+    let origin = time_origin().monotonic_ns;
+    relative_ms(i128::from(monotonic_ns) - i128::from(origin))
+}
+
+/// The time origin as an ECMA-262 timestamp, `performance.timeOrigin`.
+pub fn time_origin_ms() -> f64 {
+    time_origin().epoch_ms
+}
+
+/// What an embedding adds to the performance timeline of every global, which
+/// [`register_timeline_extension`] registers.
+pub struct TimelineExtension {
+    /// The entry types `PerformanceObserver.supportedEntryTypes` lists, in that order. Observers
+    /// ignore other types.
+    pub supported_entry_types: &'static [&'static str],
+    /// The timestamp a mark name stands for in `performance.measure`, or `None` for the names
+    /// of marks. `PerformanceMark` rejects the names that have a timestamp.
+    pub reserved_timestamp: fn(&Scope<'_>, &str) -> Option<f64>,
+    /// Called with `true` when an observer starts observing an entry type, and with `false` when
+    /// it stops.
+    pub observed: fn(&Scope<'_>, &'static str, bool),
+    /// Whether `measure` takes measure options with neither `start` nor `end`, which measure from
+    /// 0 to now, as Node.js's does. Without the extension, such options throw a `TypeError`
+    /// unless they are empty.
+    pub measure_options_without_start_or_end: bool,
+}
+
+/// The entry types the timeline supports without a [`TimelineExtension`].
 const SUPPORTED_ENTRY_TYPES: &[&str] = &["mark", "measure"];
+
+js::instance_local! {
+    /// The extension [`register_timeline_extension`] registered.
+    static EXTENSION: Cell<Option<&'static TimelineExtension>> = const { Cell::new(None) };
+}
+
+/// Register `extension` for the performance timelines of the globals set up after this call,
+/// replacing any extension registered before.
+pub fn register_timeline_extension(extension: &'static TimelineExtension) {
+    EXTENSION.with(|cell| cell.set(Some(extension)));
+}
+
+/// The entry types observers can observe.
+fn supported_entry_types() -> &'static [&'static str] {
+    EXTENSION
+        .with(Cell::get)
+        .map_or(SUPPORTED_ENTRY_TYPES, |extension| {
+            extension.supported_entry_types
+        })
+}
+
+/// The `TypeError` with `message` of the member at `site` for the negative timestamp `timestamp`,
+/// whose code is `ERR_PERFORMANCE_INVALID_TIMESTAMP`.
+fn invalid_timestamp(site: BindingSite, message: &str, timestamp: f64) -> OperationError {
+    OperationError {
+        site,
+        kind: JSExnType::JSEXN_TYPEERR,
+        message: message.into(),
+        code: "ERR_PERFORMANCE_INVALID_TIMESTAMP",
+        args: vec![timestamp.to_string()],
+    }
+}
+
+/// The `TypeError` with `message` of `performance.measure` for its measure options, whose code is
+/// `ERR_PERFORMANCE_MEASURE_INVALID_OPTIONS`.
+fn invalid_measure_options(message: &str) -> OperationError {
+    OperationError {
+        site: js::class::member_site::<PerformanceImpl>("measure", js::error::MemberKind::Method),
+        kind: JSExnType::JSEXN_TYPEERR,
+        message: message.into(),
+        code: "ERR_PERFORMANCE_MEASURE_INVALID_OPTIONS",
+        args: Vec::new(),
+    }
+}
+
+/// The timestamp the [`TimelineExtension`] reserves `name` for.
+fn reserved_timestamp(scope: &Scope<'_>, name: &str) -> Option<f64> {
+    EXTENSION
+        .with(Cell::get)
+        .and_then(|extension| (extension.reserved_timestamp)(scope, name))
+}
+
+/// Tell the [`TimelineExtension`] that an observer started or stopped observing `entry_type`.
+fn observed(scope: &Scope<'_>, entry_type: &'static str, observing: bool) {
+    if let Some(extension) = EXTENSION.with(Cell::get) {
+        (extension.observed)(scope, entry_type, observing);
+    }
+}
 
 /// The marker type the `performance` object of a global is registered as a realm object for.
 struct PerformanceObject;
 
 /// The `performance` object of the current global, if the global has one.
-fn performance_object<'s>(scope: &'s Scope<'_>) -> Option<Performance<'s>> {
+pub fn performance_object<'s>(scope: &'s Scope<'_>) -> Option<Performance<'s>> {
     js::class::realm_object::<PerformanceObject>(scope)?
         .cast::<Performance>()
         .ok()
@@ -155,7 +245,7 @@ fn performance_object<'s>(scope: &'s Scope<'_>) -> Option<Performance<'s>> {
 /// the observer buffer of each registered observer of the current global that observes its type,
 /// and queue the PerformanceObserver task if one did. The entry isn't added to the performance
 /// entry buffer.
-fn queue_entry(scope: &Scope<'_>, entry: PerformanceEntry<'_>) -> Result<(), ExnThrown> {
+pub fn queue_entry(scope: &Scope<'_>, entry: PerformanceEntry<'_>) -> Result<(), ExnThrown> {
     let Some(performance) = performance_object(scope) else {
         return Ok(());
     };
@@ -192,6 +282,21 @@ fn queue_entry(scope: &Scope<'_>, entry: PerformanceEntry<'_>) -> Result<(), Exn
         queue_observer_task(scope)?;
     }
     Ok(())
+}
+
+/// Whether a registered observer of the current global observes `entry_type`.
+pub fn is_observed(scope: &Scope<'_>, entry_type: &str) -> bool {
+    performance_object(scope).is_some_and(|performance| {
+        let observers: Vec<PerformanceObserver<'_>> = performance
+            .data()
+            .observers
+            .iter()
+            .map(|observer| observer.get(scope))
+            .collect();
+        observers
+            .iter()
+            .any(|observer| observer.data().observes(entry_type))
+    })
 }
 
 /// Add `observer` to the list of registered performance observers of the current global, unless
@@ -306,7 +411,8 @@ impl core_runtime::event_loop::Task for ObserverTask {
 
 /// The substeps of the PerformanceObserver task, after its queued flag is unset: run the
 /// callback of each registered observer with a non-empty observer buffer. An exception a
-/// callback throws is reported, and the next observer is notified.
+/// callback throws is reported, and the next observer is notified. A callback that fails without
+/// a pending exception, such as terminated JavaScript, ends the task with `Err`.
 ///
 /// <https://w3c.github.io/performance-timeline/#dfn-queue-a-performanceobserver-task>
 fn run_observer_task(
@@ -329,6 +435,9 @@ fn run_observer_task(
     //           notifyList, run these steps.
     for observer in notify_list {
         if observer.notify(scope).is_err() {
+            if !js::exception::is_pending(scope) {
+                return Err(ExnThrown);
+            }
             core_runtime::event_loop::handle_and_clear_exception(scope);
         }
     }
@@ -362,7 +471,9 @@ enum StartOrMeasureOptions<'a> {
 /// precise clock, such as `Event.timeStamp`.
 pub fn coarse_now() -> f64 {
     let origin = time_origin().monotonic_ns;
-    relative_ms(platform::clock::coarse_monotonic_ns().saturating_sub(origin))
+    relative_ms(i128::from(
+        platform::clock::coarse_monotonic_ns().saturating_sub(origin),
+    ))
 }
 
 #[webidl_methods]
@@ -376,7 +487,7 @@ impl Performance {
     /// <https://www.w3.org/TR/hr-time-3/#timeorigin-attribute>
     #[getter]
     fn time_origin(&self) -> f64 {
-        time_origin().epoch_ms
+        time_origin_ms()
     }
 
     /// <https://www.w3.org/TR/hr-time-3/#tojson-method>
@@ -446,7 +557,25 @@ impl Performance {
 
     /// <https://w3c.github.io/user-timing/#dom-performance-clearmarks>
     #[method]
-    fn clear_marks(&self, scope: &Scope<'_>, mark_name: Option<String>) {
+    fn clear_marks(&self, scope: &Scope<'_>, mark_name: Option<String>) -> Result<(), ExnThrown> {
+        // Note: a name for which a registered `TimelineExtension` has a timestamp is rejected, as
+        // in Node.js.
+        if let Some(name) = &mark_name {
+            if reserved_timestamp(scope, name).is_some() {
+                let error = BindingError::Operation {
+                    kind: JSExnType::JSEXN_TYPEERR,
+                    message: c"The name is reserved",
+                    code: "ERR_INVALID_ARG_VALUE",
+                    args: &["name"],
+                    value: Some(name.to_jsval_throwing(scope)?),
+                };
+                let site = js::class::member_site::<PerformanceImpl>(
+                    "clearMarks",
+                    js::error::MemberKind::Method,
+                );
+                return Err(js::error::throw_binding_error(scope, &site, error));
+            }
+        }
         // Step 1: If markName is omitted, remove all PerformanceMark objects from the
         //         performance entry buffer.
         // Step 2: Otherwise, remove all PerformanceMark objects listed in the performance entry
@@ -460,6 +589,7 @@ impl Performance {
             }
             None => data.mark_times.clear(),
         }
+        Ok(())
     }
 
     /// <https://w3c.github.io/user-timing/#dom-performance-measure>
@@ -486,31 +616,35 @@ impl Performance {
         };
         // Step 1: If startOrMeasureOptions is a PerformanceMeasureOptions object and at least one
         //         of start, end, duration, and detail exist, run the following checks:
+        // Note: with a `TimelineExtension` that takes options without `start` and `end`, the
+        // checks run for options with either.
+        let lenient = EXTENSION
+            .with(Cell::get)
+            .is_some_and(|extension| extension.measure_options_without_start_or_end);
         if let Some(options) = options.filter(|options| {
             options.start.is_some()
                 || options.end.is_some()
-                || options.duration.is_some()
-                || options.detail.is_some()
+                || (!lenient && (options.duration.is_some() || options.detail.is_some()))
         }) {
             // Step 1.1: If endMark is given, throw a TypeError.
             if end_mark.is_some() {
-                return Err(throw_type_error(scope, c"endMark must not be specified"));
+                return Err(invalid_measure_options("endMark must not be specified").throw(scope));
             }
             // Step 1.2: If startOrMeasureOptions's start and end members are both omitted, throw
             //           a TypeError.
             if options.start.is_none() && options.end.is_none() {
-                return Err(throw_type_error(
-                    scope,
-                    c"One of options.start or options.end is required",
-                ));
+                return Err(invalid_measure_options(
+                    "One of options.start or options.end is required",
+                )
+                .throw(scope));
             }
             // Step 1.3: If startOrMeasureOptions's start, duration, and end members are all
             //           present, throw a TypeError.
             if options.start.is_some() && options.duration.is_some() && options.end.is_some() {
-                return Err(throw_type_error(
-                    scope,
-                    c"Must not have options.start, options.end, and options.duration specified",
-                ));
+                return Err(invalid_measure_options(
+                    "Must not have options.start, options.end, and options.duration specified",
+                )
+                .throw(scope));
             }
         }
         let duration = options.and_then(|options| options.duration.map(|d| d.get()));
@@ -624,8 +758,12 @@ impl Performance {
             //         the PerformanceTiming interface, let end time be the value returned by
             //         running the convert a name to a timestamp algorithm with name set to the
             //         value of mark.
-            // Note: there is no `PerformanceTiming` interface.
+            // Note: the names of a registered `TimelineExtension`'s timestamps take the place of
+            // `PerformanceTiming`'s attributes.
             MarkReference::Name(name) => {
+                if let Some(timestamp) = reserved_timestamp(scope, name) {
+                    return Ok(timestamp);
+                }
                 // Step 2: Otherwise, if mark is a DOMString, let end time be the value of the
                 //         startTime attribute from the most recent occurrence of a
                 //         PerformanceMark object in the performance entry buffer whose name is
@@ -639,17 +777,22 @@ impl Performance {
             // Step 3: Otherwise, if mark is a DOMHighResTimeStamp:
             MarkReference::Timestamp(timestamp) => {
                 if !timestamp.is_finite() {
-                    return Err(throw_type_error(
+                    return Err(js::error::throw_type_error(
                         scope,
                         c"value is not a finite floating-point value",
                     ));
                 }
                 // Step 3.1: If mark is negative, throw a TypeError.
                 if *timestamp < 0.0 {
-                    return Err(throw_type_error(
-                        scope,
-                        c"A performance timestamp can't be negative",
-                    ));
+                    return Err(invalid_timestamp(
+                        js::class::member_site::<PerformanceImpl>(
+                            "measure",
+                            js::error::MemberKind::Method,
+                        ),
+                        "A performance timestamp can't be negative",
+                        *timestamp,
+                    )
+                    .throw(scope));
                 }
                 // Step 3.2: Otherwise, let end time be mark.
                 Ok(*timestamp)
@@ -709,6 +852,8 @@ pub fn add_to_global<'s>(scope: &'s Scope<'_>, global: Object<'s>) {
     observer::PerformanceObserverEntryList::add_to_global(scope, global);
 
     let install = || -> Result<(), ExnThrown> {
+        entry::ENTRY_JSON_PROPERTIES.register(scope)?;
+        entry::DETAILED_ENTRY_JSON_PROPERTIES.register(scope)?;
         observer::define_supported_entry_types(scope)?;
         let performance =
             js::class::create_instance_with::<PerformanceImpl>(scope, |_| PerformanceImpl {

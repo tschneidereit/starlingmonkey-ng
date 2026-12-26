@@ -73,7 +73,8 @@ impl TextDecoderStream {
     ) -> Result<(), ExnThrown> {
         // Step 1: Let encoding be the result of getting an encoding from label.
         // Step 2: If encoding is failure or replacement, then throw a RangeError.
-        let encoding = get_encoding(label.as_deref()).map_err(|error| error.throw(scope))?;
+        let site = js::class::constructor_site::<TextDecoderStreamImpl>();
+        let encoding = get_encoding(label.as_deref(), site).map_err(|error| error.throw(scope))?;
 
         // Step 3: Let errorMode be "fatal" if options["fatal"] is true; otherwise "replacement".
         let options = options.unwrap_or_default();
@@ -184,7 +185,7 @@ fn decoder_transform_cb(
             ArrayBufferViewOrArrayBuffer::SharedBuffer(buffer) => buffer.with_bytes(decode),
         }
     }
-    .into_js_string(scope)?;
+    .into_js_string(scope, transform_site())?;
 
     if !output.is_empty() {
         enqueue_to_transform(scope, &stream, output)?;
@@ -223,7 +224,7 @@ fn decoder_flush_cb(
         let decoder = data.decoder.as_mut().expect("decoder must be initialized");
         decode_bytes(encoding, decoder, fatal, &[], true, false)
     }
-    .into_js_string(scope)?;
+    .into_js_string(scope, transform_site())?;
 
     if !output.is_empty() {
         enqueue_to_transform(scope, &stream, output)?;
@@ -240,4 +241,9 @@ fn enqueue_to_transform(
 ) -> Result<(), ExnThrown> {
     let transform = stream.data().transform.get(scope);
     transform.enqueue(scope, scope.root_value(chunk.as_value()))
+}
+
+/// The binding site of the errors of decoding a chunk or flushing the decoder.
+fn transform_site() -> js::error::BindingSite {
+    js::class::member_site::<TextDecoderStreamImpl>("", js::error::MemberKind::Method)
 }

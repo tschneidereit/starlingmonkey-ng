@@ -375,6 +375,8 @@ mod init_export {
             init_location: Option<String>,
             debug: bool,
             filesystem: bool,
+            node_compat: bool,
+            allow_blocking_host_io: bool,
         ) -> Result<bool, String> {
             init(
                 main,
@@ -384,6 +386,8 @@ mod init_export {
                 raw_http_handler,
                 init_location,
                 debug.then_some(filesystem),
+                node_compat,
+                allow_blocking_host_io,
             )
             .await
         }
@@ -407,6 +411,8 @@ mod init_export {
                 raw_http_handler,
                 init_location,
                 None,
+                false,
+                false,
             ))
         }
     }
@@ -422,6 +428,8 @@ mod init_export {
         raw_http_handler: Option<String>,
         init_location: Option<String>,
         #[cfg_attr(target_env = "p2", allow(unused_variables))] debug: Option<bool>,
+        node_compat: bool,
+        allow_blocking_host_io: bool,
     ) -> Result<bool, String> {
         #[cfg(target_env = "p3")]
         if let Some(filesystem) = debug {
@@ -446,9 +454,14 @@ mod init_export {
         let config = core_runtime::config::RuntimeConfig {
             pre_initialize: true,
             init_location,
+            node_compat,
+            allow_blocking_host_io,
             ..Default::default()
         };
         libstarling::apply_pre_init_config(&config)?;
+        if raw_http_handler.is_none() {
+            core_runtime::event_loop::set_without_request_handler();
+        }
         // The host's imports are not linked while the snapshot is taken.
         wit_bridge::imports::set_imports_unavailable(true);
         wit_bridge::init::set_before_export(libstarling::serve_wasm::fix_up_after_resume);

@@ -91,6 +91,121 @@ pub unsafe fn set_native_stack_quota(
     wrappers2::JS_SetNativeStackQuota(scope.cx(), system_code, trusted_script, untrusted_script)
 }
 
+/// Bytes of shadow stack that [`RecursionGuard::enter`] keeps free above SpiderMonkey's limit on
+/// wasm. SpiderMonkey's WASI limit is 1 KiB above the bottom of the stack, and the stack is the
+/// first 1 MiB of linear memory.
+#[cfg(target_family = "wasm")]
+const WASM_STACK_MARGIN: usize = 128 * 1024;
+
+/// The bytes of native stack left above the native stack limit for untrusted script, the limit at
+/// which SpiderMonkey reports "too much recursion" for JavaScript. On wasm, the limit is raised by
+/// [`WASM_STACK_MARGIN`].
+#[inline]
+pub fn stack_available(scope: &Scope<'_>) -> usize {
+    let marker = 0u8;
+    let sp = std::ptr::addr_of!(marker) as usize;
+    // SAFETY: a `JSContext` starts with its `JS::RootingContext` base, as in
+    // `JS::RootingContext::get`, and `nativeStackLimit` is only written by
+    // `JS_SetNativeStackQuota`.
+    let limit = unsafe {
+        let rooting = scope.raw_cx_no_gc() as *const mozjs::jsapi::JS::RootingContext;
+        (*rooting).nativeStackLimit[mozjs::jsapi::JS::StackKind::StackForUntrustedScript as usize]
+    };
+    #[cfg(target_family = "wasm")]
+    let limit = limit + WASM_STACK_MARGIN;
+    // The stack grows downward on every target the runtime supports.
+    sp.saturating_sub(limit)
+}
+
+/// The units in which SpiderMonkey counts one level of recursion.
+#[cfg(target_family = "wasm")]
+const UNITS_PER_LEVEL: u32 = mozjs::jsapi::JS::RootingContext_WasiRecursionUnitsPerLevel;
+
+/// The levels of recursion left below SpiderMonkey's recursion depth limit (see
+/// [`set_wasi_recursion_depth_limit`]).
+#[cfg(target_family = "wasm")]
+pub fn recursion_depth_available(scope: &Scope<'_>) -> u32 {
+    // SAFETY: the context is valid while `scope` is, and starts with its `JS::RootingContext`
+    // base. Reading its fields performs no GC.
+    unsafe {
+        let rooting = scope.raw_cx_no_gc() as *const mozjs::jsapi::JS::RootingContext;
+        (*rooting)
+            .wasiRecursionDepthLimit
+            .saturating_sub((*rooting).wasiRecursionDepth)
+            / UNITS_PER_LEVEL
+    }
+}
+
+/// One level of native recursion over a structure from content code, from
+/// [`enter`](Self::enter) until the guard is dropped. Native code that recurses over such a
+/// structure enters a level at each step and throws when it can't.
+#[must_use = "the guard counts a level of recursion until it is dropped"]
+pub struct RecursionGuard<'s> {
+    #[cfg(target_family = "wasm")]
+    rooting: NonNull<mozjs::jsapi::JS::RootingContext>,
+    _scope: std::marker::PhantomData<&'s ()>,
+}
+
+impl<'s> RecursionGuard<'s> {
+    /// Enter a level of recursion, or return `None` at the limit at which SpiderMonkey reports
+    /// "too much recursion" for JavaScript:
+    ///
+    /// - Natively, the limit is the native stack limit for untrusted script.
+    /// - On wasm, it is SpiderMonkey's recursion depth limit, which counts the levels of these
+    ///   guards together with the engine's own nested recursion checks, or the shadow stack
+    ///   position [`WASM_STACK_MARGIN`] above SpiderMonkey's stack limit, whichever comes first.
+    ///   [`set_wasi_recursion_depth_limit`] changes the depth limit.
+    ///
+    /// Guards are dropped in the reverse order of entering them.
+    #[inline]
+    pub fn enter(scope: &'s Scope<'_>) -> Option<Self> {
+        if stack_available(scope) == 0 {
+            return None;
+        }
+        #[cfg(target_family = "wasm")]
+        // SAFETY: reading the context pointer performs no GC.
+        let rooting = unsafe { scope.raw_cx_no_gc() } as *mut mozjs::jsapi::JS::RootingContext;
+        #[cfg(target_family = "wasm")]
+        // SAFETY: as above. The engine reads and writes the depth only on this thread, in
+        // properly nested scopes, as the guard does.
+        unsafe {
+            if (*rooting).wasiRecursionDepth >= (*rooting).wasiRecursionDepthLimit {
+                return None;
+            }
+            (*rooting).wasiRecursionDepth += UNITS_PER_LEVEL;
+        }
+        Some(RecursionGuard {
+            #[cfg(target_family = "wasm")]
+            // SAFETY: `raw_cx_no_gc` returns the live, non-null context.
+            rooting: unsafe { NonNull::new_unchecked(rooting) },
+            _scope: std::marker::PhantomData,
+        })
+    }
+}
+
+impl Drop for RecursionGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        #[cfg(target_family = "wasm")]
+        // SAFETY: the context outlives the scope the guard borrows, and `enter` incremented the
+        // depth.
+        unsafe {
+            (*self.rooting.as_ptr()).wasiRecursionDepth -= UNITS_PER_LEVEL;
+        }
+    }
+}
+
+/// Set SpiderMonkey's recursion depth limit on wasm, the levels of recursion at which JavaScript
+/// and [`RecursionGuard::enter`] report "too much recursion". The default is 350. A nested
+/// recursion check is one level, or a quarter, half or three quarters of a level in the parser's
+/// expression and function parsing, which uses less native stack.
+/// A host that runs the runtime with a larger native stack can raise it.
+#[cfg(target_family = "wasm")]
+pub fn set_wasi_recursion_depth_limit(cx: &mut mozjs::context::JSContext, limit: u32) {
+    // SAFETY: `cx` is a live context, and the setter only writes one of its fields.
+    unsafe { wrappers2::SetWasiRecursionDepthLimit(cx, limit) }
+}
+
 /// Add an interrupt callback.
 ///
 /// The callback is invoked when the engine is interrupted (e.g., by
@@ -146,6 +261,16 @@ impl ThrowException for Terminate {
         unsafe { wrappers2::ReportUncatchableException(scope.cx()) };
         ExnThrown
     }
+}
+
+/// Request an interrupt callback of the context `cx`, for callers without a scope, such as GC
+/// callbacks.
+///
+/// # Safety
+///
+/// `cx` must be a valid context.
+pub unsafe fn request_interrupt_callback_raw(cx: *mut crate::native::RawJSContext) {
+    unsafe { mozjs::jsapi::JS_RequestInterruptCallback(cx) }
 }
 
 /// Make the next `Math.random` call in the current realm seed the realm's generator with new random
