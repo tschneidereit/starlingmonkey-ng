@@ -658,6 +658,9 @@ const STAGGER: Duration = Duration::from_millis(250);
 /// cannot force it. `await_admission` and the settle after it make it near-certain, and this runs
 /// the case again when it did not hold. Reuse never happening at all still fails.
 ///
+/// Once two instances are idle, the host alternates between them, so each further try waits until
+/// they are dropped.
+///
 /// `attempt` must not assert: an attempt that panics cannot be run again.
 fn met_in_one_instance<T>(
     server: &common::wasm_serve::WasmServer,
@@ -676,6 +679,7 @@ fn met_in_one_instance<T>(
             "no try put every request in one instance (last: {instances:?})\n{}",
             server.log()
         );
+        std::thread::sleep(common::wasm_serve::IDLE_INSTANCE_TIMEOUT + Duration::from_secs(1));
     }
     unreachable!("the loop returns or asserts")
 }
@@ -2961,4 +2965,629 @@ fn listener_cases_share_one_server() {
             }),
         ] as [(&'static str, fn(&WasmServer)); 4],
     );
+}
+
+/// Requests interleaved in one instance each keep their `AsyncLocalStorage` store across host I/O,
+/// a timer and a settled-promise `await`, with the store they `run` their handler in.
+#[test]
+fn concurrent_requests_keep_their_own_async_local_storage() {
+    // Node.js compatibility needs a runtime built for WASIp3.
+    if common::wasm_serve::built_for_wasip2() {
+        return;
+    }
+    let gate = common::start_held_upstream("go");
+    let handler = format!(
+        r#"import {{ AsyncLocalStorage }} from 'node:async_hooks';
+    {INSTANCE_ID}
+    const storage = new AsyncLocalStorage();
+    addEventListener('fetch', (event) => {{
+        const url = new URL(event.request.url);
+        if (url.pathname === '/ready') {{
+            event.respondWith(new Response('ready'));
+            return;
+        }}
+        const tag = url.searchParams.get('tag');
+        event.respondWith(storage.run(tag, async () => {{
+            await fetch('http://127.0.0.1:{gate}/hold');
+            const delay = Number(url.searchParams.get('delay'));
+            await new Promise((resolve) => setTimeout(resolve, delay));
+            await null;
+            return new Response('store=' + storage.getStore() + ' instance=' + globalThis.instance);
+        }}));
+    }});"#,
+        gate = gate.port()
+    );
+    let Some(server) = Serve::new()
+        .reusing_one_instance()
+        .without_gc_zeal()
+        .flags(["--node-compat"])
+        .module("handler.mjs", &handler)
+        .start()
+    else {
+        return;
+    };
+
+    let mut seen = server.idle_so_far();
+    let slow = spawn_request(server.port(), "/?tag=alpha&delay=600");
+    await_admission(&gate, &server, &mut seen, "alpha");
+    let quick = spawn_request(server.port(), "/?tag=beta&delay=100");
+    await_admission(&gate, &server, &mut seen, "beta");
+    gate.release();
+
+    let slow = slow.join().unwrap();
+    let quick = quick.join().unwrap();
+    assert!(slow.contains("store=alpha "), "{slow}");
+    assert!(quick.contains("store=beta "), "{quick}");
+    assert_met_in_one_instance(&[&slow, &quick]);
+}
+
+/// With `--node-compat`, an `http.createServer` server responds to the requests a `wasi:http` host
+/// sends, with trailers in both directions, notices disconnects, and keeps running a request's work
+/// after its response. The callback and promise functions of `node:fs` read and change files, and
+/// `import()` loads modules, while it serves. One server takes all the cases.
+#[test]
+fn node_compat_cases_share_one_server() {
+    // Node.js compatibility needs a runtime built for WASIp3.
+    if common::wasm_serve::built_for_wasip2() {
+        return;
+    }
+    let handler = r#"import fs from 'node:fs';
+    import fsp from 'node:fs/promises';
+    import http from 'node:http';
+
+    // Finish the start in a timer, while the first request is served.
+    let started = 'not started';
+    setTimeout(() => {
+        try {
+            started = fs.readFileSync('data.txt', 'utf8');
+        } catch (error) {
+            started = error.code;
+        }
+    }, 1);
+
+    async function changeDirectories() {
+        const first = await fsp.mkdir('made/a/b', { recursive: true });
+        const again = await fsp.mkdir('made/a/b', { recursive: true });
+        await fsp.writeFile('made/a/b/file.txt', 'x');
+        await fsp.rename('made/a/b/file.txt', 'made/moved.txt');
+        await new Promise((resolve, reject) =>
+            fs.unlink('made/moved.txt', (error) => (error ? reject(error) : resolve())));
+        await fsp.rmdir('made/a/b');
+        await fsp.mkdir('made/c');
+        const missing = await fsp.unlink('made/none.txt').catch((error) => error.code);
+        const exists = await fsp.mkdir('made/c').catch((error) => error.code);
+        const listed = (await fsp.readdir('made')).sort().join(',');
+        return [first, again, listed, missing, exists].join(' ');
+    }
+
+    const log = [];
+    http.createServer((req, res) => {
+        const fail = (error) => res.end(`error ${error.code}: ${error.message}`);
+        if (req.url === '/log') {
+            res.end(log.splice(0).join());
+        } else if (req.url === '/idle' || req.url === '/upload') {
+            req.on('aborted', () => log.push('aborted'));
+            req.on('error', (error) => log.push(error.code));
+            req.on('close', () => log.push('req close'));
+            res.on('close', () => log.push('res close'));
+            if (req.url === '/idle') res.write('started');
+            else req.once('data', () => log.push('data'));
+        } else if (req.url === '/later') {
+            res.on('finish', () => setTimeout(() => log.push('later'), 20));
+            res.end();
+        } else if (req.url === '/trailers') {
+            req.resume().on('end', () => {
+                res.write(JSON.stringify([req.trailers, req.socket.remoteAddress === undefined]));
+                res.addTrailers({ 'X-Response': '2' });
+                res.end();
+            });
+        } else if (req.url === '/stream') {
+            res.writeHead(201, { 'X-A': '1' });
+            res.write('a');
+            setTimeout(() => res.end('bc'), 10);
+        } else if (req.url === '/fs/callback') {
+            fs.stat('data.txt', (error, stats) => {
+                if (error) return fail(error);
+                fs.readFile('/cwd/data.txt', 'utf8', (error, text) => {
+                    if (error) return fail(error);
+                    res.end(`${stats.size} ${text}`);
+                });
+            });
+        } else if (req.url === '/fs/promise') {
+            fsp.readFile('data.txt', 'utf8').then((text) => res.end(text), fail);
+        } else if (req.url === '/fs/stream') {
+            fs.createReadStream('data.txt', { highWaterMark: 4 }).on('error', fail).pipe(res);
+        } else if (req.url === '/fs/sync') {
+            try {
+                res.end(fs.readFileSync('data.txt', 'utf8'));
+            } catch (error) {
+                fail(error);
+            }
+        } else if (req.url === '/fs/output') {
+            const bytes = Buffer.from('written: bytes\n');
+            try {
+                fs.writeSync(1, 'written: sync\n');
+                fs.writeSync(2, bytes);
+                fs.writevSync(1, [bytes]);
+                fs.appendFileSync(2, 'written: append\n');
+                fs.write(1, 'written: callback\n', (error, count) => (error ? fail(error) : res.end(`${count}`)));
+            } catch (error) {
+                fail(error);
+            }
+        } else if (req.url === '/fs/change') {
+            changeDirectories().then((outcome) => res.end(outcome), fail);
+        } else if (req.url === '/started') {
+            setTimeout(() => res.end(started), 50);
+        } else if (req.url.startsWith('/import/')) {
+            import(`./${req.url.slice(8)}`).then((module) => res.end(module.default), fail);
+        } else {
+            let body = '';
+            req.setEncoding('utf8');
+            req.on('data', (chunk) => (body += chunk));
+            req.on('end', () => res.end(`${req.method} ${req.url} ${body}`));
+        }
+    }).listen(8080);"#;
+    let Some(server) = Serve::new()
+        .flags(["--node-compat"])
+        .module("handler.mjs", handler)
+        .file("data.txt", "file contents")
+        .file(
+            "graph.mjs",
+            "import first, { second } from './first.cjs'; import './nested.mjs';\n\
+             export default `${first.load()} ${second}`;",
+        )
+        .file("nested.mjs", "import './first.cjs';")
+        .file(
+            "first.cjs",
+            "const load = () => {\n\
+               try { return require('missing'); } catch (error) { return error.code; }\n\
+             };\n\
+             exports.load = () => load() + require('./lazy.cjs');\n\
+             if (globalThis.neverSet) exports.second = 1;",
+        )
+        .file("lazy.cjs", "module.exports = ' lazy';")
+        .start()
+    else {
+        return;
+    };
+    // The first request, which runs the script's top level. The timer that the top level left can
+    // block, since no other request is in flight.
+    assert_eq!(server.request("GET", "/started", ""), "file contents");
+    check_all(
+        &server,
+        [
+            // An `import()` reads ES modules and CommonJS modules, and what those `require`.
+            ("import", |server: &WasmServer| {
+                assert_eq!(
+                    server.request("GET", "/import/graph.mjs", ""),
+                    "MODULE_NOT_FOUND lazy undefined"
+                );
+                let missing = server.request("GET", "/import/missing.cjs", "");
+                assert!(
+                    missing.starts_with("error ERR_MODULE_NOT_FOUND"),
+                    "{missing}"
+                );
+                let log = server.log();
+                assert!(!log.contains("Refused a blocking call: Loading"), "{log}");
+                assert!(!log.contains("Refused a blocking call: Resolving"), "{log}");
+            }),
+            // The request's method, path and body reach the handler.
+            ("echo", |server: &WasmServer| {
+                assert_eq!(
+                    server.request("POST", "/echo?q=1", "hi"),
+                    "POST /echo?q=1 hi"
+                );
+            }),
+            // A response written in pieces keeps its status and headers.
+            ("write-in-pieces", |server: &WasmServer| {
+                let stream = server.full_request("GET", "/stream", "");
+                assert!(stream.starts_with("HTTP/1.1 201"), "{stream}");
+                assert!(stream.to_ascii_lowercase().contains("x-a: 1"), "{stream}");
+                assert_eq!(server.request("GET", "/stream", ""), "abc");
+            }),
+            // Trailers are read from the request and sent with the response.
+            ("trailers", |server: &WasmServer| {
+                let response = common::raw_request(
+                    server.port(),
+                    b"POST /trailers HTTP/1.1\r\nHost: x\r\nTE: trailers\r\n\
+                      Connection: TE, close\r\nTrailer: x-request\r\n\
+                      Transfer-Encoding: chunked\r\n\r\n\
+                      1\r\na\r\n0\r\nx-request: 1\r\n\r\n",
+                );
+                assert!(
+                    response.contains(r#"[{"x-request":"1"},true]"#),
+                    "{response}"
+                );
+                assert!(
+                    response
+                        .to_ascii_lowercase()
+                        .ends_with("0\r\nx-response: 2\r\n\r\n"),
+                    "{response}"
+                );
+            }),
+            // A disconnect is reported while the request uploads and while its response is idle.
+            ("disconnects", |server: &WasmServer| {
+                for (request, first) in [
+                    ("GET /idle HTTP/1.1\r\nHost: x\r\n\r\n", ""),
+                    (
+                        "POST /upload HTTP/1.1\r\nHost: x\r\nContent-Length: 9\r\n\r\nab",
+                        "data,",
+                    ),
+                ] {
+                    let mut log = String::new();
+                    let mut stream = TcpStream::connect(("127.0.0.1", server.port())).unwrap();
+                    stream.write_all(request.as_bytes()).unwrap();
+                    if first.is_empty() {
+                        assert!(stream.read(&mut [0; 1024]).unwrap() > 0);
+                    } else {
+                        common::eventually(
+                            || {
+                                log += &server.request("GET", "/log", "");
+                                log.clone()
+                            },
+                            |log| log == "data",
+                        );
+                        log.push(',');
+                    }
+                    drop(stream);
+                    let events = common::eventually(
+                        || {
+                            log += &server.request("GET", "/log", "");
+                            log.clone()
+                        },
+                        |log| log.ends_with("req close"),
+                    );
+                    assert_eq!(
+                        events,
+                        format!("{first}aborted,res close,ECONNRESET,req close")
+                    );
+                }
+            }),
+            // A timer of a request runs after its response was sent.
+            ("work-after-response", |server: &WasmServer| {
+                server.request("GET", "/later", "");
+                let log =
+                    common::eventually(|| server.request("GET", "/log", ""), |log| log == "later");
+                assert_eq!(log, "later");
+            }),
+            // The callback and promise functions and `fs.createReadStream` read files, and the
+            // synchronous functions are refused.
+            ("fs-read", |server: &WasmServer| {
+                assert_eq!(
+                    server.request("GET", "/fs/callback", ""),
+                    "13 file contents"
+                );
+                assert_eq!(server.request("GET", "/fs/promise", ""), "file contents");
+                assert_eq!(server.request("GET", "/fs/stream", ""), "file contents");
+                let refused = server.request("GET", "/fs/sync", "");
+                assert!(
+                    refused.starts_with("error ERR_BLOCKING_NOT_ALLOWED"),
+                    "{refused}"
+                );
+                let log = server.log();
+                assert!(log.contains("Refused a blocking call: fs."), "{log}");
+            }),
+            // Writes to the descriptors of standard output and standard error are allowed.
+            ("fs-output", |server: &WasmServer| {
+                assert_eq!(server.request("GET", "/fs/output", ""), "18");
+                for (written, count) in [("sync", 1), ("bytes", 2), ("append", 1), ("callback", 1)]
+                {
+                    let line = format!("written: {written}\n");
+                    let log = server.log();
+                    assert_eq!(log.matches(&line).count(), count, "{written}: {log}");
+                }
+            }),
+            // The callback and promise forms of `mkdir`, `rename`, `unlink` and `rmdir` change
+            // directories.
+            ("fs-change", |server: &WasmServer| {
+                assert_eq!(
+                    server.request("GET", "/fs/change", ""),
+                    "made  a,c ENOENT EEXIST"
+                );
+            }),
+        ] as [(&'static str, fn(&WasmServer)); 9],
+    );
+}
+
+/// A Node.js server that runs `node:fs` operations for a request, and responds with their results. The
+/// work directory is preopened as `/srv/app`.
+const NODE_FS: &str = r#"import fs from 'node:fs';
+import http from 'node:http';
+import { promisify } from 'node:util';
+
+const { promises } = fs;
+const app = '/srv/app';
+const code = async (run) => {
+    try {
+        return (await run()) ?? 'done';
+    } catch (error) {
+        return error.code;
+    }
+};
+const ino = async (path) => {
+    const { dev, ino } = await promises.stat(path);
+    return dev && ino && `${dev}:${ino}`;
+};
+
+const checks = {
+    // The promise and callback forms change files without blocking.
+    makeFiles: async () => {
+        await promises.mkdir(`${app}/d/sub/deep`, { recursive: true });
+        await promises.writeFile(`${app}/d/sub/file`, 'text');
+        await promises.symlink('sub', `${app}/d/link`);
+        await promises.link(`${app}/d/sub/file`, `${app}/d/hard`);
+    },
+    copyFile: async () => {
+        await promises.copyFile(`${app}/d/sub/file`, `${app}/d/copy`);
+        return promises.readFile(`${app}/d/copy`, 'utf8');
+    },
+    copyExclusive: () => code(() => promises.copyFile(`${app}/d/hard`, `${app}/d/copy`, fs.constants.COPYFILE_EXCL)),
+    copyOntoItself: async () => {
+        await promises.copyFile(`${app}/d/hard`, `${app}/d/sub/file`);
+        return promises.readFile(`${app}/d/hard`, 'utf8');
+    },
+    cp: async () => {
+        const filter = (source) => !source.endsWith('/copy');
+        await promises.cp(`${app}/d`, `${app}/e`, { recursive: true, verbatimSymlinks: true, filter });
+        return (await promises.readdir(`${app}/e`, { recursive: true })).sort().join();
+    },
+    cpCallback: async () => {
+        await promisify(fs.cp)(`${app}/d/sub`, `${app}/f`, { recursive: true });
+        return (await promises.readdir(`${app}/f`)).sort().join();
+    },
+    mkdtemp: async () => {
+        const directory = await promises.mkdtemp(`${app}/temporary-`);
+        await promises.rmdir(directory);
+        return directory.replace(/......$/, '######');
+    },
+    realpath: () => promises.realpath(`${app}/d/link/../link/file`),
+    realpathCallback: () => promisify(fs.realpath)(`${app}/d/link/file`),
+    realpathMissing: () => code(() => promises.realpath(`${app}/d/link/none`)),
+    readlink: () => promises.readlink(`${app}/d/link`),
+    chmod: () => code(() => promises.chmod(`${app}/d/copy`, 0o600)),
+    chmodMissing: () => code(() => promises.chmod(`${app}/d/none`, 0o600)),
+    chown: () => code(() => promises.chown(`${app}/d/copy`, 0, 0)),
+    opendir: async () => {
+        const names = [];
+        for await (const entry of await promises.opendir(`${app}/d/sub`, { recursive: true })) {
+            names.push(entry.name);
+        }
+        await promises.writeFile(`${app}/d/sub/deep/last`, '');
+        const directory = await promises.opendir(`${app}/d/sub`, { recursive: true });
+        for await (const entry of directory) if (entry.name === 'last') names.push(entry.parentPath);
+        return names.sort().join();
+    },
+    rmDirectory: () => code(() => promises.rm(`${app}/e`)),
+    rmMissing: () => code(() => promises.rm(`${app}/none`)),
+    rmForce: () => code(() => promises.rm(`${app}/none`, { force: true })),
+    rm: async () => {
+        await promises.rm(`${app}/e`, { recursive: true });
+        await promisify(fs.rm)(`${app}/f`, { recursive: true });
+        return [fs.existsSync('/e'), await code(() => promises.access(`${app}/e`))].join();
+    },
+    // Inode numbers identify files.
+    ino: async () => {
+        const [file, hard, copy, link, directory] = await Promise.all(
+            ['d/sub/file', 'd/hard', 'd/copy', 'd/link', 'd/sub'].map((name) => ino(`${app}/${name}`)));
+        const handle = await promises.open(`${app}/d/hard`);
+        const { ino: open } = await handle.stat({ bigint: true });
+        await handle.close();
+        const big = (await promises.stat(`${app}/d/hard`, { bigint: true })).ino;
+        return [file === hard, file !== copy, link === directory, open === big, hard.endsWith(`:${big}`)].join();
+    },
+    // The directories above the preopened one are read-only. The synchronous functions don't need the
+    // host for them.
+    ancestors: () => [
+        fs.statSync('/').isDirectory(),
+        fs.lstatSync('.').isDirectory(),
+        fs.existsSync('/srv'),
+        fs.existsSync('/other'),
+        fs.readdirSync('/'),
+        fs.readdirSync('/srv'),
+    ].join(),
+    ancestorsAsync: async () => [
+        (await promises.stat('/srv')).isDirectory(),
+        await promises.readdir('/'),
+        (await promises.readdir('/srv', { withFileTypes: true }))[0].isDirectory(),
+        await promises.realpath('/srv/../srv'),
+        await code(() => promises.access('/srv')),
+        await code(() => promises.access('/srv', fs.constants.W_OK)),
+        await code(() => promises.stat('/srv/other')),
+    ].join(),
+    ancestorsInTree: async () => (await promises.readdir('/', { recursive: true })).includes('srv/app/d/hard'),
+    mkdir: () => code(() => fs.mkdirSync('/')),
+    mkdirRecursive: () => code(() => fs.mkdirSync('/srv', { recursive: true })),
+    mkdirNew: () => code(() => promises.mkdir('/srv/new')),
+    mkdirDeep: () => code(() => promises.mkdir('/new/deep')),
+    writeFile: () => code(() => promises.writeFile('/new', '')),
+    readFile: () => code(() => promises.readFile('/srv')),
+    rename: () => code(() => promises.rename(`${app}/d/copy`, '/new')),
+    rmdir: () => code(() => promises.rmdir('/srv')),
+    unlinkMissing: () => code(() => promises.unlink('/new')),
+};
+
+http.createServer(async (request, response) => {
+    const results = [];
+    for (const [check, run] of request.url === '/ready' ? [] : Object.entries(checks)) {
+        const result = await Promise.resolve().then(run).catch((error) => error.stack);
+        results.push(`${check}: ${result ?? 'done'}`);
+    }
+    response.end(results.join('\n'));
+}).listen(8080);"#;
+
+/// The results that [`NODE_FS`] responds with.
+const NODE_FS_RESULTS: &str = "\
+makeFiles: done
+copyFile: text
+copyExclusive: EEXIST
+copyOntoItself: text
+cp: hard,link,link/deep,link/file,sub,sub/deep,sub/file
+cpCallback: deep,file
+mkdtemp: /srv/app/temporary-######
+realpath: /srv/app/d/sub/file
+realpathCallback: /srv/app/d/sub/file
+realpathMissing: ENOENT
+readlink: sub
+chmod: ENOSYS
+chmodMissing: ENOENT
+chown: done
+opendir: /srv/app/d/sub/deep,deep,file
+rmDirectory: ERR_FS_EISDIR
+rmMissing: ENOENT
+rmForce: done
+rm: false,ENOENT
+ino: true,true,true,true,true
+ancestors: true,true,true,false,srv,app
+ancestorsAsync: true,srv,true,/srv,done,EROFS,ENOENT
+ancestorsInTree: true
+mkdir: EEXIST
+mkdirRecursive: done
+mkdirNew: EROFS
+mkdirDeep: ENOENT
+writeFile: EROFS
+readFile: EISDIR
+rename: EROFS
+rmdir: EROFS
+unlinkMissing: ENOENT";
+
+/// While a component serves requests, the callback and promise functions of `node:fs` that take paths
+/// suspend, `Stats` have inode numbers, and the directories above a preopened directory exist.
+#[test]
+fn node_fs_functions_work_while_serving() {
+    // Node.js compatibility needs a runtime built for WASIp3.
+    if common::wasm_serve::built_for_wasip2() {
+        return;
+    }
+    let Some(server) = Serve::new()
+        .flags(["--node-compat"])
+        .module("handler.mjs", NODE_FS)
+        .guest_directory("/srv/app")
+        .start()
+    else {
+        return;
+    };
+    assert_eq!(server.request("GET", "/", ""), NODE_FS_RESULTS);
+    let log = server.log();
+    assert!(!log.contains("Refused a blocking call"), "{log}");
+}
+
+/// A Node.js server that leaves different timers and unsent client requests behind, and responds with
+/// the number of requests its instance got.
+const NODE_TIMERS: &str = r#"
+import http from 'node:http';
+let requests = 0;
+setInterval(() => {}, 20);
+const restart = () => setTimeout(restart, 20);
+const unsent = (options) => http.request({ host: '127.0.0.1', port: 9, ...options }).on('error', () => {});
+const leave = {
+    '/unreferenced': () => setTimeout(() => {}, 60_000).unref(),
+    '/interval': () => setInterval(() => {}, 20),
+    '/long': () => setTimeout(() => {}, 60_000),
+    '/restart': restart,
+    '/short': () => setTimeout(() => console.log('the short timer ran'), 100),
+    '/unsent': () => unsent(),
+    '/unsent-long': () => unsent({ timeout: 60_000 }),
+};
+http.createServer((request, response) => {
+    leave[request.url]?.();
+    response.end(String(++requests));
+}).listen(0);
+"#;
+
+/// The host can drop an idle Node.js server soon after a request, whatever timers and unsent client
+/// requests it left behind. The `setTimeout` timers of a request that are due soon still run.
+#[test]
+fn node_timers_only_keep_an_instance_briefly() {
+    // Node.js compatibility needs a runtime built for WASIp3.
+    if common::wasm_serve::built_for_wasip2() {
+        return;
+    }
+    let Some(server) = Serve::new()
+        .wasmtime_flags(["--idle-instance-timeout", "1s"])
+        .flags(["--node-compat"])
+        .module("handler.mjs", NODE_TIMERS)
+        .ready(Ready::Listening)
+        .start()
+    else {
+        return;
+    };
+    for path in [
+        "/",
+        "/unreferenced",
+        "/interval",
+        "/long",
+        "/restart",
+        "/short",
+        "/unsent",
+        "/unsent-long",
+        "/",
+    ] {
+        assert_eq!(server.get(path), "1", "{path}\n{}", server.log());
+        std::thread::sleep(Duration::from_millis(2500));
+    }
+    assert!(
+        server.log().contains("the short timer ran"),
+        "{}",
+        server.log()
+    );
+}
+
+/// `--timers-timeout` sets how long the timers of a request keep an instance alive.
+#[test]
+fn a_timers_timeout_extends_how_long_node_timers_keep_an_instance() {
+    // Node.js compatibility needs a runtime built for WASIp3.
+    if common::wasm_serve::built_for_wasip2() {
+        return;
+    }
+    let Some(server) = Serve::new()
+        .wasmtime_flags(["--idle-instance-timeout", "1s"])
+        .flags(["--node-compat", "--timers-timeout", "4"])
+        .module("handler.mjs", NODE_TIMERS)
+        .ready(Ready::Listening)
+        .start()
+    else {
+        return;
+    };
+    for (path, wait, expected) in [("/restart", 2500, "1"), ("/", 6500, "2"), ("/", 0, "1")] {
+        assert_eq!(server.get(path), expected, "{path}\n{}", server.log());
+        std::thread::sleep(Duration::from_millis(wait));
+    }
+}
+
+/// The `node:http` client scenarios, whose requests the host's `wasi:http` client sends. One
+/// instance serves them, so that they can share an agent.
+#[test]
+fn node_http_client_requests() {
+    // Node.js compatibility needs a runtime built for WASIp3.
+    if common::wasm_serve::built_for_wasip2() {
+        return;
+    }
+    let Some(server) = Serve::new()
+        .reusing_one_instance()
+        .flags(["--node-compat"])
+        .module("handler.mjs", common::node_http_client::SCRIPT)
+        .start()
+    else {
+        return;
+    };
+    common::node_http_client::check(server.port(), true);
+}
+
+/// With `--node-compat`, requests share a socket that an earlier request opened, whose response was
+/// sent.
+#[test]
+fn node_requests_share_sockets() {
+    // Node.js compatibility needs a runtime built for WASIp3.
+    if common::wasm_serve::built_for_wasip2() {
+        return;
+    }
+    let Some(server) = Serve::new()
+        .reusing_one_instance()
+        .flags(["--node-compat"])
+        .module("handler.mjs", common::node_shared_socket::SCRIPT)
+        .start()
+    else {
+        return;
+    };
+    common::node_shared_socket::check(server.port());
 }

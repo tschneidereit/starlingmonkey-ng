@@ -377,6 +377,7 @@ mod init_export {
             filesystem: bool,
             node_compat: bool,
             allow_blocking_host_io: bool,
+            embed: Vec<String>,
         ) -> Result<bool, String> {
             init(
                 main,
@@ -388,6 +389,7 @@ mod init_export {
                 debug.then_some(filesystem),
                 node_compat,
                 allow_blocking_host_io,
+                embed,
             )
             .await
         }
@@ -413,6 +415,7 @@ mod init_export {
                 None,
                 false,
                 false,
+                Vec::new(),
             ))
         }
     }
@@ -430,6 +433,7 @@ mod init_export {
         #[cfg_attr(target_env = "p2", allow(unused_variables))] debug: Option<bool>,
         node_compat: bool,
         allow_blocking_host_io: bool,
+        embed: Vec<String>,
     ) -> Result<bool, String> {
         #[cfg(target_env = "p3")]
         if let Some(filesystem) = debug {
@@ -461,6 +465,9 @@ mod init_export {
         libstarling::apply_pre_init_config(&config)?;
         if raw_http_handler.is_none() {
             core_runtime::event_loop::set_without_request_handler();
+        }
+        if !embed.is_empty() {
+            core_runtime::precompile::record_loaded();
         }
         // The host's imports are not linked while the snapshot is taken.
         wit_bridge::imports::set_imports_unavailable(true);
@@ -523,6 +530,12 @@ mod init_export {
                 needs_listener,
             )
             .await;
+        }
+        if !embed.is_empty() {
+            let paths: Vec<_> = embed.into_iter().map(Into::into).collect();
+            platform::embedded::embed(&paths)
+                .map_err(|error| format!("embedding files failed: {error}"))?;
+            wit_bridge::init::with_scope(core_runtime::precompile::precompile_embedded);
         }
         wit_bridge::init::with_scope(|scope| {
             libstarling::serve_wasm::finish_for_snapshot(scope, invocation.state().event_loop())

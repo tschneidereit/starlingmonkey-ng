@@ -9,7 +9,8 @@
 mod common;
 
 use common::{
-    bind_local, dechunk, legacy_script, raw_request, read_one_response, read_until_eof, request,
+    bind_local, dechunk, legacy_script, node_http_client, node_shared_socket, raw_request,
+    raw_request_within, raw_response_within, read_one_response, read_until_eof, request,
     request_within, start_chunked_upstream, start_echo_upstream, start_endless_upstream,
     start_serve, start_serve_config, start_serve_on, start_serve_with, start_silent_upstream,
     start_upstream, ScriptDir, PATIENCE,
@@ -1442,6 +1443,34 @@ fn startup_waits_for_a_listener_added_by_an_async_function() {
     }
 }
 
+/// With `--node-compat`, an application that listens once an `async` function finished can still
+/// load modules synchronously until then.
+#[test]
+fn startup_waits_for_a_node_server_that_listens_late() {
+    let dir = ScriptDir::new(&[
+        ("late.cjs", "module.exports = 'loaded late';"),
+        (
+            "entry.cjs",
+            r#"
+            const http = require('http');
+            async function main() {
+                await require('fs').promises.readFile(__filename);
+                const body = require('./' + 'late.cjs');
+                http.createServer((req, res) => res.end(body)).listen(0);
+            }
+            main();
+            "#,
+        ),
+    ]);
+    let handle = start_serve_config(RuntimeConfig {
+        script_path: dir.path("entry.cjs"),
+        node_compat: true,
+        ..Default::default()
+    });
+    assert_eq!(request(handle.port(), "GET", "/", ""), "loaded late");
+    handle.stop();
+}
+
 /// Only `waitUntil` extends a fetch event's lifetime. A timer the handler leaves behind is not
 /// lifetime work, so the request ends without it and the callback never runs — the reason
 /// `waitUntil` exists, and why a timer is no way to keep work alive past a response.
@@ -1463,6 +1492,33 @@ fn a_bare_timer_does_not_extend_the_event_lifetime() {
     // Well past the timer's delay: it went with the request's loop rather than firing.
     std::thread::sleep(Duration::from_millis(400));
     assert_eq!(request(port, "GET", "/check", ""), "never ran");
+
+    handle.stop();
+}
+
+/// A request that ends before its `MessagePort` message is delivered doesn't keep the port from
+/// delivering the messages of later requests.
+#[test]
+fn an_abandoned_port_message_does_not_delay_later_requests() {
+    let handler = r#"const { port1, port2 } = new MessageChannel();
+    const pending = new Map();
+    port1.onmessage = ({ data }) => port1.postMessage(data);
+    port2.onmessage = ({ data }) => pending.get(data)?.(new Response(data));
+    addEventListener('fetch', (event) => {
+        const { pathname } = new URL(event.request.url);
+        const echoed = new Promise((resolve) => pending.set(pathname, resolve));
+        port2.postMessage(pathname);
+        event.respondWith(pathname === '/fire' ? new Response('fired') : echoed);
+    });"#;
+    let handle = start_serve(handler);
+    let port = handle.port();
+
+    for (path, expected) in [("/a", "/a"), ("/fire", "fired"), ("/b", "/b"), ("/c", "/c")] {
+        assert_eq!(
+            request_within(port, path, Duration::from_secs(5)).as_deref(),
+            Some(expected)
+        );
+    }
 
     handle.stop();
 }
@@ -1810,6 +1866,227 @@ fn a_late_top_level_rejection_refuses_to_serve() {
     let error = libstarling::serve_native::serve_with_shutdown(config, bind_local().0, async {})
         .unwrap_err();
     assert!(error.contains("late configuration failure"), "got: {error}");
+}
+
+/// With `--serve-isolated`, a classic script loads the builtin modules of each request's own
+/// global.
+#[test]
+fn isolated_classic_scripts_load_builtin_modules_per_request() {
+    let handler = r#"const path = process.getBuiltinModule('node:path');
+    addEventListener('fetch', (event) => {
+        const { join } = process.getBuiltinModule('node:path');
+        event.respondWith(new Response(join('a', 'b') + (join === path.join)));
+    });"#;
+    let handle = start_serve_config(RuntimeConfig {
+        node_compat: true,
+        serve_isolated: true,
+        ..legacy_script(handler)
+    });
+    let port = handle.port();
+
+    assert_eq!(request(port, "GET", "/", ""), "a/btrue");
+    assert_eq!(request(port, "GET", "/", ""), "a/btrue");
+
+    handle.stop();
+}
+
+/// An isolated server running `cleanup` as the callback of a `FinalizationRegistry` with a dead
+/// target. Each request grows the GC heap by more than the 32 MiB at which the next request
+/// starts with a full GC, and responds with `node:path`'s `join('a', 'b')` after a timer.
+fn start_isolated_with_cleanup(cleanup: &str) -> common::ServeHandle {
+    let handler = format!(
+        r#"const path = process.getBuiltinModule('node:path');
+        const registry = new FinalizationRegistry(() => {{ {cleanup} }});
+        addEventListener('fetch', (event) => {{
+            globalThis.retained = Array.from({{ length: 1000000 }}, () => ({{}}));
+            (() => {{ registry.register({{}}, 0); }})();
+            event.respondWith(new Promise((resolve) => setTimeout(() => {{
+                resolve(new Response(path.join('a', 'b')));
+            }}, 5)));
+        }});"#
+    );
+    start_serve_config(RuntimeConfig {
+        node_compat: true,
+        serve_isolated: true,
+        ..legacy_script(&handler)
+    })
+}
+
+/// With `--serve-isolated`, the `FinalizationRegistry` cleanup that the full GC at the start of a
+/// request queues for the previous request's registry does not run during the new request, so a
+/// timer it sets is not queued on the new request's event loop.
+#[test]
+fn isolated_finalization_cleanups_stay_in_their_request() {
+    let handle = start_isolated_with_cleanup("setTimeout(() => {}, 0);");
+    let port = handle.port();
+
+    for _ in 0..3 {
+        assert_eq!(request(port, "GET", "/", ""), "a/b");
+    }
+
+    handle.stop();
+}
+
+/// If a client disconnects before the response, or while the response body has no chunk to send, the
+/// request's signal is aborted.
+#[test]
+fn a_client_disconnect_aborts_the_request() {
+    let handler = r#"const seen = [];
+    addEventListener('fetch', (event) => {
+        const { pathname } = new URL(event.request.url);
+        if (pathname === '/seen') {
+            event.respondWith(new Response(seen.sort().join()));
+            return;
+        }
+        seen.push(`got ${pathname}`);
+        event.request.signal.addEventListener('abort', () => seen.push(`abort ${pathname}`));
+        setInterval(() => {}, 1000);
+        event.respondWith(pathname === '/dispatch' ? new Promise(() => {}) : new Response(
+            new ReadableStream({
+                start(controller) { controller.enqueue(new Uint8Array(1)); },
+            }),
+        ));
+    });"#;
+    let handle = start_serve(handler);
+    let port = handle.port();
+
+    let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    client
+        .write_all(b"GET /dispatch HTTP/1.1\r\nHost: a.test\r\n\r\n")
+        .unwrap();
+    let dispatched = "got /dispatch";
+    assert_eq!(
+        eventually(port, "/seen", |seen| seen == dispatched),
+        dispatched
+    );
+    drop(client);
+    let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    client
+        .write_all(b"GET /body HTTP/1.1\r\nHost: a.test\r\n\r\n")
+        .unwrap();
+    client.read_exact(&mut [0u8; 32]).unwrap();
+    drop(client);
+
+    let expected = "abort /body,abort /dispatch,got /body,got /dispatch";
+    assert_eq!(eventually(port, "/seen", |seen| seen == expected), expected);
+
+    handle.stop();
+}
+
+/// With `--serve-isolated`, the previous request's `FinalizationRegistry` cleanup does not load a
+/// builtin module during the new request, whose global's module objects the module registry holds
+/// then.
+#[test]
+fn isolated_finalization_cleanups_do_not_load_the_next_requests_modules() {
+    let handle = start_isolated_with_cleanup("process.getBuiltinModule('node:path');");
+    let port = handle.port();
+
+    for _ in 0..3 {
+        assert_eq!(request(port, "GET", "/", ""), "a/b");
+    }
+
+    handle.stop();
+}
+
+/// An isolated server whose requests each end with a job that fails without a pending exception,
+/// followed by the queued job `leftover`. Responds with `served`.
+fn start_isolated_with_leftover_job(leftover: &str) -> common::ServeHandle {
+    let handler = format!(
+        r#"addEventListener('fetch', (event) => {{
+            event.respondWith(new Promise((resolve) => setTimeout(() => {{
+                resolve(new Response('served'));
+            }}, 5)));
+            event.waitUntil(new Promise((resolve) => setTimeout(() => {{
+                setTimeout(resolve, 0);
+                setTimeout(() => {{
+                    Promise.resolve().then(stop);
+                    Promise.resolve().then(() => {{ {leftover} }});
+                }}, 0);
+                // Both timers have expired when the event loop takes its next step, which ends
+                // the request.
+                for (const end = Date.now() + 10; Date.now() < end;);
+            }}, 10)));
+        }});"#
+    );
+    let config = RuntimeConfig {
+        node_compat: true,
+        serve_isolated: true,
+        ..legacy_script(&handler)
+    };
+    common::start_serve_registering(common::bind_local().0, config, || {
+        libstarling::runtime::register_global_initializer(|scope, global| {
+            let stop = js::Function::new_callback(
+                scope,
+                c"stop",
+                0,
+                |scope, _, _| {
+                    Err(js::error::ThrowException::throw(
+                        js::context::Terminate,
+                        scope,
+                    ))
+                },
+                (),
+            )
+            .expect("a function");
+            global.set_property(scope, c"stop", stop).expect("stop");
+        });
+    })
+}
+
+/// With `--serve-isolated`, a job that a request leaves queued does not run during the next
+/// request, so a timer it sets is not queued on that request's event loop.
+#[test]
+fn isolated_leftover_jobs_do_not_run_in_the_next_request() {
+    let handle = start_isolated_with_leftover_job("setTimeout(() => {}, 0);");
+    let port = handle.port();
+
+    for _ in 0..3 {
+        assert_eq!(request(port, "GET", "/", ""), "served");
+    }
+
+    handle.stop();
+}
+
+/// With `--serve-isolated`, a rejection by a job that a request leaves queued is not reported to
+/// the next request's `process`.
+#[test]
+fn isolated_leftover_rejections_are_not_reported_in_the_next_request() {
+    let handle =
+        start_isolated_with_leftover_job("Promise.reject(new Error('left over from a request'));");
+    let port = handle.port();
+
+    for _ in 0..3 {
+        assert_eq!(request(port, "GET", "/", ""), "served");
+    }
+
+    handle.stop();
+}
+
+/// With `--serve-isolated`, a request whose global can't be set up gets a 500, and the server
+/// keeps serving.
+#[test]
+fn an_isolated_request_whose_global_fails_gets_a_500() {
+    let config = RuntimeConfig {
+        serve_isolated: true,
+        ..legacy_script(
+            "addEventListener('fetch', (event) => event.respondWith(new Response('served')));",
+        )
+    };
+    // The first global is the default global, and the second one is the first request's.
+    let handle = common::start_serve_registering(common::bind_local().0, config, || {
+        libstarling::runtime::register_global_initializer(|scope, _| {
+            static GLOBALS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if GLOBALS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                let _ = js::error::throw_type_error(scope, c"no such builtin");
+            }
+        });
+    });
+    let port = handle.port();
+
+    assert_eq!(request(port, "GET", "/", ""), "Internal Server Error");
+    assert_eq!(request(port, "GET", "/", ""), "served");
+
+    handle.stop();
 }
 
 /// With `--serve-isolated`, a top-level `await` that rejects after the script registered its
@@ -3270,102 +3547,1890 @@ fn wait_until_work_does_not_hold_a_connection_slot() {
     handle.stop();
 }
 
-/// With `--serve-isolated`, a request whose global can't be set up gets a 500, and the server
-/// keeps serving.
+/// With `--node-compat`, an unreferenced `setInterval` at top level keeps firing for as long as
+/// the server runs, as it does in Node.js while a server listens. Caches purge their entries this
+/// way.
 #[test]
-fn an_isolated_request_whose_global_fails_gets_a_500() {
-    let config = RuntimeConfig {
-        serve_isolated: true,
-        ..legacy_script(
-            "addEventListener('fetch', (event) => event.respondWith(new Response('served')));",
-        )
-    };
-    // The first global is the default global, and the second one is the first request's.
-    let handle = common::start_serve_registering(common::bind_local().0, config, || {
-        libstarling::runtime::register_global_initializer(|scope, _| {
-            static GLOBALS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            if GLOBALS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
-                let _ = js::error::throw_type_error(scope, c"no such builtin");
-            }
-        });
+fn an_unreferenced_repeating_timer_keeps_running_between_requests() {
+    let handler = r#"globalThis.ticks = 0;
+    setInterval(() => { globalThis.ticks += 1; }, 20).unref();
+    addEventListener('fetch', (event) => {
+        event.respondWith(new Response('ticks=' + globalThis.ticks));
+    });"#;
+    let handle = start_serve_config(RuntimeConfig {
+        node_compat: true,
+        ..legacy_script(handler)
     });
     let port = handle.port();
+    let mut samples = vec![ticks_at(port, "/")];
+    for _ in 0..2 {
+        std::thread::sleep(Duration::from_millis(300));
+        samples.push(ticks_at(port, "/"));
+    }
 
-    assert_eq!(request(port, "GET", "/", ""), "Internal Server Error");
-    assert_eq!(request(port, "GET", "/", ""), "served");
+    // Serving a request also steps the script's loop, which fires an expired timer once, so the
+    // count has to grow by more than the requests account for.
+    assert!(
+        samples.windows(2).all(|pair| pair[1] >= pair[0] + 5),
+        "the unreferenced interval must fire while the server idles (went {samples:?})"
+    );
 
     handle.stop();
 }
 
-/// With `--serve-isolated`, the `FinalizationRegistry` cleanup that the full GC at the start of a
-/// request queues for the previous request's registry does not run during the new request, so a
-/// timer it sets is not queued on the new request's event loop. Each request grows the GC heap by
-/// more than the 32 MiB at which the next request starts with a full GC.
+/// With `--node-compat`, a request handler that clears a top-level `setInterval` stops it, and a
+/// `refresh()` restarts a top-level `setTimeout` on the script's event loop, so that it fires once,
+/// a full delay after the last refresh.
 #[test]
-fn isolated_finalization_cleanups_stay_in_their_request() {
-    let handler = r#"const registry = new FinalizationRegistry(() => { setTimeout(() => {}, 0); });
+fn a_request_clears_and_refreshes_top_level_node_timers() {
+    let handler = r#"globalThis.ticks = 0;
+    globalThis.errors = 0;
+    process.on('uncaughtException', () => { globalThis.errors += 1; });
+    const interval = setInterval(() => { globalThis.ticks += 1; }, 20);
+    globalThis.fired = 0;
+    const timeout = setTimeout(() => { globalThis.fired += 1; }, 1000);
     addEventListener('fetch', (event) => {
-        globalThis.retained = Array.from({ length: 1000000 }, () => ({}));
-        (() => { registry.register({}, 0); })();
-        event.respondWith(new Promise((resolve) => setTimeout(() => {
-            resolve(new Response('served'));
-        }, 5)));
+        const path = new URL(event.request.url).pathname;
+        if (path === '/clear') clearInterval(interval);
+        if (path === '/refresh') timeout.refresh();
+        const count = path === '/clear' || path === '/'
+            ? globalThis.ticks + globalThis.errors
+            : globalThis.fired;
+        event.respondWith(new Response('ticks=' + count));
     });"#;
     let handle = start_serve_config(RuntimeConfig {
-        serve_isolated: true,
+        node_compat: true,
         ..legacy_script(handler)
     });
     let port = handle.port();
 
-    for _ in 0..3 {
-        assert_eq!(request(port, "GET", "/", ""), "served");
+    // A cleared interval that kept firing would call its cleared callback, which throws.
+    let cleared = ticks_at(port, "/clear");
+    // Refreshing every 250 ms for 1.5 s keeps the 1000 ms timeout from firing. Without the
+    // refreshes it would fire during the loop.
+    for _ in 0..6 {
+        assert_eq!(
+            ticks_at(port, "/refresh"),
+            0,
+            "the timeout fired while refreshed"
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    assert_eq!(
+        cleared,
+        ticks_at(port, "/"),
+        "the cleared interval kept firing"
+    );
+
+    let fired = eventually(port, "/fired", |answer| answer != "ticks=0");
+    assert_eq!(fired, "ticks=1");
+    std::thread::sleep(Duration::from_millis(250));
+    assert_eq!(
+        ticks_at(port, "/fired"),
+        1,
+        "the refreshed timeout fired more than once"
+    );
+
+    handle.stop();
+}
+
+/// With `--node-compat`, a served request can't block on host I/O, such as a `require` with a
+/// computed specifier that reads a file, or `fs.readFileSync`, unless `--allow-blocking-host-io`
+/// allows it. A `require` with a literal specifier loads the source read while the top level ran, and
+/// a computed one that resolved then finds the loaded module again.
+/// The content script's top level can block, and `fs.promises` doesn't block natively.
+#[test]
+fn served_requests_cannot_block_on_host_io_by_default() {
+    let dir = ScriptDir::new(&[
+        ("early.cjs", "module.exports = 'early';"),
+        ("late.cjs", "module.exports = 'late';"),
+        ("computed.cjs", "module.exports = 'computed';"),
+        ("loaded.cjs", "module.exports = 'loaded';"),
+        ("module.mjs", "export default 'module';"),
+        (
+            "entry.cjs",
+            r#"const early = require('./early.cjs');
+        const requireComputed = (name) => require('./' + name);
+        requireComputed('loaded.cjs');
+        requireComputed('module.mjs');
+        const fs = require('fs');
+        const attempt = (load) => {
+            try {
+                return load();
+            } catch (error) {
+                return error.code;
+            }
+        };
+        addEventListener('fetch', (event) => {
+            const late = attempt(() => require('./late.cjs'));
+            const computed = attempt(() => requireComputed('computed.cjs'));
+            const loaded = attempt(() => requireComputed('loaded.cjs'));
+            const module = attempt(() => requireComputed('module.mjs').default);
+            const sync = attempt(() => fs.readFileSync(__dirname + '/late.cjs', 'utf8').slice(17, 23));
+            const chdir = attempt(() => process.chdir(process.cwd()) ?? 'changed');
+            const output = attempt(() => fs.writeSync(2, '\n'));
+            event.respondWith(
+                fs.promises.readFile(__dirname + '/late.cjs', 'utf8').then(
+                    (text) => new Response([early, late, computed, loaded, module, sync, chdir, output, text.slice(17, 23)].join(' ')),
+                ),
+            );
+        });
+        "#,
+        ),
+    ]);
+
+    for (allow, expected) in [
+        (
+            false,
+            "early late ERR_BLOCKING_NOT_ALLOWED loaded module ERR_BLOCKING_NOT_ALLOWED \
+             ERR_BLOCKING_NOT_ALLOWED 1 'late'",
+        ),
+        (
+            true,
+            "early late computed loaded module 'late' changed 1 'late'",
+        ),
+    ] {
+        let handle = start_serve_config(RuntimeConfig {
+            script_path: dir.path("entry.cjs"),
+            node_compat: true,
+            allow_blocking_host_io: allow,
+            ..Default::default()
+        });
+        let port = handle.port();
+        assert_eq!(request(port, "GET", "/", ""), expected, "allow: {allow}");
+        handle.stop();
+    }
+}
+
+/// With `--node-compat`, a `require` with a string literal that first runs while serving a request
+/// loads the module and JSON file it names, which were read while the top level ran, and a
+/// `require` of a module nothing names that way is refused.
+#[test]
+fn node_requires_named_by_literals_load_while_serving() {
+    let dir = ScriptDir::new(&[
+        (
+            "lib/lazy.js",
+            "module.exports = () => require('./data.json').value + require('./nested');",
+        ),
+        ("lib/data.json", r#"{ "value": "json" }"#),
+        ("lib/nested.js", "module.exports = '+nested';"),
+        ("lib/unnamed.js", "module.exports = 'unnamed';"),
+        (
+            "server.cjs",
+            r#"const http = require('http');
+        http.createServer((req, res) => {
+            if (req.url === '/lazy') {
+                res.end(require('./lib/lazy')());
+                return;
+            }
+            const name = './lib/' + 'unnamed';
+            try {
+                res.end(require(name));
+            } catch (error) {
+                res.end(error.code);
+            }
+        }).listen(0);
+        "#,
+        ),
+    ]);
+    let handle = start_serve_config(RuntimeConfig {
+        script_path: dir.path("server.cjs"),
+        node_compat: true,
+        ..Default::default()
+    });
+    let port = handle.port();
+
+    let lazy = raw_request(
+        port,
+        b"GET /lazy HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+    );
+    assert!(lazy.starts_with("HTTP/1.1 200"), "{lazy}");
+    assert!(lazy.ends_with("json+nested"), "{lazy}");
+
+    let unnamed = raw_request(
+        port,
+        b"GET /unnamed HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+    );
+    assert!(unnamed.ends_with("ERR_BLOCKING_NOT_ALLOWED"), "{unnamed}");
+
+    handle.stop();
+}
+
+/// With `--node-compat`, an `import()` in a served request loads modules that weren't read before,
+/// including CommonJS modules and what they `require` with string literals. A missing optional
+/// dependency isn't reported as a refused call.
+#[test]
+fn node_imports_load_commonjs_modules_while_serving() {
+    let dir = ScriptDir::new(&[
+        ("node_modules/dep/package.json", r#"{ "main": "./lib" }"#),
+        (
+            "node_modules/dep/lib/index.js",
+            "globalThis.runs = (globalThis.runs ?? 0) + 1;
+            exports.optional = () => {
+                try { return require('missing'); } catch (error) { return error.code; }
+            };
+            exports.lazy = () => require('./lazy') + require('esm').value;",
+        ),
+        ("node_modules/dep/lib/lazy.js", "module.exports = 'lazy';"),
+        (
+            "node_modules/esm/package.json",
+            r#"{ "type": "module", "exports": "./index.js" }"#,
+        ),
+        (
+            "node_modules/esm/index.js",
+            "import inner from './inner.cjs'; export const value = inner.name;",
+        ),
+        ("node_modules/esm/inner.cjs", "exports.name = '+esm';"),
+        (
+            "graph.mjs",
+            "import dep from 'dep'; import { value } from './nested.mjs';
+            import data from './data.json' with { type: 'json' };
+            import { createRequire } from 'node:module';
+            const created = createRequire(import.meta.url)('./created.cjs');
+            export default [dep.optional(), dep.lazy(), value, data.x, created].join();",
+        ),
+        (
+            "nested.mjs",
+            "export { default as value } from './ambiguous.js';",
+        ),
+        ("ambiguous.js", "export default 'ambiguous';"),
+        ("data.json", r#"{ "x": "json" }"#),
+        ("created.cjs", "module.exports = 'created';"),
+        ("throws.cjs", "throw new Error('from the module');"),
+        ("imports-missing.mjs", "import './missing.cjs';"),
+        (
+            "server.mjs",
+            "import http from 'node:http';
+            http.createServer(async (req, res) => {
+                try {
+                    const { default: value } = await import(`.${req.url}`);
+                    res.end(`${value} ${globalThis.runs}`);
+                } catch (error) {
+                    res.end(`${error.code} ${error.message}`);
+                }
+            }).listen(0);",
+        ),
+    ]);
+    let handle = start_serve_config(RuntimeConfig {
+        script_path: dir.path("server.mjs"),
+        node_compat: true,
+        ..Default::default()
+    });
+    let port = handle.port();
+
+    let expected = "MODULE_NOT_FOUND,lazy+esm,ambiguous,json,created 1";
+    let concurrent: Vec<_> = (0..4)
+        .map(|_| std::thread::spawn(move || request(port, "GET", "/graph.mjs", "")))
+        .collect();
+    for response in concurrent {
+        assert_eq!(response.join().unwrap(), expected);
+    }
+    assert_eq!(request(port, "GET", "/graph.mjs", ""), expected);
+    for _ in 0..2 {
+        let response = request(port, "GET", "/throws.cjs", "");
+        assert_eq!(response, "undefined from the module");
+    }
+    let missing = request(port, "GET", "/imports-missing.mjs", "");
+    assert!(
+        missing.starts_with("ERR_MODULE_NOT_FOUND Cannot find module './missing.cjs'"),
+        "{missing}"
+    );
+
+    handle.stop();
+}
+
+/// With `--node-compat`, the modules that ES modules load through `createRequire`, and ES modules that
+/// a CommonJS module `require`s, are read while the top level runs too, if string literals name them.
+/// The specifiers of `require.resolve` calls are resolved.
+#[test]
+fn created_requires_and_required_es_modules_load_while_serving() {
+    let dir = ScriptDir::new(&[
+        (
+            "first.cjs",
+            "module.exports = 'first' + require('./nested.cjs');",
+        ),
+        ("nested.cjs", "module.exports = '+nested';"),
+        ("second.cjs", "module.exports = 'second';"),
+        (
+            "lazy.cjs",
+            "module.exports = () => {
+                require.resolve('./unloaded.cjs');
+                return require('./module.mjs').default;
+            };",
+        ),
+        (
+            "module.mjs",
+            "import { value } from './value.mjs'; export default value;",
+        ),
+        (
+            "value.mjs",
+            "import dep from './dep.cjs'; export const value = dep;",
+        ),
+        ("dep.cjs", "module.exports = 'es module';"),
+        ("unloaded.cjs", ""),
+        (
+            "server.mjs",
+            "import http from 'node:http';
+            import { createRequire } from 'node:module';
+            import lazy from './lazy.cjs';
+            const load = createRequire(import.meta.url);
+            http.createServer((req, res) => {
+                const loaded = [
+                    createRequire(import.meta.url)('./first.cjs'), load('./second.cjs'), lazy(),
+                ];
+                res.end(loaded.join());
+            }).listen(0);",
+        ),
+    ]);
+    let handle = start_serve_config(RuntimeConfig {
+        script_path: dir.path("server.mjs"),
+        node_compat: true,
+        ..Default::default()
+    });
+    assert_eq!(
+        request(handle.port(), "GET", "/", ""),
+        "first+nested,second,es module"
+    );
+    handle.stop();
+}
+
+/// With `--node-compat`, the work that the top level left when the server listens can block on host
+/// I/O until it is finished, unless two requests are in flight. Request handlers can't.
+#[test]
+fn startup_work_can_block_while_one_request_is_served() {
+    let handler = |start: &str| {
+        format!(
+            r#"import fs from 'node:fs';
+            import http from 'node:http';
+            const read = () => {{
+                try {{ return fs.readFileSync('data.txt', 'utf8'); }} catch (error) {{ return error.code; }}
+            }};
+            const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+            const state = {{ requests: 0 }};
+            const until = async (done) => {{ while (!done()) await sleep(5); }};
+            http.createServer(async (req, res) => {{
+                state.requests += 1;
+                const handler = read();
+                await until(() => state.started);
+                await sleep(20);
+                res.end(`${{handler}} ${{state.started}} ${{state.interval}}`);
+            }}).listen(0, async () => {{
+                await fs.promises.readFile('data.txt');
+                {start}
+                setInterval(() => {{ state.interval = read(); }}, 1);
+            }});"#
+        )
+    };
+    let refused = "ERR_BLOCKING_NOT_ALLOWED";
+    for (requests, start, expected) in [
+        (
+            1,
+            "await until(() => state.requests === 1); await sleep(5); state.started = read();",
+            format!("{refused} data {refused}"),
+        ),
+        (
+            2,
+            "await until(() => state.requests === 2); state.started = read();",
+            format!("{refused} {refused} {refused}"),
+        ),
+    ] {
+        let source = handler(start).replace("'data.txt'", "new URL('data.txt', import.meta.url)");
+        let dir = ScriptDir::new(&[("data.txt", "data"), ("server.mjs", &source)]);
+        let handle = start_serve_config(RuntimeConfig {
+            script_path: dir.path("server.mjs"),
+            node_compat: true,
+            ..Default::default()
+        });
+        let port = handle.port();
+        let responses: Vec<_> = (0..requests)
+            .map(|_| std::thread::spawn(move || request(port, "GET", "/", "")))
+            .collect();
+        for response in responses {
+            assert_eq!(response.join().unwrap(), expected, "requests: {requests}");
+        }
+        handle.stop();
+    }
+}
+
+/// With `--node-compat`, a served request with a body and without a `Content-Length` has the
+/// `Transfer-Encoding` header, from which `body-parser` and others learn that there is a body.
+#[test]
+fn node_chunked_requests_have_a_transfer_encoding() {
+    let dir = ScriptDir::new(&[(
+        "server.cjs",
+        r#"require('http').createServer((req, res) => {
+            let body = '';
+            req.on('data', (chunk) => (body += chunk));
+            req.on('end', () => res.end([req.headers['transfer-encoding'], body].join()));
+        }).listen(0);
+        "#,
+    )]);
+    let handle = start_serve_config(RuntimeConfig {
+        script_path: dir.path("server.cjs"),
+        node_compat: true,
+        ..Default::default()
+    });
+    let port = handle.port();
+
+    let chunked = raw_request(
+        port,
+        b"POST / HTTP/1.1\r\nHost: x\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\
+          Connection: close\r\n\r\n2\r\nab\r\n0\r\n\r\n",
+    );
+    assert!(chunked.contains("chunked,ab"), "{chunked}");
+    let sized = raw_request(
+        port,
+        b"POST / HTTP/1.1\r\nHost: x\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\
+          Connection: close\r\n\r\nab",
+    );
+    assert!(
+        sized.ends_with(",ab") && !sized.contains("chunked,ab"),
+        "{sized}"
+    );
+
+    handle.stop();
+}
+
+/// With `--node-compat`, a served request with an `Upgrade` header gets a 501 when the server has
+/// `upgrade` listeners, which have no socket to take over, and goes to the `request` listener
+/// otherwise.
+#[test]
+fn node_upgrade_requests_get_501_with_upgrade_listeners() {
+    let dir = ScriptDir::new(&[(
+        "server.cjs",
+        r#"const http = require('http');
+        const server = http.createServer((req, res) => res.end('request'));
+        server.on('upgrade', () => { throw new Error('unreachable'); });
+        server.listen(0);
+        "#,
+    )]);
+    let handle = start_serve_config(RuntimeConfig {
+        script_path: dir.path("server.cjs"),
+        node_compat: true,
+        ..Default::default()
+    });
+    let port = handle.port();
+
+    let upgrade = raw_request(
+        port,
+        b"GET /ws HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nConnection: close\r\n\r\n",
+    );
+    assert!(upgrade.starts_with("HTTP/1.1 501"), "{upgrade}");
+    let plain = raw_request(
+        port,
+        b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+    );
+    assert!(plain.ends_with("request"), "{plain}");
+
+    handle.stop();
+}
+
+/// With `--node-compat`, the server starts if an `uncaughtException` listener handles a rejection of
+/// the content script's top-level `await`, and the jobs the listener queued have run.
+#[test]
+fn a_handled_top_level_rejection_does_not_end_the_server() {
+    let dir = ScriptDir::new(&[(
+        "entry.mjs",
+        r#"const seen = [];
+        process.on('uncaughtException', (error) => {
+            seen.push(error.message);
+            process.nextTick(() => seen.push('tick'));
+        });
+        addEventListener('fetch', (event) => event.respondWith(new Response(seen.join(' '))));
+        await new Promise((resolve) => setTimeout(resolve, 1));
+        throw new Error('late');
+        "#,
+    )]);
+    let handle = start_serve_config(RuntimeConfig {
+        script_path: dir.path("entry.mjs"),
+        node_compat: true,
+        ..Default::default()
+    });
+    assert_eq!(request(handle.port(), "GET", "/", ""), "late tick");
+    handle.stop();
+}
+
+/// With `--node-compat`, a served request is published on the `http.server.*` diagnostics channels,
+/// and a store that a subscriber enters when it starts is current in the listener and in the
+/// subscriber that adds a header to a `fetch` request, as tracing libraries rely on.
+#[test]
+fn node_diagnostics_channels_trace_served_requests() {
+    let dir = ScriptDir::new(&[(
+        "server.cjs",
+        r#"const http = require('http');
+        const { subscribe } = require('diagnostics_channel');
+        const { AsyncLocalStorage } = require('async_hooks');
+        const trace = new AsyncLocalStorage();
+        const finished = [];
+        subscribe('http.server.request.start', ({ request, response, socket, server: from }) => {
+            const known = from === server && socket === request.socket && response.req === request;
+            trace.enterWith(`${request.method} ${request.url} ${known}`);
+        });
+        subscribe('http.server.response.finish', ({ response }) => {
+            finished.push(`${trace.getStore()} ${response.statusCode}`);
+        });
+        subscribe('undici:request:create', ({ request }) => request.addHeader('x-trace', trace.getStore()));
+        const server = http.createServer(async (req, res) => {
+            if (req.url === '/upstream') return res.end(req.headers['x-trace']);
+            if (req.url === '/finished') return res.end(finished.join());
+            const upstream = await fetch(`http://${req.headers.host}/upstream`);
+            res.statusCode = 201;
+            res.end(await upstream.text());
+        }).listen(0);
+        "#,
+    )]);
+    let handle = start_serve_config(RuntimeConfig {
+        script_path: dir.path("server.cjs"),
+        node_compat: true,
+        ..Default::default()
+    });
+    let port = handle.port();
+    let get = |path: &str| {
+        let head =
+            format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+        raw_request(port, head.as_bytes())
+    };
+
+    let traced = get("/traced");
+    assert!(traced.ends_with("GET /traced true"), "{traced}");
+    let finished = get("/finished");
+    assert!(
+        finished.ends_with("GET /upstream true 200,GET /traced true 201"),
+        "{finished}"
+    );
+
+    handle.stop();
+}
+
+/// With `--node-compat`, an `http.createServer` server responds to the served requests: the
+/// request reads as an `IncomingMessage` with Node's header joining and the client's address on
+/// its socket, and the `ServerResponse` sends its status, headers, and the body written whole or in
+/// pieces.
+#[test]
+fn node_http_servers_respond_to_served_requests() {
+    let dir = ScriptDir::new(&[(
+        "server.cjs",
+        r#"const http = require('http');
+        const server = http.createServer((req, res) => {
+            if (req.url.startsWith('/echo')) {
+                let body = '';
+                req.setEncoding('utf8');
+                req.on('data', (chunk) => (body += chunk));
+                req.on('end', () => {
+                    res.setHeader('Content-Type', 'application/json');
+                    res.end(JSON.stringify({
+                        method: req.method,
+                        url: req.url,
+                        cookie: req.headers.cookie,
+                        dup: req.headers['x-dup'],
+                        body,
+                        complete: req.complete,
+                        remote: [req.socket.remoteAddress, req.socket.remoteFamily, typeof req.socket.remotePort],
+                    }));
+                });
+            } else if (req.url === '/stream') {
+                res.writeHead(201, { 'X-A': '1' });
+                res.write('a');
+                setTimeout(() => {
+                    res.write('b');
+                    res.end('c');
+                }, 10);
+            } else {
+                res.statusCode = 404;
+                res.setHeader('Set-Cookie', ['x=1', 'y=2']);
+                res.end();
+            }
+        });
+        server.listen(0);
+        "#,
+    )]);
+    let handle = start_serve_config(RuntimeConfig {
+        script_path: dir.path("server.cjs"),
+        node_compat: true,
+        ..Default::default()
+    });
+    let port = handle.port();
+
+    let echo = raw_request(
+        port,
+        b"POST /echo?q=1 HTTP/1.1\r\nHost: x\r\nCookie: a=1\r\nCookie: b=2\r\nX-Dup: 1\r\nX-Dup: 2\r\n\
+          Content-Length: 2\r\nConnection: close\r\n\r\nhi",
+    );
+    assert!(echo.starts_with("HTTP/1.1 200"), "{echo}");
+    assert!(
+        echo.to_ascii_lowercase()
+            .contains("content-type: application/json"),
+        "{echo}"
+    );
+    assert!(
+        echo.ends_with(r#"{"method":"POST","url":"/echo?q=1","cookie":"a=1; b=2","dup":"1, 2","body":"hi","complete":true,"remote":["127.0.0.1","IPv4","number"]}"#),
+        "{echo}"
+    );
+
+    let stream = raw_request(
+        port,
+        b"GET /stream HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+    );
+    assert!(stream.starts_with("HTTP/1.1 201"), "{stream}");
+    assert!(stream.to_ascii_lowercase().contains("x-a: 1"), "{stream}");
+    let body = &stream[stream.find("\r\n\r\n").unwrap() + 4..];
+    assert_eq!(dechunk(body), "abc", "{stream}");
+
+    let missing = raw_request(
+        port,
+        b"GET /missing HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+    );
+    assert!(missing.starts_with("HTTP/1.1 404"), "{missing}");
+    assert_eq!(
+        missing.to_ascii_lowercase().matches("set-cookie:").count(),
+        2,
+        "{missing}"
+    );
+
+    handle.stop();
+}
+
+/// With `--node-compat` and `--web-security-restrictions`, a `ServerResponse` sends the
+/// `Set-Cookie` headers a handler sets, which a web `Response`'s headers refuse.
+#[test]
+fn node_http_responses_send_set_cookie_under_web_security_restrictions() {
+    let dir = ScriptDir::new(&[(
+        "server.cjs",
+        r#"require('http').createServer((req, res) => {
+            res.setHeader('Set-Cookie', ['x=1', 'y=2']);
+            if (req.url === '/stream') {
+                res.write('a');
+                setTimeout(() => res.end('b'), 5);
+            } else {
+                res.end('done');
+            }
+        }).listen(0);
+        "#,
+    )]);
+    let handle = start_serve_config(RuntimeConfig {
+        script_path: dir.path("server.cjs"),
+        node_compat: true,
+        web_security_restrictions: Some(true),
+        ..Default::default()
+    });
+    let port = handle.port();
+
+    for path in ["/whole", "/stream"] {
+        let response = raw_request(
+            port,
+            format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").as_bytes(),
+        );
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        let lower = response.to_ascii_lowercase();
+        assert!(lower.contains("set-cookie: x=1"), "{response}");
+        assert!(lower.contains("set-cookie: y=2"), "{response}");
     }
 
     handle.stop();
 }
 
-/// If a client disconnects before the response, or while the response body has no chunk to send, the
-/// request's signal is aborted.
+/// With `--node-compat`, a `ServerResponse` whose body another request's handler writes and ends,
+/// as server-sent events fed by an `EventEmitter` are, is sent whole, and the `Content-Length` a
+/// handler sets frames its streamed body and a `HEAD` response.
 #[test]
-fn a_client_disconnect_aborts_the_request() {
-    let handler = r#"const seen = [];
-    addEventListener('fetch', (event) => {
-        const { pathname } = new URL(event.request.url);
-        if (pathname === '/seen') {
-            event.respondWith(new Response(seen.sort().join()));
-            return;
-        }
-        seen.push(`got ${pathname}`);
-        event.request.signal.addEventListener('abort', () => seen.push(`abort ${pathname}`));
-        setInterval(() => {}, 1000);
-        event.respondWith(pathname === '/dispatch' ? new Promise(() => {}) : new Response(
-            new ReadableStream({
-                start(controller) { controller.enqueue(new Uint8Array(1)); },
-            }),
-        ));
-    });"#;
-    let handle = start_serve(handler);
+fn node_http_responses_stay_open_for_other_requests() {
+    let dir = ScriptDir::new(&[(
+        "server.cjs",
+        r#"const http = require('http');
+        const { EventEmitter } = require('events');
+        const bus = new EventEmitter();
+        http.createServer((req, res) => {
+            if (req.url === '/events') {
+                res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+                res.write('data: open\n\n');
+                bus.once('event', (text) => res.end(`data: ${text}\n\n`));
+            } else if (req.url === '/emit') {
+                res.end(String(bus.emit('event', 'from another request')));
+            } else {
+                res.setHeader('Content-Length', '5');
+                res.write('he');
+                setTimeout(() => res.end('llo'), 5);
+            }
+        }).listen(0);
+        "#,
+    )]);
+    let handle = start_serve_config(RuntimeConfig {
+        script_path: dir.path("server.cjs"),
+        node_compat: true,
+        ..Default::default()
+    });
     let port = handle.port();
 
-    let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    client
-        .write_all(b"GET /dispatch HTTP/1.1\r\nHost: a.test\r\n\r\n")
+    let mut events = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    events
+        .write_all(b"GET /events HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
         .unwrap();
-    let dispatched = "got /dispatch";
+    let mut opened = Vec::new();
+    let mut buf = [0u8; 1024];
+    while !String::from_utf8_lossy(&opened).contains("data: open") {
+        let n = events.read(&mut buf).unwrap();
+        assert!(n > 0, "{}", String::from_utf8_lossy(&opened));
+        opened.extend_from_slice(&buf[..n]);
+    }
+    // The events request's handler has no work queued until this request emits the event.
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(request(port, "GET", "/emit", ""), "true");
+    let rest = read_until_eof(&mut events, PATIENCE).expect("the events response ends");
+    let response = String::from_utf8_lossy(&opened).into_owned() + &String::from_utf8_lossy(&rest);
+    let body = &response[response.find("\r\n\r\n").unwrap() + 4..];
     assert_eq!(
-        eventually(port, "/seen", |seen| seen == dispatched),
-        dispatched
+        dechunk(body),
+        "data: open\n\ndata: from another request\n\n",
+        "{response}"
     );
-    drop(client);
-    let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    client
-        .write_all(b"GET /body HTTP/1.1\r\nHost: a.test\r\n\r\n")
-        .unwrap();
-    client.read_exact(&mut [0u8; 32]).unwrap();
-    drop(client);
 
-    let expected = "abort /body,abort /dispatch,got /body,got /dispatch";
-    assert_eq!(eventually(port, "/seen", |seen| seen == expected), expected);
+    let sized = raw_request(
+        port,
+        b"GET /sized HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+    );
+    assert!(
+        sized.to_ascii_lowercase().contains("content-length: 5"),
+        "{sized}"
+    );
+    assert!(sized.ends_with("\r\n\r\nhello"), "{sized}");
+    let head = raw_request(
+        port,
+        b"HEAD /sized HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+    );
+    assert!(
+        head.to_ascii_lowercase().contains("content-length: 5"),
+        "{head}"
+    );
+
+    handle.stop();
+}
+
+/// With `--node-compat`, a child process spawned by a request that responded before the child
+/// exited keeps the request's event loop running, so the child is reaped and emits `exit`.
+#[cfg(unix)]
+#[test]
+fn node_child_processes_outlive_the_response() {
+    let dir = ScriptDir::new(&[(
+        "server.cjs",
+        r#"const http = require('http');
+        const { spawn } = require('child_process');
+        const exits = [];
+        http.createServer((req, res) => {
+            if (req.url === '/spawn') {
+                const child = spawn('sh', ['-c', 'sleep 0.2; exit 3']);
+                child.on('exit', (code) => exits.push(code));
+                res.end('spawned');
+            } else {
+                res.end(exits.join(','));
+            }
+        }).listen(0);
+        "#,
+    )]);
+    let handle = start_serve_config(RuntimeConfig {
+        script_path: dir.path("server.cjs"),
+        node_compat: true,
+        ..Default::default()
+    });
+    let port = handle.port();
+
+    assert_eq!(request(port, "GET", "/spawn", ""), "spawned");
+    assert_eq!(eventually(port, "/exits", |exits| exits == "3"), "3");
+
+    handle.stop();
+}
+
+/// With `--node-compat`, a pending `node:fs` operation keeps its request's event loop running, so a
+/// `WriteStream` that requests write to after their responses keeps writing every chunk.
+#[test]
+fn node_fs_operations_outlive_the_response() {
+    let dir = ScriptDir::new(&[(
+        "server.cjs",
+        r#"const http = require('http');
+        const fs = require('fs');
+        const path = require('path');
+        const file = path.join(__dirname, 'log.txt');
+        fs.writeFileSync(file, '');
+        const log = fs.createWriteStream(file, { flags: 'a' });
+        http.createServer(async (req, res) => {
+            if (req.url === '/read') {
+                res.end(await fs.promises.readFile(file, 'utf8'));
+                return;
+            }
+            log.write(`${req.url} 1\n`);
+            log.write(`${req.url} 2\n`);
+            res.end('ok');
+        }).listen(0);
+        "#,
+    )]);
+    let handle = start_serve_config(RuntimeConfig {
+        script_path: dir.path("server.cjs"),
+        node_compat: true,
+        ..Default::default()
+    });
+    let port = handle.port();
+
+    assert_eq!(request(port, "GET", "/a", ""), "ok");
+    assert_eq!(request(port, "GET", "/b", ""), "ok");
+    let expected = "/a 1\n/a 2\n/b 1\n/b 2\n";
+    assert_eq!(eventually(port, "/read", |log| log == expected), expected);
+
+    handle.stop();
+}
+
+/// With `--node-compat`, the writes of a served `ServerResponse` are checked as Node.js's `write_`
+/// checks them, and its header values leniently under the server's `httpValidation`: `null` chunks,
+/// bodies that a status or `HEAD` doesn't allow under `rejectNonStandardBodyWrites`, a
+/// `strictContentLength` body that doesn't match its `Content-Length`, and writes after `destroy`.
+#[test]
+fn node_served_response_writes_are_checked() {
+    let dir = ScriptDir::new(&[(
+        "server.cjs",
+        r#"const http = require('http');
+        const results = [];
+        const check = (name, f) => {
+            try {
+                results.push(`${name}: ${f()}`);
+            } catch (e) {
+                results.push(`${name}: ${e.code}`);
+            }
+        };
+        http.createServer({ rejectNonStandardBodyWrites: true, httpValidation: 'relaxed' }, (req, res) => {
+            if (req.url === '/lenient') {
+                check('lenient', () => res.setHeader('X-A', 'a\x01b').getHeader('X-A') === 'a\x01b');
+                res.end();
+            } else if (req.url === '/204') {
+                res.writeHead(204);
+                check('204', () => res.write('x'));
+                res.end();
+            } else if (req.url === '/null') {
+                check('null', () => res.write(null));
+                res.end();
+            } else if (req.url === '/strict') {
+                res.strictContentLength = true;
+                res.setHeader('Content-Length', 5);
+                check('long', () => res.write('abcdef'));
+                check('short', () => res.end('ab'));
+                res.destroy();
+            } else if (req.url === '/destroyed') {
+                res.destroy();
+                check('destroyed', () => res.write('x', (e) => results.push(`callback: ${e.code}`)));
+            } else {
+                res.end(results.join('\n'));
+            }
+        }).listen(0);
+        "#,
+    )]);
+    let handle = start_serve_config(RuntimeConfig {
+        script_path: dir.path("server.cjs"),
+        node_compat: true,
+        ..Default::default()
+    });
+    let port = handle.port();
+
+    for path in ["/lenient", "/204", "/null", "/strict", "/destroyed"] {
+        let request = format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        raw_request(port, request.as_bytes());
+    }
+    let head = raw_request(
+        port,
+        b"HEAD /204 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+    );
+    assert!(head.starts_with("HTTP/1.1 204"), "{head}");
+    let expected = "lenient: true\n204: ERR_HTTP_BODY_NOT_ALLOWED\nnull: ERR_STREAM_NULL_VALUES\n\
+                    long: true\n\
+                    short: ERR_HTTP_CONTENT_LENGTH_MISMATCH\ndestroyed: false\n\
+                    callback: ERR_STREAM_DESTROYED\n204: ERR_HTTP_BODY_NOT_ALLOWED";
+    assert_eq!(
+        eventually(port, "/report", |report| report == expected),
+        expected
+    );
+
+    handle.stop();
+}
+
+/// With `--node-compat`, a request whose handler destroys it or rejects gets a 500, a handler can
+/// respond to a request with a malformed body, a header value that can't be sent throws, and a
+/// `Trailer` header is sent.
+#[test]
+fn node_http_responses_of_failed_handlers() {
+    let dir = ScriptDir::new(&[(
+        "server.cjs",
+        r#"const http = require('http');
+        http.createServer(async (req, res) => {
+            if (req.url === '/destroy') {
+                req.on('error', () => {});
+                req.destroy(new Error('gone'));
+            } else if (req.url === '/reject') {
+                await null;
+                throw new Error('rejected');
+            } else if (req.url === '/malformed') {
+                try {
+                    for await (const _ of req);
+                } catch {
+                    res.statusCode = 413;
+                    res.end('malformed');
+                }
+            } else if (req.url === '/header') {
+                const list = ['a'];
+                res.setHeader('X-List', list);
+                list.push('b\r\nX-Other: 1');
+                try {
+                    res.end();
+                } catch (error) {
+                    res.removeHeader('X-List');
+                    res.end(error.code);
+                }
+            } else {
+                res.setHeader('Trailer', 'X-T');
+                res.write('a');
+                res.end('b');
+            }
+        }).listen(0);
+        "#,
+    )]);
+    let handle = start_serve_config(RuntimeConfig {
+        script_path: dir.path("server.cjs"),
+        node_compat: true,
+        ..Default::default()
+    });
+    let port = handle.port();
+    let get = |path: &str| {
+        let head = format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        raw_request(port, head.as_bytes())
+    };
+
+    for path in ["/destroy", "/reject"] {
+        let response = get(path);
+        assert!(response.starts_with("HTTP/1.1 500"), "{path}: {response}");
+    }
+    let header = get("/header");
+    assert!(header.ends_with("ERR_INVALID_CHAR"), "{header}");
+    let malformed = raw_request(
+        port,
+        b"POST /malformed HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n",
+    );
+    assert!(malformed.starts_with("HTTP/1.1 413"), "{malformed}");
+    let trailer = get("/trailer");
+    assert!(trailer.starts_with("HTTP/1.1 200"), "{trailer}");
+    assert!(
+        trailer.to_ascii_lowercase().contains("trailer: x-t"),
+        "{trailer}"
+    );
+
+    handle.stop();
+}
+
+/// With `--node-compat`, a signal listener added by the top level is called while the server runs,
+/// without a timer or another task that keeps the script's event loop running.
+#[cfg(unix)]
+#[test]
+fn a_top_level_signal_listener_is_called_while_serving() {
+    let dir = ScriptDir::new(&[(
+        "server.cjs",
+        r#"let calls = 0;
+        process.on('SIGUSR2', () => calls++);
+        require('http').createServer((req, res) => {
+            if (req.url === '/signal') process.kill(process.pid, 'SIGUSR2');
+            res.end(String(calls));
+        }).listen(0);
+        "#,
+    )]);
+    let handle = start_serve_config(RuntimeConfig {
+        script_path: dir.path("server.cjs"),
+        node_compat: true,
+        ..Default::default()
+    });
+    let port = handle.port();
+
+    for expected in ["1", "2"] {
+        request(port, "GET", "/signal", "");
+        let calls = eventually(port, "/calls", |calls| calls == expected);
+        assert_eq!(calls, expected);
+    }
+
+    handle.stop();
+}
+
+/// With `--node-compat`, a client that disconnects closes the socket, the response and the request,
+/// with Node.js's order of events, before the response's head is sent, while the client uploads,
+/// and while a started response is idle.
+#[test]
+fn node_http_requests_are_aborted_when_the_client_disconnects() {
+    let dir = ScriptDir::new(&[(
+        "server.cjs",
+        r#"const http = require('http');
+        const log = {};
+        http.createServer((req, res) => {
+            if (req.url.startsWith('/log')) {
+                res.end((log[req.url.slice(4)] ?? []).join());
+                return;
+            }
+            const events = (log[req.url] = ['start']);
+            req.on('aborted', () => events.push('aborted'));
+            req.on('error', (error) => events.push(`${error.code} ${error.message}`));
+            req.on('close', () => events.push('req close'));
+            req.signal.addEventListener('abort', () => events.push('signal'));
+            res.on('close', () => events.push('res close'));
+            req.socket.on('close', () => events.push('socket close'));
+            if (req.url === '/idle') res.write('started');
+            else req.resume();
+        }).listen(0);
+        "#,
+    )]);
+    let handle = start_serve_config(RuntimeConfig {
+        script_path: dir.path("server.cjs"),
+        node_compat: true,
+        ..Default::default()
+    });
+    let port = handle.port();
+
+    for (path, request) in [
+        ("/get", "GET /get HTTP/1.1\r\nHost: x\r\n\r\n"),
+        (
+            "/post",
+            "POST /post HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\nab",
+        ),
+        ("/idle", "GET /idle HTTP/1.1\r\nHost: x\r\n\r\n"),
+    ] {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.write_all(request.as_bytes()).unwrap();
+        let log = format!("/log{path}");
+        let started = eventually(port, &log, |log| !log.is_empty());
+        assert!(started.starts_with("start"), "{path}: {started}");
+        if path == "/idle" {
+            let mut received = [0; 1024];
+            assert!(stream.read(&mut received).unwrap() > 0);
+        }
+        drop(stream);
+        let expected = if path == "/get" {
+            // The request was read completely before the client disconnected.
+            "start,req close,res close,signal,socket close"
+        } else {
+            "start,aborted,signal,res close,socket close,ECONNRESET aborted,req close"
+        };
+        let events = eventually(port, &log, |log| log.len() >= expected.len());
+        assert_eq!(events, expected, "{path}");
+    }
+
+    handle.stop();
+}
+
+/// With `--node-compat`, timers and other work of a request keep running after its response was
+/// sent, and after its client disconnected.
+#[test]
+fn node_work_continues_after_the_response() {
+    let dir = ScriptDir::new(&[(
+        "server.cjs",
+        r#"const http = require('http');
+        const { setTimeout: delay } = require('timers/promises');
+        const log = [];
+        http.createServer(async (req, res) => {
+            if (req.url === '/log') {
+                res.end(log.join());
+            } else if (req.url === '/end') {
+                res.on('finish', () => setTimeout(() => log.push('finish'), 40));
+                res.end('ended');
+                await delay(20);
+                log.push('end');
+            } else {
+                res.write('x');
+                while (!res.destroyed) await delay(5);
+                await delay(20);
+                log.push('left');
+            }
+        }).listen(0);
+        "#,
+    )]);
+    let handle = start_serve_config(RuntimeConfig {
+        script_path: dir.path("server.cjs"),
+        node_compat: true,
+        ..Default::default()
+    });
+    let port = handle.port();
+
+    assert_eq!(request(port, "GET", "/end", ""), "ended");
+    let expected = "end,finish";
+    assert_eq!(eventually(port, "/log", |log| log == expected), expected);
+
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .write_all(b"GET /loop HTTP/1.1\r\nHost: x\r\n\r\n")
+        .unwrap();
+    let mut received = [0; 1024];
+    assert!(stream.read(&mut received).unwrap() > 0);
+    drop(stream);
+    let expected = "end,finish,left";
+    assert_eq!(eventually(port, "/log", |log| log == expected), expected);
+
+    handle.stop();
+}
+
+/// With `--node-compat`, the options and events of an `http.Server` apply to served requests: the
+/// message classes, `highWaterMark`, `connection` with the request's socket, `checkContinue`,
+/// `checkExpectation`, `timeout`, `getConnections` and `listen` errors. `req.url` is the request
+/// target as received, trailers are received and sent, and `node:https` and `node:http2` servers serve
+/// requests too.
+#[test]
+fn node_http_server_features_apply_to_served_requests() {
+    let dir = ScriptDir::new(&[(
+        "server.cjs",
+        r#"const http = require('http');
+        const https = require('https');
+        const http2 = require('http2');
+        class Request extends http.IncomingMessage { get custom() { return 'request'; } }
+        class Response extends http.ServerResponse { custom() { return 'response'; } }
+        const results = [];
+        let sockets = 0;
+        const server = http.createServer({
+            IncomingMessage: Request, ServerResponse: Response, highWaterMark: 10,
+        }, (req, res) => {
+            if (req.url === '/results') {
+                res.end(results.join());
+            } else if (req.url === '/classes') {
+                res.end([req.custom, res.custom(), req.socket === res.socket, req.socket.server === server].join());
+            } else if (req.url === '/drain') {
+                const first = res.write('x'.repeat(20));
+                res.once('drain', () => res.end(` ${first} ${res.writableNeedDrain}`));
+            } else if (req.url === '/trailers') {
+                req.resume().on('end', () => {
+                    res.write('a');
+                    res.addTrailers({ 'X-T': req.trailers['x-request'] });
+                    res.end();
+                });
+            } else if (req.url === '/timeout') {
+                res.setTimeout(20, (socket) => res.end(`timeout ${socket === res.socket}`));
+            } else if (req.url === '/connections') {
+                server.getConnections((error, count) => res.end(`${count} ${sockets}`));
+            } else {
+                res.end(req.url);
+            }
+        });
+        server.on('connection', () => sockets++);
+        server.on('checkContinue', (req, res) => {
+            res.writeContinue(() => res.end('continue'));
+        });
+        server.on('checkExpectation', (req, res) => {
+            res.statusCode = 417;
+            res.end('expectation');
+        });
+        server.listen(0, () => {
+            const { port } = server.address();
+            results.push(port > 0);
+            http.createServer().on('error', (error) => results.push(error.code)).listen(port);
+            try {
+                server.listen(0);
+            } catch (error) {
+                results.push(error.code);
+            }
+        });
+        https.createServer((req, res) => res.end('https')).listen(8443);
+        http2.createServer((req, res) => res.end('http2')).listen(8444);
+        "#,
+    )]);
+    let handle = start_serve_config(RuntimeConfig {
+        script_path: dir.path("server.cjs"),
+        node_compat: true,
+        ..Default::default()
+    });
+    let port = handle.port();
+    let send = |target: &str, headers: &str| {
+        let head = format!("GET {target} HTTP/1.1\r\nConnection: close\r\n{headers}\r\n");
+        raw_request(port, head.as_bytes())
+    };
+
+    let results = "true,ERR_SERVER_ALREADY_LISTEN,EADDRINUSE";
+    assert_eq!(eventually(port, "/results", |log| log == results), results);
+    assert_eq!(
+        request(port, "GET", "/classes", ""),
+        "request,response,true,true"
+    );
+    assert_eq!(
+        dechunk(&request(port, "GET", "/drain", "")),
+        format!("{} false false", "x".repeat(20))
+    );
+    assert_eq!(request(port, "GET", "/timeout", ""), "timeout true");
+    let connections = request(port, "GET", "/connections", "");
+    let (open, total) = connections.split_once(' ').unwrap();
+    assert_eq!(open, "1");
+    assert!(total.parse::<u32>().unwrap() > 4, "{connections}");
+
+    for (target, headers, expected) in [
+        (
+            "/a/../b?x=%7Ey&z=a|b",
+            "Host: x\r\n",
+            "\r\n\r\n/a/../b?x=%7Ey&z=a|b",
+        ),
+        (
+            "/",
+            "Host: x\r\nExpect: 100-continue\r\n",
+            "\r\n\r\ncontinue",
+        ),
+        ("/", "Host: x\r\nExpect: other\r\n", "\r\n\r\nexpectation"),
+        ("/", "Host: x:8443\r\n", "\r\n\r\nhttps"),
+        ("/", "Host: x:8444\r\n", "\r\n\r\nhttp2"),
+    ] {
+        let response = send(target, headers);
+        assert!(
+            response.ends_with(expected),
+            "{target} {headers}: {response}"
+        );
+    }
+    let trailers = raw_request(
+        port,
+        b"POST /trailers HTTP/1.1\r\nHost: x\r\nTE: trailers\r\nConnection: TE, close\r\n\
+          Trailer: x-request\r\nTransfer-Encoding: chunked\r\n\r\n\
+          1\r\na\r\n0\r\nx-request: v\r\n\r\n",
+    );
+    assert!(
+        trailers
+            .to_ascii_lowercase()
+            .ends_with("0\r\nx-t: v\r\n\r\n"),
+        "{trailers}"
+    );
+
+    handle.stop();
+}
+
+/// With `--node-compat`, each request served by a `node:http2` server is a stream of a separate
+/// `ServerHttp2Session`, with its body and trailers. A stream closed without a response results in a
+/// 500 response, and streams can't be pushed. The status of a gRPC response without a body is sent in
+/// the trailers.
+#[test]
+fn node_http2_servers_serve_requests() {
+    let dir = ScriptDir::new(&[(
+        "server.cjs",
+        r#"const http2 = require('http2');
+        const server = http2.createServer();
+        const sessions = new Set();
+        server.on('session', (session) => sessions.add(session));
+        server.on('stream', (stream, headers) => {
+            stream.on('error', () => {});
+            const path = headers[':path'];
+            if (path === '/reset') {
+                stream.close(http2.constants.NGHTTP2_INTERNAL_ERROR);
+            } else if (path === '/echo') {
+                stream.respond({ ':status': 201 });
+                stream.pipe(stream);
+            } else if (path === '/trailers') {
+                stream.respond({ ':status': 200, trailer: 'x-t' }, { waitForTrailers: true });
+                stream.on('wantTrailers', () => stream.sendTrailers({ 'x-t': 'v' }));
+                stream.end('a');
+            } else if (path === '/request-trailers') {
+                stream.on('trailers', (trailers) => stream.end(trailers['x-t']));
+                stream.respond();
+                stream.resume();
+            } else if (path === '/grpc') {
+                const grpc = { 'content-type': 'application/grpc+proto', 'grpc-status': '5', 'x-t': 'v' };
+                stream.respond({ ':status': 200, ...grpc }, { endStream: true });
+            } else if (path === '/info') {
+                stream.respond({ 'x-a': ['1', '2'], date: 'now' });
+                stream.end([headers[':method'], headers[':authority'], headers['x-b'], stream.pushAllowed,
+                    sessions.has(stream.session)].join());
+            }
+        });
+        server.listen(8080);
+        http2.createServer(async (req, res) => {
+            let length = 0;
+            for await (const chunk of req) length += chunk.length;
+            res.writeHead(202, { 'x-version': req.httpVersion });
+            res.write('a');
+            res.end(`${req.method} ${req.url} ${length}`);
+        }).listen(8081);
+        "#,
+    )]);
+    let handle = start_serve_config(RuntimeConfig {
+        script_path: dir.path("server.cjs"),
+        node_compat: true,
+        ..Default::default()
+    });
+    let port = handle.port();
+    let send = |head: &str, body: &str| {
+        let length = body.len();
+        let request = format!(
+            "{head}Connection: close, TE\r\nTE: trailers\r\nContent-Length: {length}\r\n\r\n{body}"
+        );
+        raw_request(port, request.as_bytes())
+    };
+
+    let info = send("GET /info HTTP/1.1\r\nHost: a:8080\r\nX-B: b\r\n", "");
+    assert!(info.starts_with("HTTP/1.1 200 OK\r\n"), "{info}");
+    assert!(info.contains("GET,a:8080,b,false,true"), "{info}");
+    assert!(
+        info.to_ascii_lowercase().contains("x-a: 1\r\nx-a: 2\r\n"),
+        "{info}"
+    );
+    let body = "0123456789".repeat(20_000);
+    let echo = send("POST /echo HTTP/1.1\r\nHost: a:8080\r\n", &body);
+    assert!(echo.starts_with("HTTP/1.1 201 Created\r\n"), "{echo}");
+    let (_, chunks) = echo.split_once("\r\n\r\n").unwrap();
+    assert_eq!(dechunk(chunks), body);
+    let reset = send("GET /reset HTTP/1.1\r\nHost: a:8080\r\n", "");
+    assert!(reset.starts_with("HTTP/1.1 500 "), "{reset}");
+    let trailers = send("GET /trailers HTTP/1.1\r\nHost: a:8080\r\n", "");
+    assert!(trailers.ends_with("0\r\nx-t: v\r\n\r\n"), "{trailers}");
+    let received = raw_request(
+        port,
+        b"POST /request-trailers HTTP/1.1\r\nHost: a:8080\r\nConnection: close\r\nTrailer: x-t\r\n\
+          Transfer-Encoding: chunked\r\n\r\n1\r\na\r\n0\r\nx-t: sent\r\n\r\n",
+    );
+    assert!(received.contains("sent"), "{received}");
+    let grpc = send("POST /grpc HTTP/1.1\r\nHost: a:8080\r\n", "");
+    let expected = "0\r\ngrpc-status: 5\r\nx-t: v\r\n\r\n";
+    assert!(grpc.ends_with(expected), "{grpc}");
+    let compat = send("PUT /p?q HTTP/1.1\r\nHost: a:8081\r\n", "12345");
+    assert!(compat.starts_with("HTTP/1.1 202 Accepted\r\n"), "{compat}");
+    assert!(compat.contains("x-version: 2.0\r\n"), "{compat}");
+    assert!(compat.contains("PUT /p?q 5"), "{compat}");
+
+    handle.stop();
+}
+
+/// With `--node-compat`, a request to a `node:http2` server gets a complete response, a 500, or an
+/// incomplete body, however its stream, its session or its body end. The session ends with it.
+#[test]
+fn node_http2_requests_end_with_their_streams_and_sessions() {
+    let dir = ScriptDir::new(&[(
+        "server.cjs",
+        r#"const fs = require('fs');
+        const http2 = require('http2');
+        const sessions = new Set();
+        const grpcStatus = { 'grpc-status': '5', 'x-t': 'v' };
+        const handlers = {
+            '/res-destroy': (stream, req, res) => res.destroy(),
+            '/req-destroy': (stream, req, res) => (req.destroy(), setTimeout(() => res.end('whole'), 20)),
+            '/close': (stream) => stream.close(),
+            '/destroy': (stream) => stream.destroy(),
+            '/session': (stream) => stream.session.destroy(),
+            '/partial': (stream, req, res) => (res.write('part'), setTimeout(() => stream.destroy(), 20)),
+            '/partial-session': (stream, req, res) =>
+                (res.write('part'), setTimeout(() => stream.session.destroy(), 20)),
+            '/too-short': (stream, req, res) => (res.writeHead(200, { 'content-length': 10 }), res.end('part')),
+            '/ended': (stream, req, res) => (res.end('whole'), stream.session.close()),
+            '/finished': (stream, req, res) => (res.end('whole'), res.on('finish', () => stream.session.destroy())),
+            '/upload': (stream, req, res) => req.resume().on('end', () => res.end('whole')),
+            '/paused': (stream, req, res) => {
+                req.once('data', () => (req.pause(), res.writeHead(413), res.end('whole')));
+            },
+            '/slow-reader': async (stream, req, res) => {
+                res.end('whole');
+                // As in Node.js, the loop can end with an error once the stream closed.
+                handlers.read = 0;
+                for await (const chunk of req) {
+                    handlers.read += chunk.length;
+                    await new Promise((resolve) => setTimeout(resolve, 1));
+                }
+            },
+            '/trailers': (stream, req, res) => (res.addTrailers({ 'x-t': 'v' }), res.write('a'), res.end('b')),
+            '/grpc-web': (stream) =>
+                stream.respond({ 'content-type': 'application/grpc-web', ...grpcStatus }, { endStream: true }),
+            '/grpc-head': (stream) =>
+                stream.respond({ 'content-type': 'application/grpc', ...grpcStatus }, { endStream: true }),
+            '/fs': (stream) => {
+                const { open } = fs;
+                fs.open = (path, flags, callback) => ((fs.open = open), setImmediate(callback, null, undefined));
+                stream.on('error', () => {});
+                stream.respondWithFile(__filename);
+                setTimeout(() => stream.destroy(), 20);
+            },
+            '/te': (stream, req, res) => res.end(`te=${req.headers.te} hop=${req.headers['x-hop']}`),
+            '/state': (stream, req, res) =>
+                server.getConnections((error, count) => res.end(`${sessions.size},${count},${handlers.read}`)),
+        };
+        const server = http2.createServer((req, res) => {
+            req.on('error', () => {});
+            res.on('error', () => {});
+            handlers[req.url](req.stream, req, res);
+        });
+        server.on('session', (session) => {
+            sessions.add(session);
+            session.on('error', () => {});
+            session.on('close', () => sessions.delete(session));
+        });
+        process.on('uncaughtException', () => {});
+        server.listen(0);
+        "#,
+    )]);
+    let limits = "--max-request-body-bytes 4MiB --request-read-timeout 0.5";
+    let mut config = RuntimeConfig::from_arg_string(limits).expect("the limit flags parse");
+    config.script_path = dir.path("server.cjs");
+    config.node_compat = true;
+    let handle = start_serve_config(config);
+    let port = handle.port();
+    let send = |method: &str, path: &str, headers: &str, body: &str| {
+        let length = body.len();
+        let request = format!(
+            "{method} {path} HTTP/1.1\r\nHost: x\r\n{headers}Content-Length: {length}\r\n\r\n{body}"
+        );
+        raw_request_within(port, request.as_bytes(), Duration::from_secs(10))
+            .unwrap_or_else(|| panic!("{path} didn't get a response"))
+    };
+    let close = "Connection: close\r\n";
+    let get = |path: &str| send("GET", path, close, "");
+
+    for path in [
+        "/res-destroy",
+        "/close",
+        "/destroy",
+        "/session",
+        "/too-short",
+    ] {
+        let response = get(path);
+        assert!(response.starts_with("HTTP/1.1 500 "), "{path}: {response}");
+    }
+    for path in ["/partial", "/partial-session"] {
+        let response = get(path);
+        assert!(response.starts_with("HTTP/1.1 200 "), "{path}: {response}");
+        assert!(response.contains("part"), "{path}: {response}");
+        assert!(!response.ends_with("0\r\n\r\n"), "{path}: {response}");
+    }
+    for path in ["/ended", "/finished", "/req-destroy"] {
+        let response = get(path);
+        assert!(response.contains("whole"), "{path}: {response}");
+    }
+    let large = "x".repeat(1 << 20);
+    let paused = send("POST", "/paused", close, &large);
+    assert!(paused.starts_with("HTTP/1.1 413 "), "{paused}");
+    let slow = send("POST", "/slow-reader", close, &large);
+    assert!(slow.contains("whole"), "{slow}");
+
+    // Bodies that are too large, or stop arriving.
+    let too_large = "x".repeat(5 << 20);
+    let chunked = format!(
+        "POST /upload HTTP/1.1\r\nHost: x\r\n{close}Transfer-Encoding: chunked\r\n\r\n{:x}\r\n{too_large}\r\n0\r\n\r\n",
+        too_large.len()
+    );
+    let stalled =
+        format!("POST /upload HTTP/1.1\r\nHost: x\r\n{close}Content-Length: 9\r\n\r\npart");
+    for request in [chunked, stalled] {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let _ = stream.write_all(request.as_bytes());
+        let response = read_until_eof(&mut stream, Duration::from_secs(10));
+        assert!(response.is_some(), "the connection stayed open");
+    }
+
+    let trailers = send(
+        "GET",
+        "/trailers",
+        "Connection: close, TE\r\nTE: trailers\r\n",
+        "",
+    );
+    assert!(trailers.contains("trailer: x-t\r\n"), "{trailers}");
+    assert!(trailers.ends_with("0\r\nx-t: v\r\n\r\n"), "{trailers}");
+    for (method, path) in [("POST", "/grpc-web"), ("HEAD", "/grpc-head")] {
+        let response = send(method, path, close, "");
+        assert!(
+            response.contains("grpc-status: 5\r\nx-t: v\r\n"),
+            "{path}: {response}"
+        );
+    }
+    let response = send(
+        "GET",
+        "/te",
+        "TE: deflate, gzip;q=0.3\r\nX-Hop: 1\r\nConnection: x-hop, close\r\n",
+        "",
+    );
+    assert!(
+        response.contains("te=undefined hop=undefined"),
+        "{response}"
+    );
+    let response = send(
+        "GET",
+        "/te",
+        "TE: deflate, trailers\r\nConnection: close\r\n",
+        "",
+    );
+    assert!(response.contains("te=trailers"), "{response}");
+    let response = get("/fs");
+    assert!(response.starts_with("HTTP/1.1 500 "), "{response}");
+    let header = format!("{close}X-Large: {}\r\n", "x".repeat(70_000));
+    let response = send("GET", "/te", &header, "");
+    assert!(response.starts_with("HTTP/1.1 "), "{response}");
+
+    // Only the session of this request is left, and the slow reader got most of the body.
+    let is_settled = |state: &str| {
+        let read = state
+            .strip_prefix("1,1,")
+            .and_then(|read| read.parse().ok());
+        read.is_some_and(|read: usize| read > large.len() / 2)
+    };
+    let state = eventually(port, "/state", is_settled);
+    assert!(is_settled(&state), "{state}");
+
+    handle.stop();
+}
+
+/// With `--node-compat`, a response sent before a large request body was received reaches the
+/// client, since the rest of the body is read and dropped.
+#[test]
+fn node_http_early_responses_to_large_uploads_arrive() {
+    let dir = ScriptDir::new(&[(
+        "server.cjs",
+        r#"require('http').createServer((req, res) => {
+            res.statusCode = 413;
+            res.end('too large');
+        }).listen(0);
+        "#,
+    )]);
+    let handle = start_serve_config(RuntimeConfig {
+        script_path: dir.path("server.cjs"),
+        node_compat: true,
+        ..Default::default()
+    });
+
+    let body = "x".repeat(2 << 20);
+    let response = raw_request(
+        handle.port(),
+        format!(
+            "POST / HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .as_bytes(),
+    );
+    assert!(response.starts_with("HTTP/1.1 413"), "{response}");
+    assert!(response.ends_with("too large"), "{response}");
+
+    handle.stop();
+}
+
+/// With `--node-compat`, a handler whose `stream.pipeline` from the request failed can still respond,
+/// since `pipeline` detaches the request from its socket.
+#[test]
+fn node_http_handlers_can_respond_after_a_failed_pipeline() {
+    let dir = ScriptDir::new(&[(
+        "server.cjs",
+        r#"const { pipeline, Transform } = require('stream');
+        require('http').createServer((req, res) => {
+            const refuse = new Transform({ transform: (c, e, callback) => callback(new Error('limit')) });
+            pipeline(req, refuse, (error) => {
+                res.statusCode = 413;
+                res.end(error.message);
+            });
+        }).listen(0);
+        "#,
+    )]);
+    let handle = start_serve_config(RuntimeConfig {
+        script_path: dir.path("server.cjs"),
+        node_compat: true,
+        ..Default::default()
+    });
+
+    let response = raw_request(
+        handle.port(),
+        b"POST / HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: 3\r\n\r\nabc",
+    );
+    assert!(response.starts_with("HTTP/1.1 413"), "{response}");
+    assert!(response.ends_with("limit"), "{response}");
+
+    handle.stop();
+}
+
+/// Send a request for `path` with the host `x` to `port`, and return the response.
+fn close_request(port: u16, path: &str) -> String {
+    let request = format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    raw_request(port, request.as_bytes())
+}
+
+/// With `--node-compat`, handling a request calls the methods of the request, the response and the
+/// socket that code replaced on the object, in a subclass or on a prototype. A method that is called
+/// without looking for a replacement is missing from the recorded calls.
+#[test]
+fn node_http_calls_replaced_methods_of_served_requests() {
+    let dir = ScriptDir::new(&[(
+        "server.cjs",
+        r#"const http = require('http');
+        const { EventEmitter } = require('events');
+        let calls = [];
+        const record = (object, names, label) => {
+            for (const name of names) {
+                const original = object[name];
+                object[name] = function (...args) {
+                    calls.push(`${label}.${name}` + (name === 'emit' ? ` ${args[0]}` : ''));
+                    return original.apply(this, args);
+                };
+            }
+        };
+        class Response extends http.ServerResponse {
+            assignSocket(socket) {
+                this.assigned = true;
+                return super.assignSocket(socket);
+            }
+            writeHead(...args) {
+                this.setHeader('x-sub', String(this.assigned));
+                return super.writeHead(...args);
+            }
+        }
+        http.createServer({ ServerResponse: Response }, (req, res) => {
+            const { url } = req;
+            if (url === '/calls') {
+                return res.end(calls.join());
+            }
+            calls = [];
+            if (url === '/own') {
+                record(res, ['writeHead', 'end', 'detachSocket', 'emit'], 'res');
+                record(req, ['_dump', 'removeAllListeners', 'resume', 'destroy', '_destroy'], 'req');
+                record(req.socket, ['emit'], 'socket');
+            } else if (url === '/proto') {
+                const { emit } = EventEmitter.prototype;
+                const { writeHead } = http.ServerResponse.prototype;
+                EventEmitter.prototype.emit = function (name, ...args) {
+                    if (this === res) calls.push(`emit ${name}`);
+                    return emit.call(this, name, ...args);
+                };
+                http.ServerResponse.prototype.writeHead = function (...args) {
+                    calls.push('writeHead');
+                    return writeHead.apply(this, args);
+                };
+                res.on('close', () => {
+                    EventEmitter.prototype.emit = emit;
+                    http.ServerResponse.prototype.writeHead = writeHead;
+                });
+            }
+            res.end('body');
+        }).listen(0);
+        "#,
+    )]);
+    let handle = start_serve_config(RuntimeConfig {
+        script_path: dir.path("server.cjs"),
+        node_compat: true,
+        ..Default::default()
+    });
+
+    let own = "res.end,res.writeHead,res.emit prefinish,res.emit finish,req._dump,\
+               req.removeAllListeners,req.resume,res.detachSocket,res.emit close,\
+               socket.emit close,req.destroy,req._destroy";
+    let proto = "writeHead,emit prefinish,emit finish,emit close";
+    for (path, calls) in [("/own", own), ("/proto", proto), ("/none", "")] {
+        let response = close_request(handle.port(), path);
+        assert!(response.starts_with("HTTP/1.1 200"), "{path}: {response}");
+        assert!(response.contains("x-sub: true"), "{path}: {response}");
+        assert!(response.ends_with("body"), "{path}: {response}");
+        let recorded = close_request(handle.port(), "/calls");
+        let recorded = recorded.split_once("\r\n\r\n").expect("a header block").1;
+        assert_eq!(recorded, calls, "{path}");
+    }
+
+    handle.stop();
+}
+
+/// With `--node-compat`, the socket of a served request is an emitter from the start, although it
+/// only gets the own properties of an emitter when they are first used.
+#[test]
+fn node_http_sockets_of_served_requests_are_emitters() {
+    let dir = ScriptDir::new(&[(
+        "server.cjs",
+        r#"let closed = [];
+        require('http').createServer((req, res) => {
+            const { socket } = req;
+            if (req.url === '/closed') return res.end(closed.join());
+            const seen = [socket.listenerCount('custom'), socket.emit('custom')];
+            socket.setMaxListeners(3);
+            if (req.url === '/events') {
+                seen.push(Object.getPrototypeOf(socket._events), socket._eventsCount);
+            }
+            socket.on('custom', (value) => seen.push(value));
+            socket.once('close', (hadError) => closed.push(`${req.url} ${hadError}`));
+            seen.push(socket.emit('custom', 'heard'), socket.eventNames(), socket.getMaxListeners());
+            socket.removeAllListeners('custom');
+            seen.push(socket.emit('custom', 'unheard'), Object.hasOwn(socket, '_events'));
+            res.end(JSON.stringify(seen));
+        }).listen(0);
+        "#,
+    )]);
+    let handle = start_serve_config(RuntimeConfig {
+        script_path: dir.path("server.cjs"),
+        node_compat: true,
+        ..Default::default()
+    });
+
+    let response = close_request(handle.port(), "/");
+    let expected = r#"[0,false,"heard",true,["custom","close"],3,false,true]"#;
+    assert!(response.ends_with(expected), "{response}");
+    let response = close_request(handle.port(), "/events");
+    let expected = r#"[0,false,null,0,"heard",true,["custom","close"],3,false,true]"#;
+    assert!(response.ends_with(expected), "{response}");
+    let response = close_request(handle.port(), "/closed");
+    assert!(response.ends_with("/ false,/events false"), "{response}");
+
+    handle.stop();
+}
+
+/// Successive requests get the URLs their own targets and hosts give, although the origin of the
+/// last request is only parsed once.
+#[test]
+fn request_urls_are_parsed_for_each_request() {
+    let dir = ScriptDir::new(&[(
+        "server.js",
+        "addEventListener('fetch', (e) => e.respondWith(new Response(e.request.url)));",
+    )]);
+    let handle = start_serve_config(RuntimeConfig {
+        script_path: dir.path("server.js"),
+        ..Default::default()
+    });
+
+    for (host, target, url) in [
+        ("a.test", "/", "http://a.test/"),
+        ("a.test", "/x/../y?q=/../z", "http://a.test/y?q=/../z"),
+        ("a.test", "/y", "http://a.test/y"),
+        ("a.test", "//b.test/y", "http://a.test//b.test/y"),
+        ("a.test", "/%2e%2e/z", "http://a.test/z"),
+        ("A.test:80", "/y", "http://a.test/y"),
+        ("a.test:81", "/y?", "http://a.test:81/y?"),
+        ("a.test", "/y", "http://a.test/y"),
+    ] {
+        let request = format!("GET {target} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        let response = raw_request(handle.port(), request.as_bytes());
+        let body = response.split_once("\r\n\r\n").expect("a header block").1;
+        assert_eq!(body, url, "{host} {target}");
+    }
+
+    handle.stop();
+}
+
+/// With `--allow-blocking-host-io`, `fs.watchFile` reports changes to every request that watches a
+/// file, also if an earlier request left a watcher of the same file running.
+#[test]
+fn watch_file_reports_changes_in_each_served_request() {
+    let dir = ScriptDir::new(&[
+        ("watched.txt", ""),
+        (
+            "entry.mjs",
+            r#"import fs from 'node:fs';
+        const file = import.meta.dirname + '/watched.txt';
+        let text = '';
+        addEventListener('fetch', (event) => event.respondWith((async () => {
+            let changes = 0;
+            const changed = new Promise((resolve) => {
+                fs.watchFile(file, { interval: 10 }, () => {
+                    changes++;
+                    resolve();
+                });
+            });
+            // The first poll only records the stats, so the file grows until a change is reported.
+            const writer = setInterval(() => fs.writeFileSync(file, (text += 'x')), 20);
+            await Promise.race([changed, new Promise((resolve) => setTimeout(resolve, 5000))]);
+            clearInterval(writer);
+            return new Response(String(Math.min(changes, 1)));
+        })()));
+        "#,
+        ),
+    ]);
+    let handle = start_serve_config(RuntimeConfig {
+        script_path: dir.path("entry.mjs"),
+        node_compat: true,
+        allow_blocking_host_io: true,
+        ..Default::default()
+    });
+    let port = handle.port();
+    for _ in 0..2 {
+        assert_eq!(request(port, "GET", "/", ""), "1");
+    }
+    handle.stop();
+}
+
+/// The `node:http` client scenarios, whose requests the runtime's HTTP client sends.
+#[test]
+fn node_http_client_requests() {
+    let dir = ScriptDir::new(&[("server.mjs", node_http_client::SCRIPT)]);
+    let handle = start_serve_config(RuntimeConfig {
+        script_path: dir.path("server.mjs"),
+        node_compat: true,
+        ..Default::default()
+    });
+    node_http_client::check(handle.port(), false);
+    handle.stop();
+}
+
+/// With `--node-compat`, requests share a socket that an earlier request opened, whose response was
+/// sent or whose client disconnected before that.
+#[test]
+fn node_requests_share_sockets() {
+    let dir = ScriptDir::new(&[("server.mjs", node_shared_socket::SCRIPT)]);
+    let handle = start_serve_config(RuntimeConfig {
+        script_path: dir.path("server.mjs"),
+        node_compat: true,
+        ..Default::default()
+    });
+    node_shared_socket::check(handle.port());
+
+    let upstream = node_shared_socket::start_upstream();
+    let mut stream = TcpStream::connect(("127.0.0.1", handle.port())).unwrap();
+    stream
+        .write_all(format!("GET /left/none?{upstream} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes())
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    drop(stream);
+    std::thread::sleep(Duration::from_millis(100));
+    let path = format!("/left/end?{upstream}");
+    assert_eq!(request(handle.port(), "GET", &path, ""), "1:2");
+
+    handle.stop();
+}
+
+/// With `--node-compat`, `--waituntil-timeout` ends the work of earlier requests once no request was
+/// in progress for that long. A socket that such a request opened then fails with `ECONNRESET`
+/// when it is written to.
+#[test]
+fn a_waituntil_timeout_ends_idle_node_work() {
+    let dir = ScriptDir::new(&[("server.mjs", node_shared_socket::SCRIPT)]);
+    let handle = start_serve_config(RuntimeConfig {
+        script_path: dir.path("server.mjs"),
+        node_compat: true,
+        waituntil_timeout: Some(Duration::from_millis(500)),
+        ..Default::default()
+    });
+    let upstream = node_shared_socket::start_upstream();
+    let path = format!("/shared/end?{upstream}");
+    let get = || request(handle.port(), "GET", &path, "");
+    for count in 1..=4 {
+        assert_eq!(get(), format!("1:{count}"));
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    std::thread::sleep(Duration::from_millis(1000));
+    assert_eq!(get(), "ECONNRESET");
+    assert_eq!(get(), "2:1");
+    handle.stop();
+}
+
+/// A proxied response with a content coding is sent as the upstream sent it. A clone of the response
+/// shares its decoded bytes, so it is sent without the coding and the encoded length.
+#[test]
+fn serve_forwards_encoded_responses_and_decodes_their_clones() {
+    // `hello ` twenty times.
+    const GZIP: &[u8] = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\xcb\x48\xcd\xc9\xc9\x57\xc8\xa0\
+        \x3b\x09\x00\x2f\xfa\xf8\x48\x78\x00\x00\x00";
+    let (listener, upstream) = bind_local();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let _ = stream.read(&mut [0u8; 1024]);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                GZIP.len()
+            );
+            let _ = stream.write_all(&[head.as_bytes(), GZIP].concat());
+        }
+    });
+    let handle = start_serve(&format!(
+        "addEventListener('fetch', (e) => e.respondWith((async () => {{
+            const response = await fetch('http://127.0.0.1:{upstream}/');
+            return e.request.url.endsWith('/clone') ? response.clone() : response;
+        }})()))"
+    ));
+    let response = |path| {
+        let bytes = raw_response_within(handle.port(), "GET", path, "", PATIENCE).unwrap();
+        let end = bytes.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        let head = String::from_utf8_lossy(&bytes[..end]).to_ascii_lowercase();
+        (head, bytes[end..].to_vec())
+    };
+
+    let (head, body) = response("/");
+    assert!(head.contains("content-encoding: gzip"), "{head}");
+    assert_eq!(body, GZIP);
+
+    let (head, body) = response("/clone");
+    assert!(!head.contains("content-encoding"), "{head}");
+    let body = String::from_utf8(body).unwrap();
+    assert_eq!(dechunk(&body), "hello ".repeat(20));
 
     handle.stop();
 }

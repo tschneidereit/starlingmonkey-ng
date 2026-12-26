@@ -39,6 +39,11 @@ interface init {
   /// `allow-blocking-host-io` lets synchronous host I/O block while the component
   /// serves requests, as the CLI's `--allow-blocking-host-io` does.
   ///
+  /// `embed` is the absolute paths of the files and directories that the
+  /// snapshot holds. They are read once the main module's top level and the work
+  /// it left behind have finished, and instances resumed from the snapshot read
+  /// them from memory.
+  ///
   /// `init` returns once the main module's top level, including a top-level
   /// `await`, has finished evaluating.
   init: async func(
@@ -52,6 +57,7 @@ interface init {
     filesystem: bool,
     node-compat: bool,
     allow-blocking-host-io: bool,
+    embed: list<string>,
   ) -> result<bool, string>;
 }
 

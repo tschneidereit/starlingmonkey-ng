@@ -3,7 +3,9 @@
 //! Shared plumbing for the serve-mode integration tests: speaking HTTP/1.1 to a server, the
 //! upstream servers a handler forwards to, and the `wasmtime serve` harness in [`wasm_serve`].
 //! For the debugger tests, it has a DAP client in [`dap`], helpers that start debuggees in
-//! [`debuggee`], and scenarios for both targets in [`scenarios`].
+//! [`debuggee`], and scenarios for both targets in [`scenarios`]. [`node_http_client`] has the
+//! scenarios for the `node:http` client, and [`node_shared_socket`] those for sockets that requests
+//! share.
 //!
 //! None of this crate's dependencies links the engine, so the wasm suites in `tests/` build
 //! without building the engine.
@@ -12,6 +14,8 @@
 
 pub mod dap;
 pub mod debuggee;
+pub mod node_http_client;
+pub mod node_shared_socket;
 pub mod scenarios;
 pub mod wasm_serve;
 

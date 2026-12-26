@@ -41,3 +41,18 @@ fn importing_the_entry_module_gets_the_entry_module() {
         );
     }
 }
+
+/// `crates/builtins/node/tests/js/fork.mjs` passes when the binary runs it. The script's `fork`
+/// runs `process.execPath`, which is the binary only in this run.
+#[test]
+fn fork_script_forks_the_binary() {
+    let script = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../crates/builtins/node/tests/js/fork.mjs"
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_starlingmonkey"))
+        .args(["--node-compat", script])
+        .output()
+        .expect("failed to run starling");
+    assert!(out.status.success(), "{out:?}");
+}

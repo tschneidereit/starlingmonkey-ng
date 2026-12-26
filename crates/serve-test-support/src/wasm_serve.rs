@@ -39,6 +39,9 @@ const PATIENCE: Duration = Duration::from_secs(20);
 /// instance to stand up. It does not cover compiling the component. See [`precompiled`].
 const READY_PATIENCE: Duration = Duration::from_secs(60);
 
+/// How long a server started with [`Serve::reusing_one_instance`] keeps an idle instance.
+pub const IDLE_INSTANCE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// A `wasmtime serve` child running the component, killed and reaped on drop.
 pub struct WasmServer {
     port: u16,
@@ -69,6 +72,7 @@ pub struct Serve {
     script: Vec<String>,
     wasmtime_flags: Vec<String>,
     env: Vec<(String, String)>,
+    guest_directory: Option<String>,
     ready: Ready,
     wizer_passes: usize,
     no_zeal: bool,
@@ -90,6 +94,7 @@ impl Serve {
             script: Vec::new(),
             wasmtime_flags: Vec::new(),
             env: Vec::new(),
+            guest_directory: None,
             ready: Ready::Route,
             wizer_passes: 0,
             no_zeal: false,
@@ -105,7 +110,7 @@ impl Serve {
     pub fn reusing_one_instance(self) -> Self {
         self.wasmtime_flags([
             "--idle-instance-timeout",
-            "30s",
+            &format!("{}s", IDLE_INSTANCE_TIMEOUT.as_secs()),
             "--max-instance-reuse-count",
             "128",
         ])
@@ -161,6 +166,13 @@ impl Serve {
         self
     }
 
+    /// Preopen the work directory only as `path`, an absolute path. By default, it's preopened as
+    /// `/cwd` and as `.`, which contains every path. Doesn't apply to [`Serve::wizen`].
+    pub fn guest_directory(mut self, path: &str) -> Self {
+        self.guest_directory = Some(path.into());
+        self
+    }
+
     /// Run the guest's SpiderMonkey under its ordinary GC, whatever `scripts/test-gc-zeal.sh` set
     /// for the host's own tests. `-Sinherit-env=y` passes that setting on, and a case whose cost or
     /// validity depends on the collector picks its own mode instead.
@@ -183,11 +195,18 @@ impl Serve {
     }
 
     /// Start the server, or return `None` to skip if [`component`] returns `None`.
-    pub fn start(self) -> Option<WasmServer> {
+    pub fn start(mut self) -> Option<WasmServer> {
         let component = component()?;
         let dir = work_dir();
         for (name, source) in &self.files {
             std::fs::write(dir.join(name), source).unwrap();
+        }
+        let mut directories = vec!["--dir=.::/cwd".to_string(), "--dir=.".to_string()];
+        if let Some(path) = &self.guest_directory {
+            directories = vec![format!("--dir=.::{path}")];
+            if let Some(script) = self.script.last_mut() {
+                *script = format!("{path}/{script}");
+            }
         }
         let config = self
             .flags
@@ -217,7 +236,8 @@ impl Serve {
             .args(["serve"])
             .args(CODEGEN_FLAGS)
             .args(ahead_of_time.then_some("--allow-precompiled"))
-            .args(["--dir=.::/cwd", "--dir=.", WASI_FLAGS])
+            .args(directories)
+            .arg(WASI_FLAGS)
             .args(&self.wasmtime_flags)
             .args(["--addr", "127.0.0.1:0"])
             .arg(&component)

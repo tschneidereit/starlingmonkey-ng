@@ -1,0 +1,56 @@
+[package]
+name = "node-builtins"
+version.workspace = true
+repository.workspace = true
+license.workspace = true
+authors.workspace = true
+edition.workspace = true
+
+[lib]
+# No unit tests. This skips building the (SpiderMonkey-sized) lib test harness binary.
+test = false
+
+[features]
+# For `cargo test --features debugmozjs`.
+debugmozjs = ["js/debugmozjs", "libstarling/debugmozjs"]
+
+[dependencies]
+argon2.workspace = true
+bitflags.workspace = true
+bytes.workspace = true
+compression.workspace = true
+core-runtime.workspace = true
+crc32fast.workspace = true
+digest.workspace = true
+fetch-event.workspace = true
+futures-channel.workspace = true
+futures-lite.workspace = true
+hdrhistogram.workspace = true
+hickory-proto.workspace = true
+http.workspace = true
+httparse.workspace = true
+httpdate.workspace = true
+idna.workspace = true
+js.workspace = true
+libm.workspace = true
+memchr.workspace = true
+percent-encoding.workspace = true
+pkcs8 = { workspace = true, features = ["3des"] }
+platform.workspace = true
+salsa20.workspace = true
+sha3.workspace = true
+smallvec.workspace = true
+url.workspace = true
+web-fetch.workspace = true
+web-files.workspace = true
+web-encoding.workspace = true
+web-globals.workspace = true
+web-websocket.workspace = true
+web-streams.workspace = true
+web-url.workspace = true
+
+[dev-dependencies]
+libstarling.workspace = true
+
+[lints]
+workspace = true

@@ -348,6 +348,43 @@ fn terminate_interrupts_an_evaluation_that_does_not_return() {
     assert!(dap.wait_for_exit().success());
 }
 
+/// Terminating a `--node-compat` debuggee ends the process with 0 without running more of its code,
+/// also if a `beforeExit` listener keeps starting timers, if work is left, or if the script's top
+/// level is still running.
+#[test]
+fn terminate_while_paused_ends_a_node_compat_script() {
+    for stopping in [
+        "setInterval(() => { debugger; }, 10);",
+        "setTimeout(() => { debugger; }, 1); await new Promise(() => {});",
+        "debugger;",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let script = write_script(
+            dir.path(),
+            "main.mjs",
+            &[
+                "process.on('beforeExit', () => { console.log('ran'); setTimeout(() => {}, 1); });",
+                "process.on('exit', () => { console.log('ran'); process.exitCode = 3; });",
+                "process.on('uncaughtException', () => console.log('ran'));",
+                stopping,
+            ],
+        );
+        let mut dap = spawn_dap_with_args(&["--node-compat", script.to_str().unwrap()]);
+        dap.start(json!({}));
+        dap.request("configurationDone", json!({}));
+        dap.event("stopped");
+        let terminate = dap.send_request("terminate", json!({}));
+        assert_eq!(dap.response(terminate)["success"], true, "{stopping}");
+        let seen = dap.events_until("terminated");
+        assert!(
+            !seen.iter().any(|message| message["event"] == "output"),
+            "{stopping}: {seen:?}"
+        );
+        let mut process = dap.take_process();
+        assert!(exits_within(&mut process, TIMEOUT).success(), "{stopping}");
+    }
+}
+
 #[test]
 fn pause_interrupts_a_running_evaluation_and_then_pauses() {
     let dir = tempfile::tempdir().unwrap();

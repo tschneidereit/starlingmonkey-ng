@@ -6,8 +6,9 @@
 #   JS_GC_ZEAL="mode,frequency" or "mode1;mode2,frequency"
 #
 # Without package arguments, the tests of `js`, `core-runtime`, `wit-bridge`, `debugger` and the
-# builtin crates run. `libstarling` is left out: its serve tests have wall-clock timeouts that GC
-# zeal exceeds.
+# builtin crates run, except those of `node-builtins` and `web-websocket`. These two and
+# `libstarling` are left out, since their tests have wall-clock timeouts that GC zeal can exceed.
+# Run single tests of theirs instead, as in the last example.
 #
 # Usage:
 #   ./scripts/test-gc-zeal.sh                     # Quick zeal modes, the default packages
@@ -15,6 +16,8 @@
 #   ./scripts/test-gc-zeal.sh full --shard 2/3    # Every third mode of the full set, from the second
 #   ./scripts/test-gc-zeal.sh "2,1"               # Specific zeal setting
 #   ./scripts/test-gc-zeal.sh quick -p js         # Quick zeal modes, the `js` tests only
+#   ./scripts/test-gc-zeal.sh "14,37" -p node-builtins --test modules buffer
+#                                                 # One zeal setting, one `node-builtins` test
 set -euo pipefail
 
 # Zeal configurations, ordered from fastest to slowest.

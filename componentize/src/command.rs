@@ -192,8 +192,9 @@ pub struct Common {
     /// one of their functions traps, except that a disabled clock returns zero.
     /// An API whose interfaces are used by the interfaces of another API can't
     /// be disabled alone. The error names the API to disable with it. Without
-    /// `--debug`, `sockets` is disabled, except for the interfaces the world
-    /// imports itself.
+    /// `--debug` or `--sockets`, `sockets` is disabled, except for the interfaces
+    /// the world imports itself, and connections and name lookups fail as if the
+    /// host denied them.
     #[arg(long, global = true, value_delimiter = ',', value_enum)]
     pub disable: Vec<crate::finalize::WasiApiSet>,
 }
@@ -262,10 +263,16 @@ pub struct Componentize {
     /// `STARLING_DEBUG` environment variable, for example
     /// `STARLING_DEBUG=listen:9229,wait`, and imports the `wasi:sockets`
     /// interfaces the debug connection uses. A component built without it
-    /// ignores the variable and imports no `wasi:sockets` interface the world
-    /// does not import itself.
+    /// ignores the variable.
     #[arg(long)]
     pub debug: bool,
+
+    /// Import the `wasi:sockets` interfaces, with which `node:net`, `node:tls`,
+    /// `node:dgram` and `node:dns` connect, for example to a database. The host
+    /// has to provide them. Without this option, the component imports only
+    /// those that the world imports itself, or that `--debug` needs.
+    #[arg(long)]
+    pub sockets: bool,
 
     /// Enable Node.js compatibility: the `node:` builtin modules, the Node
     /// globals (`process`, `global`), CommonJS modules, and the `node` condition
@@ -278,6 +285,14 @@ pub struct Componentize {
     /// Needs a runtime built for WASIp3.
     #[arg(long)]
     pub allow_blocking_host_io: bool,
+
+    /// Hold the file or directory PATH in the component, so that the
+    /// application reads it from memory: `fs`, `require` and `import()` then need
+    /// neither host files nor `--allow-blocking-host-io` for it. Repeatable. PATH
+    /// is within the base directory or a directory of `--init-dir`, and is
+    /// read-only in the component. Needs a runtime built for WASIp3.
+    #[arg(long, value_name = "PATH")]
+    pub embed: Vec<PathBuf>,
 
     /// Set the environment variable NAME to VALUE while the application's top
     /// level runs. Repeatable. The component's instances get their host's
@@ -588,8 +603,10 @@ fn componentize(
                 disabled: &common.disable,
                 insecure_seed: componentize.deterministic_insecure_random_seed,
                 debug: componentize.debug,
+                sockets: componentize.sockets,
                 node_compat: componentize.node_compat,
                 allow_blocking_host_io: componentize.allow_blocking_host_io,
+                embed: &componentize.embed,
                 init_env: &componentize.init_env,
                 init_dirs: &componentize.init_dir,
                 init_location: componentize.init_location.as_ref().map(url::Url::as_str),

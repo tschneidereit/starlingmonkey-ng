@@ -60,11 +60,11 @@ fi
 run_node_script() {
     (cd "$ROOT" && wasmtime run --dir=.::/cwd --dir=. --dir=/tmp \
         -Sinherit-env=y,inherit-network=y,http=y,tcp=y,udp=y,p3=y \
-        "$RUNTIME" --node-compat "crates/builtins/node/tests/js/$1")
+        "$RUNTIME" --node-compat --node-http-listen "crates/builtins/node/tests/js/$1")
 }
 
 # The Node.js test scripts that use host I/O, on wasm.
-for script in fs.mjs net.mjs dns.mjs; do
+for script in fs.mjs net.mjs dns.mjs http2.mjs; do
     if ! output=$(run_node_script "$script" 2>&1); then
         echo "$output"
         echo "FAIL: $script"

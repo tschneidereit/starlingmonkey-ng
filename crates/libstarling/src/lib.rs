@@ -67,6 +67,24 @@ pub fn apply_pre_init_config(config: &config::RuntimeConfig) -> Result<(), Strin
     if config.wpt_mode {
         runtime::register_global_initializer(wpt_support::add_to_global);
     }
+    if config.node_compat {
+        #[cfg(target_env = "p2")]
+        return Err("Node.js compatibility is not supported on WASIp2".to_string());
+        #[cfg(not(target_env = "p2"))]
+        {
+            node_builtins::runtime_flags::set(&config.node_runtime_flags, config.node_http_listen)?;
+            if let Some(script) = config.eval_script.as_deref() {
+                node_builtins::runtime_flags::set_eval(script, config.print_eval);
+            }
+            node_builtins::child_process::set_runtime_options_variable();
+            node_builtins::process::set_script_args(&config.script_args);
+            node_builtins::commonjs::set_print_eval(config.print_eval);
+            node_builtins::register();
+            cpp_builtins::set_console_level_prefixes(false);
+            web_globals::messaging::set_node_ports(true);
+            web_websocket::set_node_compat(true);
+        }
+    }
     Ok(())
 }
 

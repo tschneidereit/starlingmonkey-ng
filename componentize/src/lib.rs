@@ -564,9 +564,14 @@ pub struct ComponentizeOptions<'a> {
     /// debug connection uses. `disabled` can't contain
     /// [`finalize::WasiApiSet::Sockets`] if this is set.
     ///
-    /// If this isn't set, [`finalize::WasiApiSet::Sockets`] is disabled, except
-    /// for the `wasi:sockets` interfaces the world imports itself.
+    /// If neither this nor `sockets` is set, [`finalize::WasiApiSet::Sockets`]
+    /// is disabled, except for the `wasi:sockets` interfaces the world imports
+    /// itself.
     pub debug: bool,
+    /// Whether the component keeps the runtime's `wasi:sockets` imports, which
+    /// `node:net`, `node:tls`, `node:dgram` and `node:dns` use. `disabled` can't
+    /// contain [`finalize::WasiApiSet::Sockets`] if this is set.
+    pub sockets: bool,
     /// Whether the runtime has Node.js compatibility enabled: the `node:` builtin
     /// modules, the Node.js globals and CommonJS modules. Needs a runtime built
     /// for WASIp3.
@@ -574,6 +579,10 @@ pub struct ComponentizeOptions<'a> {
     /// Whether synchronous host I/O, such as `fs.readFileSync`, may block while
     /// the component serves requests. Needs a runtime built for WASIp3.
     pub allow_blocking_host_io: bool,
+    /// The files and directories that the component holds in memory, as paths on
+    /// the host. The paths are within `base_directory` or one of `init_dirs`.
+    /// Needs a runtime built for WASIp3.
+    pub embed: &'a [PathBuf],
     /// The environment variables the application's top level gets while it is
     /// initialized, as names and values. The component's instances get those of
     /// their host.
@@ -597,8 +606,10 @@ impl Default for ComponentizeOptions<'_> {
             insecure_seed: None,
             init_location: None,
             debug: false,
+            sockets: false,
             node_compat: false,
             allow_blocking_host_io: false,
+            embed: &[],
             init_env: &[],
             init_dirs: &[],
             cache: true,
@@ -641,8 +652,10 @@ pub async fn componentize(
         insecure_seed,
         init_location,
         debug,
+        sockets,
         node_compat,
         allow_blocking_host_io,
+        embed,
         init_env,
         init_dirs,
         cache,
@@ -661,6 +674,16 @@ pub async fn componentize(
              and `--allow-blocking-host-io` need a runtime built for WASIp3."
         );
     }
+    if !embed.is_empty() && wasi_version == WasiVersion::P2 {
+        anyhow::bail!(
+            "the runtime is built for WASIp2, which can't embed files. `--embed` needs a runtime \
+             built for WASIp3."
+        );
+    }
+    let embed = embed
+        .iter()
+        .map(|path| guest_path(path, base_directory, init_dirs))
+        .collect::<anyhow::Result<Vec<String>>>()?;
     let (mut resolve, world) = load_world(wit, world, features, all_features)?;
     if wasi_version == WasiVersion::P2 {
         supported::check_wasip2_types(&resolve, world)?;
@@ -671,11 +694,15 @@ pub async fn componentize(
 
     let mut disabled = disabled.to_vec();
     let mut kept_imports = Vec::new();
-    match (debug, disabled.contains(&finalize::WasiApiSet::Sockets)) {
-        (true, true) => anyhow::bail!(
+    match (
+        debug || sockets,
+        disabled.contains(&finalize::WasiApiSet::Sockets),
+    ) {
+        (true, true) if debug => anyhow::bail!(
             "a debuggable component needs `wasi:sockets` for its debug connection, so the \
              `sockets` feature cannot be disabled"
         ),
+        (true, true) => anyhow::bail!("`sockets` cannot be both enabled and disabled"),
         (false, false) => {
             disabled.push(finalize::WasiApiSet::Sockets);
             // The `wasi:sockets` interfaces that the world imports itself are kept.
@@ -689,7 +716,7 @@ pub async fn componentize(
         }
         _ => {}
     }
-    let required: &[finalize::WasiApiSet] = if debug {
+    let required: &[finalize::WasiApiSet] = if debug || sockets {
         &[finalize::WasiApiSet::Sockets]
     } else {
         &[]
@@ -878,6 +905,7 @@ pub async fn componentize(
                                 !disabled.contains(&finalize::WasiApiSet::Filesystem),
                                 node_compat,
                                 allow_blocking_host_io,
+                                embed.clone(),
                             )
                             .await
                     })
@@ -992,6 +1020,38 @@ fn path_in(file: &Path, base: &Path) -> Option<String> {
     let relative = file.strip_prefix(&base).ok()?;
     let components: Option<Vec<&str>> = relative.iter().map(|part| part.to_str()).collect();
     Some(components?.join("/"))
+}
+
+/// The path at which the application's top level finds the host's file or directory `path`, which is
+/// within `base_directory` or a directory of `init_dirs`.
+fn guest_path(
+    path: &Path,
+    base_directory: Option<&Path>,
+    init_dirs: &[(PathBuf, String)],
+) -> anyhow::Result<String> {
+    if !path.exists() {
+        anyhow::bail!(
+            "`--embed {}`: there is no such file or directory",
+            path.display()
+        );
+    }
+    let base = base_directory.map(|base| (base, "/"));
+    let mounts = init_dirs
+        .iter()
+        .map(|(host, guest)| (host.as_path(), guest.as_str()));
+    mounts
+        .chain(base)
+        .find_map(|(host, guest)| {
+            let relative = path_in(path, host)?;
+            Some(format!("{}/{relative}", guest.trim_end_matches('/')))
+        })
+        .with_context(|| {
+            format!(
+                "`--embed {}`: the path is neither within the base directory nor within a \
+                 directory of `--init-dir`",
+                path.display()
+            )
+        })
 }
 
 /// A JavaScript module's source, and the name shown for it in stack traces and

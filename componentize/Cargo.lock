@@ -292,6 +292,7 @@ dependencies = [
  "proptest",
  "serde_json",
  "sha2 0.11.1",
+ "tempfile",
  "tokio",
  "url",
  "wac-graph",

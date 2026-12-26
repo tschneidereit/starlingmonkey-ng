@@ -39,8 +39,10 @@ cpp-builtins.workspace = true
 [target.'cfg(any(not(target_arch = "wasm32"), target_env = "p3"))'.dependencies]
 debugger.workspace = true
 
-# The WebSocket client's connections need `platform::net`, which WASIp2 builds don't have.
+# The Node.js builtins and the WebSocket client need `platform` capabilities that WASIp2 builds
+# don't have.
 [target.'cfg(not(target_env = "p2"))'.dependencies]
+node-builtins.workspace = true
 web-websocket.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]

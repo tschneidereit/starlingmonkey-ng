@@ -1,0 +1,537 @@
+// SPDX-License-Identifier: Apache-2.0-WITH-LLVM-exception
+
+//! `fs.Stats` and `fs.Dirent`.
+
+use js::conversion::{FromJSVal, ToJSVal};
+use js::error::{ExnThrown, ThrowException};
+use js::function::CallbackArgs;
+use js::gc::scope::Scope;
+use js::native::Value;
+use js::object::{PropertyInit, PropertyTemplate, TemplateKey};
+use js::prelude::HandleValue;
+use js::{Function, Object};
+use platform::fs::{FileKind, Stat};
+
+use super::{text_value, Entry};
+use crate::buffer::Encoding;
+use crate::errors::Thrown;
+
+/// The numeric fields of `Stats`, in the order of the `Stats` constructor's parameters.
+pub(crate) static STATS_PROPERTIES: PropertyTemplate = PropertyTemplate::new(&[
+    TemplateKey::Name(c"dev"),
+    TemplateKey::Name(c"mode"),
+    TemplateKey::Name(c"nlink"),
+    TemplateKey::Name(c"uid"),
+    TemplateKey::Name(c"gid"),
+    TemplateKey::Name(c"rdev"),
+    TemplateKey::Name(c"blksize"),
+    TemplateKey::Name(c"ino"),
+    TemplateKey::Name(c"size"),
+    TemplateKey::Name(c"blocks"),
+    TemplateKey::Name(c"atimeMs"),
+    TemplateKey::Name(c"mtimeMs"),
+    TemplateKey::Name(c"ctimeMs"),
+    TemplateKey::Name(c"birthtimeMs"),
+]);
+
+/// The `BigInt` fields of `BigIntStats`, in the order its constructor creates them.
+pub(crate) static BIGINT_STATS_PROPERTIES: PropertyTemplate = PropertyTemplate::new(&[
+    TemplateKey::Name(c"dev"),
+    TemplateKey::Name(c"mode"),
+    TemplateKey::Name(c"nlink"),
+    TemplateKey::Name(c"uid"),
+    TemplateKey::Name(c"gid"),
+    TemplateKey::Name(c"rdev"),
+    TemplateKey::Name(c"blksize"),
+    TemplateKey::Name(c"ino"),
+    TemplateKey::Name(c"size"),
+    TemplateKey::Name(c"blocks"),
+    TemplateKey::Name(c"atimeMs"),
+    TemplateKey::Name(c"mtimeMs"),
+    TemplateKey::Name(c"ctimeMs"),
+    TemplateKey::Name(c"birthtimeMs"),
+    TemplateKey::Name(c"atimeNs"),
+    TemplateKey::Name(c"mtimeNs"),
+    TemplateKey::Name(c"ctimeNs"),
+    TemplateKey::Name(c"birthtimeNs"),
+]);
+
+/// The date accessors of `Stats` and `BigIntStats`, each with the field holding its milliseconds.
+const DATES: [(&std::ffi::CStr, &std::ffi::CStr); 4] = [
+    (c"atime", c"atimeMs"),
+    (c"mtime", c"mtimeMs"),
+    (c"ctime", c"ctimeMs"),
+    (c"birthtime", c"birthtimeMs"),
+];
+
+/// Whether the `S_IFMT` bits of `this.mode` are `bits`.
+fn has_type(scope: &Scope<'_>, this: Object<'_>, bits: u32) -> Result<bool, ExnThrown> {
+    let mode = this.get_property(scope, c"mode")?;
+    let mode = match mode.is_bigint() {
+        true => js::bigint::to_uint64(js::bigint::to_bigint(scope, mode)?) as u32,
+        false if mode.is_number() => mode.to_number() as u32,
+        false => return Ok(false),
+    };
+    Ok(mode & 0o170000 == bits)
+}
+
+/// The getter of a date accessor, whose payload is the accessor's index in [`DATES`]: define the
+/// accessor's name on `this` as a data property holding a `Date` of its milliseconds, a number that
+/// is rounded as `Math.round` rounds or a `BigInt`, and return the `Date`.
+fn date_getter(
+    scope: &Scope<'_>,
+    args: CallbackArgs<'_>,
+    payload: HandleValue,
+) -> Result<Value, ExnThrown> {
+    let (name, field) = DATES[payload.to_number() as usize];
+    let this = Object::from_jsval_throwing(scope, scope.root_value(args.this()), ())?;
+    let millis = this.get_property(scope, field)?;
+    let millis = if millis.is_number() {
+        let millis = millis.to_number();
+        let floor = millis.floor();
+        scope.root_value(js::value::from_f64(if millis - floor >= 0.5 {
+            floor + 1.0
+        } else {
+            floor
+        }))
+    } else if millis.is_bigint() {
+        let millis = js::bigint::to_int64(js::bigint::to_bigint(scope, millis)?);
+        scope.root_value(js::value::from_f64(millis as f64))
+    } else {
+        millis
+    };
+    let date_class = js::class::get_class_object(scope, js::class_spec::JSProtoKey::JSProto_Date)?;
+    let date_class = Object::from_handle(date_class).ok_or(ExnThrown)?;
+    let date = Function::construct(scope, date_class, &[millis])?;
+    this.define_property(scope, name, date, js::class_spec::JSPROP_ENUMERATE as u32)?;
+    date.to_jsval_raw_throwing(scope)
+}
+
+/// The setter of a date accessor, whose payload is the accessor's index in [`DATES`]:
+/// define the accessor's name on `this` as a data property holding the value.
+fn date_setter(
+    scope: &Scope<'_>,
+    args: CallbackArgs<'_>,
+    payload: HandleValue,
+) -> Result<Value, ExnThrown> {
+    let (name, _) = DATES[payload.to_number() as usize];
+    let this = Object::from_jsval_throwing(scope, scope.root_value(args.this()), ())?;
+    this.define_property(
+        scope,
+        name,
+        args.get(0),
+        js::class_spec::JSPROP_ENUMERATE as u32,
+    )?;
+    Ok(js::value::undefined())
+}
+
+/// Node's `StatsBase`, which `Stats` and `BigIntStats` inherit from and which Node.js doesn't export.
+#[core_runtime::jsfunction_class(name = "StatsBase")]
+pub mod stats_base_class {
+    use super::*;
+
+    /// The fields before `atimeMs` in [`STATS_PROPERTIES`] order.
+    #[constructor(length = 10)]
+    pub fn init(
+        scope: &Scope<'_>,
+        this: Object<'_>,
+        fields: RestArgs<HandleValue<'_>>,
+    ) -> Result<(), ExnThrown> {
+        for (index, key) in STATS_PROPERTIES.keys().iter().take(10).enumerate() {
+            let value = fields
+                .get(index)
+                .copied()
+                .unwrap_or(HandleValue::undefined());
+            if let TemplateKey::Name(name) = key {
+                this.set_property(scope, name, value)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn is_file(scope: &Scope<'_>, this: Object<'_>) -> Result<bool, ExnThrown> {
+        has_type(scope, this, 0o100000)
+    }
+
+    pub fn is_directory(scope: &Scope<'_>, this: Object<'_>) -> Result<bool, ExnThrown> {
+        has_type(scope, this, 0o040000)
+    }
+
+    pub fn is_symbolic_link(scope: &Scope<'_>, this: Object<'_>) -> Result<bool, ExnThrown> {
+        has_type(scope, this, 0o120000)
+    }
+
+    pub fn is_block_device(scope: &Scope<'_>, this: Object<'_>) -> Result<bool, ExnThrown> {
+        has_type(scope, this, 0o060000)
+    }
+
+    pub fn is_character_device(scope: &Scope<'_>, this: Object<'_>) -> Result<bool, ExnThrown> {
+        has_type(scope, this, 0o020000)
+    }
+
+    #[method(name = "isFIFO")]
+    pub fn is_fifo(scope: &Scope<'_>, this: Object<'_>) -> Result<bool, ExnThrown> {
+        has_type(scope, this, 0o010000)
+    }
+
+    pub fn is_socket(scope: &Scope<'_>, this: Object<'_>) -> Result<bool, ExnThrown> {
+        has_type(scope, this, 0o140000)
+    }
+}
+
+#[core_runtime::jsfunction_class(
+    name = "Stats",
+    extends = "super::stats_base_class",
+    templates = "STATS_PROPERTIES"
+)]
+pub mod stats_class {
+    use super::*;
+
+    /// <https://nodejs.org/api/fs.html#class-fsstats>: the fields, in [`STATS_PROPERTIES`] order.
+    #[constructor(length = 14)]
+    pub fn init(
+        scope: &Scope<'_>,
+        this: Object<'_>,
+        fields: RestArgs<HandleValue<'_>>,
+    ) -> Result<(), ExnThrown> {
+        crate::process::deprecate_once(scope, "fs.Stats constructor is deprecated.", "DEP0180")?;
+        // SAFETY: `Assign` has no requirements.
+        let mut properties =
+            unsafe { this.property_writer(scope, &STATS_PROPERTIES, PropertyInit::Assign) }?;
+        for (key, value) in STATS_PROPERTIES.keys().iter().zip(fields.iter()) {
+            properties.write(scope, *key, *value)?;
+        }
+        properties.finish(scope)
+    }
+
+    #[setup]
+    pub fn setup(scope: &Scope<'_>, _ctor: Object<'_>, proto: Object<'_>) -> Result<(), ExnThrown> {
+        define_dates(scope, proto)
+    }
+}
+
+/// The class of the stats with `BigInt` values, which Node.js doesn't export.
+#[core_runtime::jsfunction_class(
+    name = "BigIntStats",
+    extends = "super::stats_base_class",
+    templates = "BIGINT_STATS_PROPERTIES"
+)]
+pub mod bigint_stats_class {
+    use super::*;
+
+    /// The fields before `atimeMs` in [`BIGINT_STATS_PROPERTIES`] order, and then the nanoseconds of
+    /// the four times, from which the milliseconds are computed.
+    #[constructor(length = 14)]
+    pub fn init(
+        scope: &Scope<'_>,
+        this: Object<'_>,
+        fields: RestArgs<HandleValue<'_>>,
+    ) -> Result<(), ExnThrown> {
+        let mut values = Vec::with_capacity(BIGINT_STATS_PROPERTIES.keys().len());
+        let field = |index| {
+            fields
+                .get(index)
+                .copied()
+                .unwrap_or(HandleValue::undefined())
+        };
+        values.extend((0..10).map(field));
+        for index in 10..14 {
+            let nanos = js::bigint::to_int64(js::bigint::to_bigint(scope, field(index))?);
+            values.push(bigint_value(scope, i128::from(nanos / 1_000_000))?);
+        }
+        values.extend((10..14).map(field));
+        // SAFETY: `Assign` has no requirements.
+        let mut properties =
+            unsafe { this.property_writer(scope, &BIGINT_STATS_PROPERTIES, PropertyInit::Assign) }?;
+        for (key, value) in BIGINT_STATS_PROPERTIES.keys().iter().zip(values) {
+            properties.write(scope, *key, value)?;
+        }
+        properties.finish(scope)
+    }
+
+    #[setup]
+    pub fn setup(scope: &Scope<'_>, _ctor: Object<'_>, proto: Object<'_>) -> Result<(), ExnThrown> {
+        define_dates(scope, proto)
+    }
+}
+
+/// Define the date accessors on `proto`, which cache the `Date` as a data property on first use.
+fn define_dates(scope: &Scope<'_>, proto: Object<'_>) -> Result<(), ExnThrown> {
+    for (index, (name, _)) in DATES.iter().enumerate() {
+        let getter = Function::new_callback(scope, name, 0, date_getter, index as f64)?;
+        let setter = Function::new_callback(scope, name, 1, date_setter, index as f64)?;
+        let attrs = js::class_spec::JSPROP_ENUMERATE as u32;
+        proto.define_accessor(scope, name, Some(*getter), Some(*setter), attrs)?;
+    }
+    Ok(())
+}
+
+/// The `BigInt` with the value `value`.
+fn bigint_value<'s>(scope: &'s Scope<'_>, value: i128) -> Result<HandleValue<'s>, ExnThrown> {
+    let value = match (i64::try_from(value), u64::try_from(value)) {
+        (Ok(value), _) => js::bigint::from_i64(scope, value)?,
+        (_, Ok(value)) => js::bigint::from_u64(scope, value)?,
+        _ => {
+            let digits = value.to_string().to_jsval_throwing(scope)?;
+            js::bigint::to_bigint(scope, digits)?
+        }
+    };
+    Ok(scope.root_value(js::value::from_bigint(value)))
+}
+
+/// A new `BigIntStats` object for `stat` if `bigint`, and otherwise a new `Stats` object.
+pub(super) fn stats_value<'s>(
+    scope: &'s Scope<'_>,
+    stat: &Stat,
+    bigint: bool,
+) -> Result<HandleValue<'s>, ExnThrown> {
+    let times = [stat.atime, stat.mtime, stat.ctime, stat.birthtime];
+    if bigint {
+        let mut values = Vec::with_capacity(BIGINT_STATS_PROPERTIES.keys().len());
+        for field in [
+            stat.dev,
+            u64::from(stat.mode),
+            stat.nlink,
+            u64::from(stat.uid),
+            u64::from(stat.gid),
+            stat.rdev,
+            stat.blksize,
+            stat.ino,
+            stat.size,
+            stat.blocks,
+        ] {
+            values.push(bigint_value(scope, i128::from(field))?);
+        }
+        for time in times {
+            values.push(bigint_value(scope, time.nanos() / 1_000_000)?);
+        }
+        for time in times {
+            values.push(bigint_value(scope, time.nanos())?);
+        }
+        let stats = bigint_stats_class::new_instance(scope)?;
+        return write_stats(scope, stats, &BIGINT_STATS_PROPERTIES, values);
+    }
+    let [atime, mtime, ctime, birthtime] = times.map(platform::fs::Time::millis);
+    let values = [
+        stat.dev as f64,
+        f64::from(stat.mode),
+        stat.nlink as f64,
+        f64::from(stat.uid),
+        f64::from(stat.gid),
+        stat.rdev as f64,
+        stat.blksize as f64,
+        stat.ino as f64,
+        stat.size as f64,
+        stat.blocks as f64,
+        atime,
+        mtime,
+        ctime,
+        birthtime,
+    ];
+    let stats = stats_class::new_instance(scope)?;
+    write_stats(scope, stats, &STATS_PROPERTIES, values)
+}
+
+/// `stats`, which [`stats_value`] just created, with `values` as the values of `template`'s keys.
+fn write_stats<'s, V: ToJSVal<'s>>(
+    scope: &'s Scope<'_>,
+    stats: Object<'s>,
+    template: &'static PropertyTemplate,
+    values: impl IntoIterator<Item = V>,
+) -> Result<HandleValue<'s>, ExnThrown> {
+    // SAFETY: `stats` was just created, and no JavaScript runs before the writer finishes.
+    let mut properties = unsafe { stats.property_writer(scope, template, PropertyInit::Define) }?;
+    for (key, value) in template.keys().iter().zip(values) {
+        properties.write(scope, *key, value)?;
+    }
+    properties.finish(scope)?;
+    stats.to_jsval_throwing(scope)
+}
+
+/// Node's `Symbol('type')`, the key of the property of a `Dirent` that holds its type, a
+/// `UV_DIRENT_*` constant.
+static K_TYPE: js::symbol::CachedSymbol = js::symbol::CachedSymbol::new(c"type");
+
+/// The own properties of a `Dirent`, in the order its constructor creates them.
+pub(crate) static DIRENT_PROPERTIES: PropertyTemplate = PropertyTemplate::new(&[
+    TemplateKey::Name(c"name"),
+    TemplateKey::Name(c"parentPath"),
+    TemplateKey::Symbol(&K_TYPE),
+]);
+
+/// Whether the type of the `Dirent` `this` is `kind`.
+fn is_kind(scope: &Scope<'_>, this: Object<'_>, kind: FileKind) -> Result<bool, ExnThrown> {
+    let value = this.get_property_by_id(scope, K_TYPE.id(scope)?)?;
+    Ok(value.is_number() && value.to_number() == f64::from(dirent_type(kind)))
+}
+
+/// The `UV_DIRENT_*` constant for `kind`.
+fn dirent_type(kind: FileKind) -> u8 {
+    match kind {
+        FileKind::Unknown => 0,
+        FileKind::File => 1,
+        FileKind::Directory => 2,
+        FileKind::Symlink => 3,
+        FileKind::Fifo => 4,
+        FileKind::Socket => 5,
+        FileKind::CharDevice => 6,
+        FileKind::BlockDevice => 7,
+    }
+}
+
+/// Make `this` a `Dirent` named `name` of the type `type` in the directory `path`, creating its
+/// properties as `init` creates them.
+///
+/// # Safety
+///
+/// With [`PropertyInit::Define`], `this` is a `Dirent` this module just created, which nothing
+/// else references.
+unsafe fn init_dirent(
+    scope: &Scope<'_>,
+    this: Object<'_>,
+    name: HandleValue<'_>,
+    r#type: HandleValue<'_>,
+    path: HandleValue<'_>,
+    init: PropertyInit,
+) -> Result<(), ExnThrown> {
+    // SAFETY: the caller guarantees the requirements of `Define`, and no JavaScript runs before
+    // the writer finishes.
+    let mut properties = unsafe { this.property_writer(scope, &DIRENT_PROPERTIES, init) }?;
+    properties.write(scope, c"name", name)?;
+    properties.write(scope, c"parentPath", path)?;
+    properties.write(scope, &K_TYPE, r#type)?;
+    properties.finish(scope)
+}
+
+#[core_runtime::jsfunction_class(name = "Dirent", class_syntax, templates = "DIRENT_PROPERTIES")]
+pub mod dirent_class {
+    use super::*;
+
+    /// <https://nodejs.org/api/fs.html#class-fsdirent>: an entry named `name` of the type `type`,
+    /// a `UV_DIRENT_*` constant, in the directory `path`.
+    #[constructor]
+    pub fn init(
+        scope: &Scope<'_>,
+        this: Object<'_>,
+        name: HandleValue<'_>,
+        r#type: HandleValue<'_>,
+        path: HandleValue<'_>,
+    ) -> Result<(), ExnThrown> {
+        // SAFETY: `Assign` has no requirements.
+        unsafe { init_dirent(scope, this, name, r#type, path, PropertyInit::Assign) }
+    }
+
+    pub fn is_directory(scope: &Scope<'_>, this: Object<'_>) -> Result<bool, ExnThrown> {
+        is_kind(scope, this, FileKind::Directory)
+    }
+
+    pub fn is_file(scope: &Scope<'_>, this: Object<'_>) -> Result<bool, ExnThrown> {
+        is_kind(scope, this, FileKind::File)
+    }
+
+    pub fn is_block_device(scope: &Scope<'_>, this: Object<'_>) -> Result<bool, ExnThrown> {
+        is_kind(scope, this, FileKind::BlockDevice)
+    }
+
+    pub fn is_character_device(scope: &Scope<'_>, this: Object<'_>) -> Result<bool, ExnThrown> {
+        is_kind(scope, this, FileKind::CharDevice)
+    }
+
+    pub fn is_symbolic_link(scope: &Scope<'_>, this: Object<'_>) -> Result<bool, ExnThrown> {
+        is_kind(scope, this, FileKind::Symlink)
+    }
+
+    #[method(name = "isFIFO")]
+    pub fn is_fifo(scope: &Scope<'_>, this: Object<'_>) -> Result<bool, ExnThrown> {
+        is_kind(scope, this, FileKind::Fifo)
+    }
+
+    pub fn is_socket(scope: &Scope<'_>, this: Object<'_>) -> Result<bool, ExnThrown> {
+        is_kind(scope, this, FileKind::Socket)
+    }
+}
+
+/// A new `Dirent` named `name` in the directory `parent`, of the type `kind`, a `UV_DIRENT_*`
+/// constant. With `UV_DIRENT_UNKNOWN`, the type is that of the file `path`, as `lstat` reports it.
+pub(crate) fn new_dirent<'s>(
+    scope: &'s Scope<'_>,
+    name: HandleValue<'s>,
+    parent: HandleValue<'s>,
+    kind: f64,
+    path: &str,
+) -> Result<HandleValue<'s>, Thrown> {
+    let kind = if kind == f64::from(dirent_type(FileKind::Unknown)) {
+        let kind = platform::fs::run_blocking(platform::fs::host::kind(path, false))
+            .map_err(|error| super::UvError::new(error, "lstat").path(path).throw(scope))?;
+        f64::from(dirent_type(kind))
+    } else {
+        kind
+    };
+    let dirent = dirent_class::new_instance(scope)?;
+    let kind = scope.root_value(js::value::from_f64(kind));
+    // SAFETY: `dirent` was just created, and nothing else references it.
+    unsafe { init_dirent(scope, dirent, name, kind, parent, PropertyInit::Define) }?;
+    Ok(dirent.to_jsval_throwing(scope)?)
+}
+
+/// A new `Dirent` for `entry`, with the name in `encoding`, and `parent` as its `parentPath`.
+pub(super) fn dirent_value<'s>(
+    scope: &'s Scope<'_>,
+    entry: &Entry,
+    parent: HandleValue<'s>,
+    encoding: Option<Encoding>,
+) -> Result<HandleValue<'s>, ExnThrown> {
+    let dirent = dirent_class::new_instance(scope)?;
+    let name = text_value(scope, &entry.name, encoding)?;
+    let kind = scope.root_value(js::value::from_f64(f64::from(dirent_type(entry.kind))));
+    // SAFETY: `dirent` was just created, and nothing else references it.
+    unsafe { init_dirent(scope, dirent, name, kind, parent, PropertyInit::Define) }?;
+    dirent.to_jsval_throwing(scope)
+}
+
+/// The class of the objects `statfs` gives, which Node.js doesn't export. Its instances hold
+/// their fields in own data properties, as Node.js's do.
+#[core_runtime::jsclass(name = "StatFs", hidden)]
+pub(crate) struct StatFs {}
+
+#[core_runtime::jsmethods]
+impl StatFs {}
+
+/// A new `StatFs` of `stats`, with `bigint` values if `bigint`, and numbers otherwise.
+pub(super) fn statfs_value<'s>(
+    scope: &'s Scope<'_>,
+    stats: &platform::fs::FsStats,
+    bigint: bool,
+) -> Result<HandleValue<'s>, ExnThrown> {
+    let object = js::class::create_instance_with::<StatFsImpl>(scope, |_| StatFsImpl {})?;
+    let signed = [stats.kind, stats.block_size, stats.fragment_size];
+    let unsigned = [
+        stats.blocks,
+        stats.free_blocks,
+        stats.available_blocks,
+        stats.files,
+        stats.free_files,
+    ];
+    let names = [
+        c"type", c"bsize", c"frsize", c"blocks", c"bfree", c"bavail", c"files", c"ffree",
+    ];
+    let attrs = js::class_spec::JSPROP_ENUMERATE as u32;
+    for (index, name) in names.into_iter().enumerate() {
+        let value = match (index.checked_sub(signed.len()), bigint) {
+            (None, true) => scope.root_value(js::value::from_bigint(js::bigint::from_i64(
+                scope,
+                signed[index],
+            )?)),
+            (None, false) => scope.root_value(js::value::from_f64(signed[index] as f64)),
+            (Some(index), true) => {
+                let value = js::bigint::from_u64(scope, unsigned[index])?;
+                scope.root_value(js::value::from_bigint(value))
+            }
+            (Some(index), false) => scope.root_value(js::value::from_f64(unsigned[index] as f64)),
+        };
+        object
+            .as_object()
+            .define_property(scope, name, value, attrs)?;
+    }
+    object.to_jsval_throwing(scope)
+}

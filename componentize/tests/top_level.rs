@@ -28,8 +28,8 @@ fn base_directory() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/top_level")
 }
 
-/// Componentize `js` against the world, with [`base_directory`] as the base
-/// directory and `init_location` as the location.
+/// Componentize `js` against the world with `options`, and [`base_directory`] as the base
+/// directory.
 ///
 /// Every case builds the same world, so the componentizer compiles the same instrumented
 /// component for each, and wasmtime's cache holds the compilation only once the first build
@@ -37,13 +37,12 @@ fn base_directory() -> PathBuf {
 /// it with a cold cache.
 async fn build_with(
     js: impl Into<componentize::JsSource<'_>>,
-    init_location: Option<&str>,
+    options: componentize::ComponentizeOptions<'_>,
 ) -> anyhow::Result<componentize::Componentized> {
     let base_directory = base_directory();
     let options = componentize::ComponentizeOptions {
         base_directory: Some(&base_directory),
-        init_location,
-        ..Default::default()
+        ..options
     };
     static WARM: OnceCell<()> = OnceCell::const_new();
     WARM.get_or_init(|| async {
@@ -69,7 +68,7 @@ async fn build_with(
 const WIT: &str = include_str!("fixtures/top_level.wit");
 
 async fn build(js: impl Into<componentize::JsSource<'_>>) -> anyhow::Result<Vec<u8>> {
-    Ok(build_with(js, None).await?.component)
+    Ok(build_with(js, Default::default()).await?.component)
 }
 
 /// An instance of `component` in a fresh store.
@@ -189,6 +188,54 @@ async fn unsettled_top_level_await_fails_componentization() {
     );
 }
 
+/// Work the top level leaves pending once it has finished fails componentization
+/// with a message listing each piece of work and the stack that created it. The
+/// timers it leaves pending are not listed, since the snapshot holds them.
+#[tokio::test]
+async fn pending_work_fails_componentization_naming_its_origin() {
+    if shared::needs_wasip3() {
+        return;
+    }
+    let text = "function listen() {\n\
+                  const { port1, port2 } = new MessageChannel();\n\
+                  port1.onmessage = () => {};\n\
+                  return [port1, port2];\n\
+                }\n\
+                globalThis.ports = listen();\n\
+                setInterval(() => {}, 1000);\n\
+                setTimeout(() => {}, 50);\n\
+                export const greeting = () => '';";
+    // With Node.js compatibility, a port with a `message` listener keeps the
+    // event loop alive.
+    let options = componentize::ComponentizeOptions {
+        node_compat: true,
+        ..Default::default()
+    };
+    let err = build_with(
+        componentize::JsSource {
+            name: "pending.js",
+            text,
+        },
+        options,
+    )
+    .await
+    .err()
+    .expect("a guest that leaves work pending must not componentize");
+    let message = format!("{err:#}");
+    assert!(
+        message.contains("finished evaluating with asynchronous work still pending"),
+        "{message}"
+    );
+    assert!(
+        message.contains(
+            "a queued `MessagePort` task, created at:\n      \
+             listen@pending.js:3:"
+        ),
+        "the port and its stack are listed: {message}"
+    );
+    assert!(!message.contains("timer"), "{message}");
+}
+
 /// A top-level call of an import fails componentization, naming the import.
 #[tokio::test]
 async fn top_level_import_call_fails_componentization() {
@@ -210,10 +257,11 @@ async fn top_level_import_call_fails_componentization() {
 }
 
 /// What the top level prints while it initializes is returned with the
-/// component, and reading `location` without an init location throws.
-/// `performance.now()` in an export of a resumed instance continues past the
-/// reading taken by the top level before the snapshot, though the resumed
-/// instance's host clock starts over at zero.
+/// component, and reading `location` without an init location throws. Timers
+/// the top level leaves pending don't fail componentization. `performance.now()`
+/// in an export of a resumed instance continues past the reading taken by the
+/// top level before the snapshot, though the resumed instance's host clock
+/// starts over at zero.
 #[tokio::test]
 async fn init_output_is_returned_location_throws_and_the_clock_continues() -> anyhow::Result<()> {
     let componentized = build_with(
@@ -223,8 +271,10 @@ async fn init_output_is_returned_location_throws_and_the_clock_continues() -> an
          console.error('warned at init');\n\
          await new Promise((resolve) => setTimeout(resolve, 50));\n\
          const atInit = performance.now();\n\
+         setInterval(() => {}, 1000);\n\
+         setTimeout(() => {}, 50);\n\
          export const greeting = () => String(performance.now() - atInit);",
-        None,
+        Default::default(),
     )
     .await?;
     assert_eq!(
@@ -304,11 +354,141 @@ async fn importing_the_main_module_gets_the_main_module() -> anyhow::Result<()> 
 #[tokio::test]
 async fn top_level_reads_the_init_location() -> anyhow::Result<()> {
     const MAIN: &str = "const href = location.href;\nexport const greeting = () => href;";
-    let componentized = build_with(MAIN, Some("http://example.localhost/app/")).await?;
+    let options = componentize::ComponentizeOptions {
+        init_location: Some("http://example.localhost/app/"),
+        ..Default::default()
+    };
+    let componentized = build_with(MAIN, options).await?;
     let (mut store, instance) = instantiate(&componentized.component).await?;
     assert_eq!(
         instance.call_greeting(&mut store).await?,
         "http://example.localhost/app/"
     );
+    Ok(())
+}
+
+/// With `node_compat`, the top level can use the `node:` builtin modules, the `process` global
+/// and `require`, and what it computes is in the snapshot. It reads the init environment's
+/// variables and writes to its read-write directories, and what it wrote stays in the host
+/// directory. Without `node_compat`, `node:` modules don't resolve.
+#[tokio::test]
+async fn node_compat_enables_node_builtins() -> anyhow::Result<()> {
+    if shared::needs_wasip3() {
+        return Ok(());
+    }
+    const MAIN: &str = "\
+        import path from 'node:path';\n\
+        import { createRequire } from 'node:module';\n\
+        import { writeFileSync, readFileSync } from 'node:fs';\n\
+        const require = createRequire(import.meta.url);\n\
+        const value = require('./lib/value.cjs').value;\n\
+        writeFileSync(`${process.env.DATA_DIR}/written.txt`, process.env.GREETING);\n\
+        const read = readFileSync(`${process.env.DATA_DIR}/written.txt`, 'utf8');\n\
+        const summary = `${path.join('a', 'b')} ${typeof process.nextTick} ${value} ${read}`;\n\
+        export const greeting = () => summary;";
+    // Named by its path in the base directory, so the main module is that file's module and has
+    // an `import.meta.url` to `createRequire` from.
+    let name = base_directory().join("main.js").display().to_string();
+    let host = std::env::temp_dir().join(format!("starling-init-dir-{}", std::process::id()));
+    std::fs::create_dir_all(&host)?;
+    let init_env = [
+        ("DATA_DIR".to_string(), "/data".to_string()),
+        ("GREETING".to_string(), "hello from init".to_string()),
+    ];
+    let init_dirs = [(host.clone(), "/data".to_string())];
+    let build = |node_compat| {
+        let options = componentize::ComponentizeOptions {
+            node_compat,
+            init_env: &init_env,
+            init_dirs: &init_dirs,
+            ..Default::default()
+        };
+        build_with(
+            componentize::JsSource {
+                name: &name,
+                text: MAIN,
+            },
+            options,
+        )
+    };
+    let error = build(false)
+        .await
+        .err()
+        .expect("without node_compat, node:path must not resolve");
+    assert!(
+        format!("{error:#}").contains("No such built-in module: node:path"),
+        "{error:#}"
+    );
+
+    let componentized = build(true).await;
+    let written = std::fs::read_to_string(host.join("written.txt"));
+    std::fs::remove_dir_all(&host)?;
+    let componentized = componentized?;
+    assert_eq!(written?, "hello from init");
+    let (mut store, instance) = instantiate(&componentized.component).await?;
+    assert_eq!(
+        instance.call_greeting(&mut store).await?,
+        "a/b function commonjs hello from init"
+    );
+    Ok(())
+}
+
+/// With `node_compat`, a component that doesn't export `wasi:http/handler` fails to build when its
+/// top level calls `http.Server.listen()`, since nothing would serve the server's requests.
+#[tokio::test]
+async fn node_compat_listen_needs_an_http_handler() {
+    if shared::needs_wasip3() {
+        return;
+    }
+    const MAIN: &str = "\
+        import http from 'node:http';\n\
+        http.createServer(() => {}).listen(3000);\n\
+        export const greeting = () => 'unreachable';";
+    let name = base_directory().join("main.js").display().to_string();
+    let options = componentize::ComponentizeOptions {
+        node_compat: true,
+        ..Default::default()
+    };
+    let error = build_with(
+        componentize::JsSource {
+            name: &name,
+            text: MAIN,
+        },
+        options,
+    )
+    .await
+    .err()
+    .expect("listen() must fail without a wasi:http/handler export");
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("ERR_SERVE_MODE_REQUIRED")
+            || message.contains("componentize it with --export-http"),
+        "{message}"
+    );
+}
+
+/// With `node_compat`, a CommonJS entry runs through the CommonJS loader, and the component exports
+/// the properties of its `module.exports`.
+#[tokio::test]
+async fn node_compat_runs_commonjs_entries() -> anyhow::Result<()> {
+    if shared::needs_wasip3() {
+        return Ok(());
+    }
+    let path = base_directory().join("commonjs_main.cjs");
+    let name = path.display().to_string();
+    let options = componentize::ComponentizeOptions {
+        node_compat: true,
+        ..Default::default()
+    };
+    let componentized = build_with(
+        componentize::JsSource {
+            name: &name,
+            text: include_str!("fixtures/top_level/commonjs_main.cjs"),
+        },
+        options,
+    )
+    .await?;
+    let (mut store, instance) = instantiate(&componentized.component).await?;
+    assert_eq!(instance.call_greeting(&mut store).await?, "a/b commonjs");
     Ok(())
 }

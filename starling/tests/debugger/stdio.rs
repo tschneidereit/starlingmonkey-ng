@@ -732,6 +732,76 @@ fn remote_root_maps_client_paths() {
     scenarios::remote_root_maps_client_paths(&native());
 }
 
+#[test]
+fn process_exit_ends_the_session_with_its_exit_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_script(
+        dir.path(),
+        "main.js",
+        &["console.log('done');", "process.exit(3);"],
+    );
+    let mut dap = spawn_dap_with_args(&["--node-compat", script.to_str().unwrap()]);
+    dap.start(json!({}));
+    dap.request("configurationDone", json!({}));
+    let finished = dap.run_to_end();
+    assert_eq!(finished.output, "done\n");
+    assert_eq!(finished.exit_code, Some(3));
+    assert_eq!(finished.status.code(), Some(3));
+}
+
+/// With `--node-compat`, `console.warn` and `console.error` messages have no level prefix, as on
+/// stderr.
+#[test]
+fn node_compat_console_output_has_no_level_prefixes() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_script(
+        dir.path(),
+        "main.js",
+        &["console.warn('careful');", "console.error('failed');"],
+    );
+    let mut dap = spawn_dap_with_args(&["--node-compat", script.to_str().unwrap()]);
+    dap.start(json!({}));
+    dap.request("configurationDone", json!({}));
+    assert_eq!(dap.run_to_end().output, "careful\nfailed\n");
+}
+
+#[test]
+fn exited_reports_process_exit_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_script(dir.path(), "main.js", &["process.exitCode = 4;"]);
+    let mut dap = spawn_dap_with_args(&["--node-compat", script.to_str().unwrap()]);
+    dap.start(json!({}));
+    dap.request("configurationDone", json!({}));
+    let finished = dap.run_to_end();
+    assert_eq!(finished.exit_code, Some(4));
+    assert_eq!(finished.status.code(), Some(4));
+}
+
+#[test]
+fn a_child_process_holding_the_captured_stdio_does_not_delay_the_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_script(
+        dir.path(),
+        "main.js",
+        &[
+            "const { spawn } = require('node:child_process');",
+            "spawn('sh', ['-c', 'sleep 60'], { stdio: 'inherit', detached: true }).unref();",
+            "console.log('spawned');",
+        ],
+    );
+    let mut dap = spawn_dap_with_args(&["--node-compat", script.to_str().unwrap()]);
+    dap.start(json!({}));
+    dap.request("configurationDone", json!({}));
+    let start = std::time::Instant::now();
+    let finished = dap.run_to_end();
+    assert_eq!(finished.output, "spawned\n");
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(30),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
 /// The variable named `name` in the body of a `variables` response.
 pub(super) fn variable<'a>(variables: &'a Value, name: &str) -> &'a Value {
     variables["variables"]

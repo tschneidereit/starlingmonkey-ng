@@ -567,6 +567,7 @@ after the subcommand:
 | `--debug` | Build a component that can be debugged ([Debuggable components](#debuggable-components)). |
 | `--node-compat` | Enable [Node.js compatibility](#nodejs-compatibility). Needs a runtime built for WASIp3. |
 | `--allow-blocking-host-io` | Let synchronous APIs such as `fs.readFileSync` block while the component serves requests. Needs a runtime built for WASIp3. |
+| `--embed <PATH>` | Store a file or directory of the base directory in the component, so that the application reads it from memory, also while it serves requests ([Embedded files](docs/node-compat.md#embedded-files)). Repeatable. Needs a runtime built for WASIp3. |
 | `--init-env <NAME=VALUE>` | Set an environment variable while the application's top level runs. Repeatable. The component's instances get their host's environment instead. |
 | `--init-dir <HOST::GUEST>` | Give the application's top level read-write access to the host directory `HOST` at the path `GUEST`. Repeatable. Files written there stay in `HOST`. The component's instances get the directories their host grants instead. |
 
@@ -708,7 +709,8 @@ so an export declared after a top-level `await` is found. A top level that throw
 awaits a promise that never settles fails componentization with the reason. A dynamic
 `import()` of a module the top level did not load reads the file when an export calls it, through
 the component's own filesystem imports and relative to the working directory the host gives it, so
-it fails with `--disable filesystem`.
+it fails with `--disable filesystem`. With `--node-compat`, the snapshot already holds the modules
+that a string literal names in an `import()`.
 
 Work the top level leaves behind when it finishes, such as an `async` function it called without
 awaiting it, runs until only timers are left. The snapshot holds the timers. An application that
@@ -777,9 +779,10 @@ if it is used with such a runtime.
 
 `--disable` takes a comma-separated list of `stdio`, `random`, `clocks`, `http`, `filesystem` and
 `sockets`, and may be repeated. The interfaces of the named WASI features are left out of the
-component's imports, and stubs that trap when called take their place. Unless `--debug` is given,
-`sockets` is always disabled, except for the `wasi:sockets` interfaces that the world itself
-imports. With all six disabled, a world that imports no WASI produces a component that imports
+component's imports, and stubs that trap when called take their place. Unless `--debug` or
+[`--sockets`](#connecting-to-other-services) is given, `sockets` is always disabled, except for the
+`wasi:sockets` interfaces that the world itself imports. Its stubs report that access is denied
+instead of trapping. With all six disabled, a world that imports no WASI produces a component that imports
 nothing beyond `wasi:cli/environment`, `wasi:cli/exit` and `wasi:random/insecure-seed`. The
 application's top level still runs with every feature during componentization.
 
@@ -798,6 +801,20 @@ unless `--deterministic-insecure-random-seed <SEED>` is given. SEED is a 128-bit
 or with a `0x` prefix in hex, and `get-insecure-seed` then always returns its high and low 64 bits.
 With SEED, an attacker can craft input that collides in those hash tables and degrades the
 application's performance, so use it only with trusted input.
+
+### Connecting to other services
+
+`fetch`, and `node:http` in a component that serves requests, use `wasi:http`. `node:net`, `node:tls`,
+`node:dgram`, `node:dns` and `WebSocket`, on which the clients of databases are built, use
+`wasi:sockets`, which not every host provides. `componentize --sockets` keeps these imports:
+
+```sh
+starling-componentize --export-http componentize --node-compat --sockets app.js -o app.wasm
+wasmtime serve -Scli=y,inherit-network=y,allow-ip-name-lookup=y app.wasm
+```
+
+Without `--sockets`, connections and name lookups fail with the code `EACCES`, as they do if the
+host denies them.
 
 ### Debuggable components
 
@@ -830,9 +847,8 @@ or a feature that `wasi:sockets` uses, such as `clocks`.
 The targeted world also imports every interface the runtime imports, whether it comes from `-w`,
 `--export-cli` or `--export-http`: `wasi:cli`'s environment, exit, standard streams and terminals,
 `wasi:clocks`, `wasi:filesystem`, `wasi:random`, `wasi:http/types` and `wasi:http/client`, except
-those of the features `--disable` names. It doesn't import `wasi:sockets`, which the runtime
-imports for its debugger. Each of the listed interfaces has the functions the runtime itself
-imports, so the application can import them without adding to what the component imports:
+those of the features `--disable` names. It doesn't import `wasi:sockets`, even with `--sockets`.
+Each of the listed interfaces has the functions the runtime itself imports, so the application can import them without adding to what the component imports:
 
 ```js
 import { getEnvironment } from "wasi:cli/environment@0.3";

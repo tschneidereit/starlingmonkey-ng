@@ -1,0 +1,4 @@
+#!/usr/bin/env node
+// An entry script without an extension or a package `type` is CommonJS.
+if (require("path").basename(__filename) !== "commonjs-entry-extensionless") throw new Error(__filename);
+if (require.main !== module) throw new Error("the main module");

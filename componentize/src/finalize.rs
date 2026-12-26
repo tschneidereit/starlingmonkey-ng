@@ -34,8 +34,8 @@ use wit_name_mapping::same_interface;
 use wit_parser::{
     abi::{AbiVariant, WasmSignature, WasmType},
     decoding::DecodedWasm,
-    Function, InterfaceId, ManglingAndAbi, PackageName, Resolve, Type, TypeDefKind, TypeOwner,
-    WasmExport, WasmExportKind, World, WorldId, WorldItem, WorldKey,
+    Function, InterfaceId, ManglingAndAbi, PackageName, Resolve, SizeAlign, Type, TypeDefKind,
+    TypeOwner, WasmExport, WasmExportKind, World, WorldId, WorldItem, WorldKey,
 };
 
 /// Sets of WASI APIs the componentizer can disable.
@@ -54,8 +54,9 @@ pub enum WasiApiSet {
     Http,
     /// `wasi:filesystem/*`: module loading from disk.
     Filesystem,
-    /// `wasi:sockets/*`: the debugger's TCP connection. Disabled unless the
-    /// component is built for debugging.
+    /// `wasi:sockets/*`: the debugger's TCP connection, and `node:net`,
+    /// `node:tls`, `node:dgram` and `node:dns`. Disabled unless the component is
+    /// built for debugging or with sockets.
     Sockets,
 }
 
@@ -114,6 +115,15 @@ const ZERO_AREA: i32 = 8;
 /// which writes its seed there and returns a pointer to it.
 const SEED_AREA: i32 = 16;
 
+/// The address of the return area of the stubs that report `access-denied`, and
+/// its size.
+const DENIED_AREA: i32 = 32;
+const DENIED_AREA_SIZE: usize = 32;
+
+/// The address `cabi_realloc` returns for the arguments of the stubs that report
+/// `access-denied`. They don't read them.
+const ARGUMENTS_AREA: i32 = 64;
+
 /// The interface stubbed if an insecure seed is given, without the package
 /// version.
 const INSECURE_SEED_INTERFACE: &str = "wasi:random/insecure-seed";
@@ -151,7 +161,7 @@ impl KeptExport {
 /// keep the snapshot's imports of compatible versions (see [`same_interface`]).
 /// The interfaces of the same feature that they use are kept as well.
 ///
-/// `required` are the features a debuggable component needs. A conflict with
+/// `required` are the features that the component's options need. A conflict with
 /// one of them is reported as unsupported rather than with a hint to disable it.
 ///
 /// Fails if the snapshot does not export a [`KeptExport::snapshot_name`].
@@ -398,7 +408,7 @@ fn stub_set(
                 users.iter().partition(|feature| required.contains(feature));
             let hint = if !needed.is_empty() {
                 format!(
-                    " Debugging needs {}, so this combination is unsupported.",
+                    " The component needs {}, so this combination is unsupported.",
                     names(&needed)
                 )
             } else if !also.is_empty() {
@@ -422,7 +432,8 @@ fn stub_set(
 }
 
 /// A stub component exporting `stubbed`, with every function trapping except a
-/// clock's `now`, and except `get-insecure-seed` if `insecure_seed` is set.
+/// clock's `now`, the functions of `wasi:sockets` that report errors, and
+/// `get-insecure-seed` if `insecure_seed` is set.
 // TODO: make this not allocate a `memory` once we have lazy lowering.
 fn stub_component(
     resolve: &mut Resolve,
@@ -510,18 +521,55 @@ enum StubBody {
     Zero,
     /// Returns the high and low 64 bits of the seed, in that order.
     Seed(u128),
+    /// Returns the error `access-denied`.
+    Denied,
+}
+
+/// Whether `func` returns a `result` whose error is a variant with
+/// `access-denied` as its first case, which fits into the area for it.
+fn reports_access_denied(resolve: &Resolve, sizes: &SizeAlign, func: &Function) -> bool {
+    let kind = |ty: Type| {
+        let Type::Id(mut id) = ty else {
+            return None;
+        };
+        while let TypeDefKind::Type(Type::Id(target)) = resolve.types[id].kind {
+            id = target;
+        }
+        Some(&resolve.types[id].kind)
+    };
+    let Some(result) = func.result else {
+        return false;
+    };
+    let Some(TypeDefKind::Result(types)) = kind(result) else {
+        return false;
+    };
+    let denied = matches!(
+        types.err.and_then(kind),
+        Some(TypeDefKind::Variant(errors)) if errors.cases[0].name == "access-denied"
+    );
+    denied && sizes.size(&result).size_wasm32() <= DENIED_AREA_SIZE
 }
 
 /// The body of the stub of `func` in the interface named `interface`: zeroes
 /// for a clock's `now`, the seed for `get-insecure-seed` (`insecure-seed` in
-/// WASI 0.2) if `insecure_seed` is set, and a trap for everything else.
-fn stub_body(interface: &str, func: &Function, insecure_seed: Option<u128>) -> StubBody {
+/// WASI 0.2) if `insecure_seed` is set, `access-denied` for the functions of
+/// `wasi:sockets` that can report it, and a trap for everything else.
+fn stub_body(
+    resolve: &Resolve,
+    sizes: &SizeAlign,
+    interface: &str,
+    func: &Function,
+    insecure_seed: Option<u128>,
+) -> StubBody {
     match (func.name.as_str(), insecure_seed) {
         ("now", _) if interface.starts_with("wasi:clocks/") => StubBody::Zero,
         ("get-insecure-seed" | "insecure-seed", Some(seed))
             if interface.starts_with(INSECURE_SEED_INTERFACE) =>
         {
             StubBody::Seed(seed)
+        }
+        _ if WasiApiSet::Sockets.owns(interface) && reports_access_denied(resolve, sizes, func) => {
+            StubBody::Denied
         }
         _ => StubBody::Trap,
     }
@@ -532,10 +580,11 @@ fn stub_body(interface: &str, func: &Function, insecure_seed: Option<u128>) -> S
 ///
 /// The module exports each function of the exported interfaces with the body
 /// [`stub_body`] gives it, its empty post-return function, and an empty
-/// destructor for each resource. It also exports the memory and the trapping
-/// `cabi_realloc` that the canonical options of the lifted functions need. The
-/// memory has a page for the return areas at [`ZERO_AREA`] and [`SEED_AREA`] if
-/// a body returns through one, and none otherwise. The module has no imports.
+/// destructor for each resource. It also exports the memory and the
+/// `cabi_realloc` that the canonical options of the lifted functions need.
+/// `cabi_realloc` traps unless a body is [`StubBody::Denied`]. The memory has a
+/// page for the return areas at [`ZERO_AREA`], [`SEED_AREA`] and [`DENIED_AREA`]
+/// if a body returns through one, and none otherwise. The module has no imports.
 ///
 /// The module is named `disabled-features`. Each function is named
 /// `<interface>#<function> (disabled)`, or `<interface>#<function>
@@ -560,6 +609,9 @@ fn stub_module(
     let mut exports = ExportSection::new();
     let mut names = NameMap::new();
     let mut return_area = false;
+    let mut takes_arguments = false;
+    let mut sizes = SizeAlign::default();
+    sizes.fill(resolve, world)?;
     let mut add =
         |name: &str, debug_name: &str, params: &[ValType], results: &[ValType], body: &Body| {
             let next = type_indices.len() as u32;
@@ -602,8 +654,9 @@ fn stub_module(
         for func in resolve.interfaces[*id].functions.values() {
             let sig = resolve.wasm_signature(world, AbiVariant::GuestExport, func);
             let (params, results) = (val_types(&sig.params), val_types(&sig.results));
-            let body = stub_body(&interface, func, insecure_seed);
+            let body = stub_body(resolve, &sizes, &interface, func, insecure_seed);
             return_area |= sig.retptr && body != StubBody::Trap;
+            takes_arguments |= body == StubBody::Denied;
             let export = |kind| {
                 resolve.wasm_export_name(
                     MANGLING,
@@ -616,7 +669,7 @@ fn stub_module(
             };
             let state = match body {
                 StubBody::Seed(_) => "deterministic",
-                StubBody::Trap | StubBody::Zero => "disabled",
+                StubBody::Trap | StubBody::Zero | StubBody::Denied => "disabled",
             };
             add(
                 &export(WasmExportKind::Normal),
@@ -658,7 +711,11 @@ fn stub_module(
         }
     }
     let mut realloc = Body::new([]);
-    realloc.instruction(&Instruction::Unreachable);
+    realloc.instruction(&if takes_arguments {
+        Instruction::I32Const(ARGUMENTS_AREA)
+    } else {
+        Instruction::Unreachable
+    });
     realloc.instruction(&Instruction::End);
     add(
         &resolve.wasm_export_name(MANGLING, WasmExport::Realloc),
@@ -742,6 +799,22 @@ fn stub_function(
             }
             f.instruction(&Instruction::I32Const(SEED_AREA));
         }
+        // The zeroes after the discriminant 1 of the `result`'s error are the
+        // first case of the error.
+        StubBody::Denied => {
+            if !sig.retptr {
+                bail!("a function that returns a `result` has the core signature {sig:?}");
+            }
+            f.instruction(&Instruction::I32Const(DENIED_AREA));
+            f.instruction(&Instruction::I32Const(1));
+            f.instruction(&Instruction::I32Store8(wasm_encoder::MemArg {
+                offset: 0,
+                align: 0,
+                target: wasm_encoder::MemArgTarget::Memory(0),
+                ordering: None,
+            }));
+            f.instruction(&Instruction::I32Const(DENIED_AREA));
+        }
     }
     f.instruction(&Instruction::End);
     Ok(f)
@@ -781,7 +854,7 @@ mod tests {
 
     /// The kinds of interface stubbed by `stub_component`: clocks, whose `now`
     /// returns zeroes directly or through the return area, the insecure seed,
-    /// and ordinary randomness.
+    /// ordinary randomness, and a function that can report `access-denied`.
     const STUBBED_WIT: &str = "\
 package test:stubbed;
 
@@ -806,6 +879,16 @@ package wasi:random@0.3.0 {
   interface random {
     get-random-u64: func() -> u64;
     get-random-bytes: func(len: u64) -> list<u8>;
+  }
+}
+
+package wasi:sockets@0.3.0 {
+  interface ip-name-lookup {
+    variant error-code {
+      access-denied,
+      other(option<string>),
+    }
+    resolve-addresses: func(name: string) -> result<list<string>, error-code>;
   }
 }
 ";
@@ -949,6 +1032,22 @@ package wasi:random@0.3.0 {
                 "{err:?}"
             );
         }
+
+        let (mut store, instance) = stub_instance(None);
+        let lookup = call(
+            &mut store,
+            &instance,
+            "wasi:sockets/ip-name-lookup@0.3.0",
+            "resolve-addresses",
+            &[Val::String("name.test".into())],
+        );
+        assert_eq!(
+            lookup.unwrap(),
+            Val::Result(Err(Some(Box::new(Val::Variant(
+                "access-denied".into(),
+                None
+            )))))
+        );
     }
 
     /// A world importing sockets interfaces whose types use a clock's.
@@ -1062,7 +1161,7 @@ package wasi:sockets@0.3.0 {
 
         let required = message(&[WasiApiSet::Sockets]);
         assert!(
-            required.contains("Debugging needs `sockets`, so this combination is unsupported."),
+            required.contains("The component needs `sockets`, so this combination is unsupported."),
             "{required}"
         );
         assert!(!required.contains("Disable"), "{required}");

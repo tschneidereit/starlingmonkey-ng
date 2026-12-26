@@ -9,7 +9,10 @@
 #   ./scripts/test-wizer.sh            # build the component, then run every case
 #   ./scripts/test-wizer.sh --no-build # reuse the component already in target/
 #
-# `WASM_TARGET` selects the target, as `p2`, `p3` or a full triple. It defaults to `p3`.
+# `WASM_TARGET` selects the target, as `p2`, `p3` or a full triple. It defaults to `p3`. The cases
+# of leftover work and pending timers use `--node-compat`, and are skipped for p2, which doesn't
+# support it. The timer case also needs one instance to serve several requests, which only p3
+# components do.
 #
 # Requires `wasmtime` on PATH (for both the `wizer` subcommand and `serve`).
 
@@ -65,23 +68,52 @@ snapshot() {
         --env STARLINGMONKEY_CONFIG="$config" "$COMPONENT" 2>&1
 }
 
+# GET $1, retrying until the server responds. Prints the response body, or a marker if none came.
+first_get() {
+    local body
+    for _ in $(seq 1 100); do
+        if body="$(curl -sf --max-time 5 "$1" 2>/dev/null)"; then
+            printf '%s' "$body"
+            return
+        fi
+        sleep 0.2
+    done
+    printf '<no response>'
+}
+
 # Serve $1 with config $2 on port $3 and GET /. Prints the response body, or a marker if none came.
 serve_and_get() {
     local component="$1" config="$2" port="$3"
     STARLINGMONKEY_CONFIG="$config" wasmtime serve --dir=.::/cwd --dir=. "${WASI_FLAGS[@]}" \
         --addr "127.0.0.1:$port" "$component" >"serve-$port.log" 2>&1 &
     local server=$!
-    local body="<no response>"
-    for _ in $(seq 1 100); do
-        if body="$(curl -sf --max-time 5 "http://127.0.0.1:$port/" 2>/dev/null)"; then
-            break
-        fi
-        body="<no response>"
-        sleep 0.2
-    done
+    local body
+    body="$(first_get "http://127.0.0.1:$port/")"
     kill "$server" 2>/dev/null || true
     wait "$server" 2>/dev/null || true
     printf '%s' "$body"
+}
+
+# Serve $1 and GET / $4 times, a second apart, from one instance. Prints each response body on a
+# line of its own, or a marker for a request that got none. With more than one worker thread,
+# wasmtime starts another instance for a request that arrives while the first runs guest code, such
+# as a timer.
+serve_and_get_spaced() {
+    local component="$1" config="$2" port="$3" count="$4"
+    TOKIO_WORKER_THREADS=1 STARLINGMONKEY_CONFIG="$config" wasmtime serve --dir=.::/cwd --dir=. "${WASI_FLAGS[@]}" \
+        --idle-instance-timeout 60s --addr "127.0.0.1:$port" "$component" \
+        >"serve-$port.log" 2>&1 &
+    local server=$!
+    first_get "http://127.0.0.1:$port/"
+    printf '\n'
+    for _ in $(seq 2 "$count"); do
+        sleep 1
+        curl -sf --max-time 5 "http://127.0.0.1:$port/" 2>/dev/null || printf '<no response>'
+        printf '\n'
+    done
+    # With `--idle-instance-timeout`, a server that gets SIGTERM waits for its live instances.
+    kill -KILL "$server" 2>/dev/null || true
+    wait "$server" 2>/dev/null || true
 }
 
 echo "# wizer snapshots"
@@ -139,23 +171,96 @@ check "a listener-less script is refused even when it awaits first" \
     "no \`fetch\` listener added during evaluation" \
     "$gate_output"
 
-# A snapshot holds the timers the top level left pending, and the resumed instance runs each one
-# while it serves, once the time it had left has passed.
+if [[ "$TARGET" == wasm32-wasip2 ]]; then
+    echo "SKIP - the cases that use --node-compat, which wasm32-wasip2 doesn't support"
+else
+
+# Work other than timers that the top level leaves behind once it has finished evaluating is
+# refused, with the stack that created it. With `--node-compat`, a port with a `message` listener
+# is such work. The timer next to it is not listed.
+cat >leftover.mjs <<'JS'
+const { port1, port2 } = new MessageChannel();
+port1.onmessage = () => {};
+setInterval(() => {}, 10);
+await new Promise((resolve) => setTimeout(resolve, 50));
+addEventListener('fetch', (event) => event.respondWith(new Response('ok')));
+JS
+leftover_output="$(snapshot snap-leftover.wasm "--node-compat leftover.mjs" || true)"
+check "background work left by the top level fails the snapshot" \
+    "a queued \`MessagePort\` task, created at:" \
+    "$leftover_output"
+check "the refusal names where the work was created" \
+    "leftover.mjs:2:" \
+    "$leftover_output"
+if [[ "$leftover_output" == *"timer"* ]]; then
+    echo "FAIL - the refusal doesn't list timers"
+    echo "         got: $leftover_output"
+    failures=$((failures + 1))
+else
+    echo "ok   - the refusal doesn't list timers"
+fi
+
+# Work that finishes by itself runs before the snapshot. The application here listens after it read a
+# file, and reads another afterwards.
+cat >late-listen.mjs <<'JS'
+import { readFile } from 'node:fs/promises';
+import http from 'node:http';
+let after = 'not read';
+async function main() {
+    await readFile('late-listen.mjs');
+    http.createServer((request, response) => response.end(after)).listen(0);
+    after = (await readFile('late-listen.mjs', 'utf8')).slice(0, 6);
+}
+main();
+JS
+snapshot snap-late-listen.wasm "--node-compat late-listen.mjs" >/dev/null
+check "a snapshot waits for a late listen and the work after it" \
+    "import" \
+    "$(serve_and_get snap-late-listen.wasm "--node-compat late-listen.mjs" 18359)"
+
+# A snapshot holds the timers the top level left pending. The resumed instance runs each one once the
+# time it had left has passed and a request keeps the instance alive: an interval fires during a
+# request and not between requests, and a timeout due 1.5 s after the snapshot fires once, by the last
+# request.
 cat >timers.mjs <<'JS'
 globalThis.ticks = 0;
 globalThis.fired = 0;
-setInterval(() => { globalThis.ticks++; }, 20);
-setTimeout(() => { globalThis.fired++; }, 200);
+setInterval(() => { globalThis.ticks++; }, 20).unref();
+setTimeout(() => { globalThis.fired++; }, 1500);
 addEventListener('fetch', (event) => {
-  const { ticks, fired } = globalThis;
-  event.respondWith(new Promise((resolve) => setTimeout(resolve, 1000)).then(() =>
-    new Response(`before=${ticks},${fired} ticking=${globalThis.ticks >= 10} fired=${globalThis.fired}`)));
+  const before = globalThis.ticks;
+  event.respondWith(new Promise((resolve) => setTimeout(resolve, 200)).then(() => {
+    const during = globalThis.ticks - before;
+    return new Response(`before=${before} during=${during} fired=${globalThis.fired}`);
+  }));
 });
 JS
-snapshot snap-timers.wasm "timers.mjs" >/dev/null
-check "the timers in a snapshot run while the resumed instance serves" \
-    "before=0,0 ticking=true fired=1" \
-    "$(serve_and_get snap-timers.wasm "timers.mjs" 18357)"
+snapshot snap-timers.wasm "--node-compat timers.mjs" >/dev/null
+timer_bodies="$(serve_and_get_spaced snap-timers.wasm "--node-compat timers.mjs" 18357 4)"
+before=($(sed -n 's/^before=\([0-9]*\) .*/\1/p' <<<"$timer_bodies"))
+during=($(sed -n 's/.* during=\([0-9]*\) .*/\1/p' <<<"$timer_bodies"))
+fired=($(sed -n 's/.* fired=\([0-9]*\)$/\1/p' <<<"$timer_bodies"))
+ticking=yes
+once=yes
+if (( ${#before[@]} != 4 || ${#during[@]} != 4 || ${#fired[@]} != 4 )); then
+    ticking=no
+    once=no
+else
+    for i in 1 2 3; do
+        (( during[i] >= 4 && before[i] <= before[i - 1] + during[i - 1] + 5 )) || ticking=no
+        (( fired[i] >= fired[i - 1] )) || once=no
+    done
+    (( fired[0] == 0 && fired[3] == 1 )) || once=no
+fi
+summary="$(tr '\n' ',' <<<"$timer_bodies")"
+check "an interval in a snapshot fires during requests and not between them" \
+    "ticking=yes" \
+    "ticking=$ticking $summary"
+check "a timeout in a snapshot fires once, when its time has passed" \
+    "once=yes" \
+    "once=$once $summary"
+
+fi
 
 # The snapshot holds no host handles: libc's stdio streams, opened by a top-level write, are closed
 # before it is taken, and the resumed instance opens them again on its first write.
@@ -172,9 +277,9 @@ check "a snapshot taken after a top-level write can write again" \
     "$(serve_and_get snap-stdio.wasm "stdio.mjs" 18354)"
 
 # Host I/O that is still running 10 seconds after evaluation ended uses a handle of the snapshotting
-# process. A snapshot holds memory but no handles, so the snapshot is refused. The upstream is this
-# same component, answering with a promise that never settles, which keeps the fetch in flight instead
-# of failing fast.
+# process. A snapshot holds memory but no handles, so the snapshot is refused. The upstream is this same component,
+# answering with a promise that never settles, which keeps the fetch in flight instead of failing
+# fast.
 cat >hang.js <<'JS'
 addEventListener('fetch', (event) => event.respondWith(new Promise(() => {})));
 JS

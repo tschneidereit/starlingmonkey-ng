@@ -59,6 +59,7 @@ mimalloc = "0.1.52"
 # The debug suite bounds its requests with `tokio::time::timeout`.
 tokio = { version = "1", features = ["macros", "rt", "time"] }
 proptest = "1.11"
+tempfile = "3"
 # `default-features = false` drops `default-send-request`, so no request reaches a real network.
 wasmtime-wasi-http = { version = "52", features = ["p2", "p3"], default-features = false }
 http = "1"
