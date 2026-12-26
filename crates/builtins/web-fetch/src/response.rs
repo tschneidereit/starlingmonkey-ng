@@ -7,6 +7,7 @@ use super::body_mixin::{BodyInit, BodyMixin, BodyStorage};
 use super::headers::{Guard, HeaderList, Headers, HeadersImpl, HeadersInit};
 use super::incoming_body::HostBackedBodyOwner;
 use super::request::RequestRedirect;
+use crate::content_coding::{DecodingReader, HostBody};
 use core_runtime::webidl_methods;
 use core_runtime::{webidl_dictionary, webidl_interface};
 use js::class::Ref;
@@ -17,6 +18,7 @@ use js::prelude::HandleValue;
 use js::Promise;
 use url::Url;
 use web_streams::readable::default_reader::{DefaultReader, DefaultReaderImpl};
+use web_streams::readable::native_byte_source::has_untouched_reader;
 use web_streams::readable::native_read::acquire_native_reader;
 use web_streams::readable::ReadableStream;
 
@@ -274,14 +276,16 @@ impl Response {
         //     `this`’s `headers`’s `guard`, and `this`’s `relevant realm`.
         let headers = self.headers(scope);
         let guard = headers.data().guard;
-        algorithms::create_a_response_object(
+        let clone = algorithms::create_a_response_object(
             scope,
             new_response,
             headers.list(),
             guard,
             cloned_body,
             cloned_stream,
-        )
+        )?;
+        clone.data_mut().body.codings = self.data().body.codings.clone();
+        Ok(clone)
     }
 
     /// <https://fetch.spec.whatwg.org/#dom-body-arraybuffer>
@@ -640,7 +644,13 @@ pub(crate) fn response_from_platform<'r>(
         None,
     )?;
     if has_body {
-        response_object.data_mut().body.host = Some(response.body);
+        let codings = algorithms::content_codings(scope, &response_object);
+        let mut data = response_object.data_mut();
+        data.body.codings = codings.clone();
+        data.body.host = Some(HostBody {
+            body: response.body,
+            codings,
+        });
     }
     Ok(response_object)
 }
@@ -649,6 +659,10 @@ impl BodyMixin for Response<'_> {
     const UNUSABLE_MESSAGE: &'static std::ffi::CStr = c"Response body is unusable";
     const TEXT_STREAM_UNSUPPORTED: &'static std::ffi::CStr =
         c"Response.textStream() is not yet supported";
+
+    fn headers_object<'r>(&self, scope: &'r Scope<'_>) -> Headers<'r> {
+        self.headers(scope)
+    }
 
     /// The body is being read to completion, so an abort can no longer error it:
     /// drop the `fetch` abort algorithm that was keeping this response alive.
@@ -675,17 +689,35 @@ impl HostBackedBodyOwner for Response<'_> {
 }
 
 impl Response<'_> {
-    /// Returns a copy of the response's header list.
+    /// Returns a copy of the response's header list for sending the response, with the body that
+    /// [`Response::take_send_body`] returns. `Content-Encoding` and `Content-Length` are left out
+    /// if they describe the encoded form of a body that is sent decoded, as that of a clone is.
     pub fn headers_list(&self, scope: &Scope<'_>) -> Vec<(String, String)> {
-        self.headers(scope).list()
+        let mut headers = self.headers(scope).list();
+        if self.is_sent_decoded(scope) {
+            headers.retain(|(name, _)| {
+                !name.eq_ignore_ascii_case("content-encoding")
+                    && !name.eq_ignore_ascii_case("content-length")
+            });
+        }
+        headers
+    }
+
+    /// Whether the body was received by `fetch` with content codings, and is no longer available
+    /// in its encoded form.
+    fn is_sent_decoded(&self, scope: &Scope<'_>) -> bool {
+        if self.data().body.codings.is_empty() {
+            return false;
+        }
+        self.body_stream(scope)
+            .is_some_and(|stream| !has_untouched_reader::<DecodingReader>(scope, &stream))
     }
 
     /// The response's body as a [`platform::http::OutgoingBody`] for sending on the wire, on the
     /// serve path. An in-memory byte source is sent as-is; an unread host network body (a `fetch`
     /// response used directly as the reply) is handed straight through; a materialized body stream
-    /// goes through [`crate::outgoing_body::outgoing_body_from_stream`], as an outgoing request's
-    /// does, or is canceled without sending if `start_reading` is false (see
-    /// [`crate::outgoing_body::consume_outgoing_body`]).
+    /// is sent as an outgoing request's is, or is canceled without sending if `start_reading` is
+    /// false (see [`crate::outgoing_body::consume_outgoing_body`]).
     pub fn take_send_body(
         &self,
         scope: &Scope<'_>,

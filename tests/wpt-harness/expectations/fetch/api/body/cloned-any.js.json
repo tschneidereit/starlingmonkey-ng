@@ -1,9 +1,9 @@
 {
   "FormData is cloned": {
-    "status": "FAIL"
+    "status": "PASS"
   },
   "URLSearchParams is cloned": {
-    "status": "FAIL"
+    "status": "PASS"
   },
   "TypedArray is cloned": {
     "status": "PASS"
@@ -12,6 +12,6 @@
     "status": "PASS"
   },
   "Blob is cloned": {
-    "status": "FAIL"
+    "status": "PASS"
   }
 }

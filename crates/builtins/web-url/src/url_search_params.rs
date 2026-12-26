@@ -74,7 +74,7 @@ impl URLSearchParams<'_> {
                     s.remove(0);
                 }
                 // [inlined] Step 3.2: Set _query_'s `list` to the result of `parsing` _init_.
-                crate::algorithms::urlencoded_parse(&s)
+                crate::algorithms::urlencoded_parse(s.as_bytes())
             }
         };
 

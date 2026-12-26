@@ -26,10 +26,11 @@
 //! # Byte access
 //!
 //! A buffer's bytes are borrowed only for the duration of a closure: `with_bytes` and
-//! `with_bytes_mut` on the handles, and `with_slice` and `with_slice_mut` on typed arrays. The
-//! closure must be `Send`. A `Scope`, a rooted handle, a `Heap` and a borrow of a class's private
-//! data are not `Send`, so the closure can't capture them, and no GC, JS call or detach can happen
-//! while it runs. The slice can't outlive the closure. Closures that need a fallible copy use
+//! `with_bytes_mut` on the handles, `with_slice` and `with_slice_mut` on typed arrays, and
+//! [`with_buffer_source_bytes`] for any `BufferSource`. The closure must be `Send`. A `Scope`, a
+//! rooted handle, a `Heap` and a borrow of a class's private data are not `Send`, so the closure
+//! can't capture them, and no GC, JS call or detach can happen while it runs. The slice can't
+//! outlive the closure. Closures that need a fallible copy use
 //! [`try_copy`]. `copy_bytes` returns an owned copy and reports out of memory if allocating it
 //! fails.
 //!
@@ -704,6 +705,35 @@ crate::gc::handle::deref_to_object!(ArrayBufferView);
 
 crate::gc::handle::from_jsval_via_cast!(ArrayBufferView, c"Value isn't a typed array or DataView");
 
+/// Whether `obj` is a `BufferSource`: an `ArrayBuffer`, a `SharedArrayBuffer` or an
+/// `ArrayBufferView`.
+pub fn is_buffer_source(obj: Object<'_>) -> bool {
+    // SAFETY: `obj` is a live object.
+    unsafe { buffer_source_parts(obj.as_raw()) }.is_some()
+}
+
+/// Call `f` with the bytes of `obj` if it is a `BufferSource` (see [`is_buffer_source`]), or
+/// return `None`. See the [module docs](self#byte-access).
+pub fn with_buffer_source_bytes<R>(
+    obj: Object<'_>,
+    f: impl FnOnce(&[u8]) -> R + Send,
+) -> Option<R> {
+    // SAFETY: `obj` is a live object, and `f` can't run a GC or detach a buffer.
+    unsafe { buffer_source_parts(obj.as_raw()) }.map(|parts| f(unsafe { slice_from_parts(parts) }))
+}
+
+/// A copy of the bytes of `obj` if it is a `BufferSource` (see [`is_buffer_source`]), or `None`.
+/// Failing to allocate the copy reports out of memory.
+pub fn copy_buffer_source_bytes(
+    scope: &Scope<'_>,
+    obj: Object<'_>,
+) -> Result<Option<Vec<u8>>, ExnThrown> {
+    match with_buffer_source_bytes(obj, try_copy) {
+        Some(copy) => copy_or_report(scope, copy).map(Some),
+        None => Ok(None),
+    }
+}
+
 /// A copy of `bytes`, or `None` if allocating it fails.
 pub fn try_copy(bytes: &[u8]) -> Option<Vec<u8>> {
     let mut copy = Vec::new();
@@ -1091,6 +1121,29 @@ unsafe fn shared_array_buffer_length_and_data(obj: *mut JSObject) -> (*mut u8, u
     (data, length)
 }
 
+/// The data pointer and byte length of `obj` if it is an `ArrayBuffer`, a `SharedArrayBuffer` or an
+/// `ArrayBufferView`, or `None`.
+///
+/// # Safety
+///
+/// `obj` must be a live object. The returned pointer is valid only until the next GC or detach.
+unsafe fn buffer_source_parts(obj: *mut JSObject) -> Option<(*mut u8, usize)> {
+    if JS::IsArrayBufferObject(obj) {
+        return Some(array_buffer_length_and_data(obj));
+    }
+    if JS::IsSharedArrayBufferObject(obj) {
+        return Some(shared_array_buffer_length_and_data(obj));
+    }
+    if mozjs::jsapi::JS_IsArrayBufferViewObject(obj) {
+        let length = mozjs::jsapi::JS_GetArrayBufferViewByteLength(obj);
+        let mut is_shared = false;
+        let nogc = JS::AutoRequireNoGC { _address: 0 };
+        let data = mozjs::jsapi::JS_GetArrayBufferViewData(obj, &mut is_shared, &nogc);
+        return Some((data.cast(), length));
+    }
+    None
+}
+
 /// The slice of `len` elements at `ptr`, or an empty slice if `ptr` is null or `len` is 0.
 ///
 /// # Safety
@@ -1117,6 +1170,11 @@ unsafe fn slice_from_parts_mut<'a, T>((ptr, len): (*mut T, usize)) -> &'a mut [T
     } else {
         std::slice::from_raw_parts_mut(ptr, len)
     }
+}
+
+/// A copy of `bytes`. Failing to allocate it reports out of memory.
+pub fn copy_slice_or_report(scope: &Scope<'_>, bytes: &[u8]) -> Result<Vec<u8>, ExnThrown> {
+    copy_or_report(scope, try_copy(bytes))
 }
 
 /// Returns `copy`, or, if it is `None`, an out-of-memory error reported on `scope`.

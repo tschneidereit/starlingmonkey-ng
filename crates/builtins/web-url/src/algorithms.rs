@@ -25,10 +25,8 @@ pub(crate) fn api_url_parser(url: &str, base: Option<&str>) -> Option<Url> {
 }
 
 /// <https://url.spec.whatwg.org/#concept-urlencoded-parser>
-pub(crate) fn urlencoded_parse(input: &str) -> Vec<(String, String)> {
-    form_urlencoded::parse(input.as_bytes())
-        .into_owned()
-        .collect()
+pub fn urlencoded_parse(input: &[u8]) -> Vec<(String, String)> {
+    form_urlencoded::parse(input).into_owned().collect()
 }
 
 /// <https://url.spec.whatwg.org/#concept-urlencoded-serializer>

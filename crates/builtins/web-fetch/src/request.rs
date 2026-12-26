@@ -9,6 +9,7 @@ use super::{
 };
 use crate::body_mixin::BodyInit;
 use crate::body_mixin::BodyStorage;
+use crate::content_coding::HostBody;
 use crate::incoming_body::HostBackedBodyOwner;
 use core_runtime::config;
 use core_runtime::{webidl_dictionary, webidl_interface, webidl_methods, webidl_union};
@@ -239,6 +240,9 @@ fn parse_received_url(input: &str) -> Option<Url> {
         parse_url(target, Some(base))
     })
 }
+
+/// The [default `User-Agent` value](https://fetch.spec.whatwg.org/#default-user-agent-value).
+const USER_AGENT: &str = "StarlingMonkey";
 
 /// Returns `init` if present, unless it has no present member.
 fn request_init_if_not_empty(init: Option<RequestInit>) -> Option<RequestInit> {
@@ -615,7 +619,9 @@ impl Request {
         // Step 35: If either _init_["`body`"] `exists` and is non-null or _inputBody_ is
         //     non-null, and _request_’s `method` is `GET` or `HEAD`, then `throw` a
         //     `TypeError`.
-        let init_body_given = init.as_ref().is_some_and(|i| i.body.is_some());
+        let init_body_given = init
+            .as_ref()
+            .is_some_and(|i| matches!(i.body, Some(Some(_))));
         let method_forbids_body = {
             let method = &self.data().request.method;
             method == "GET" || method == "HEAD"
@@ -630,7 +636,7 @@ impl Request {
         let mut init_body: Option<Body> = None;
         let mut init_stream: Option<ReadableStream<'_>> = None;
         // Step 37: If _init_["`body`"] `exists` and is non-null, then:
-        if let Some(body_value) = init.as_mut().and_then(|i| i.body.take()) {
+        if let Some(body_value) = init.as_mut().and_then(|i| i.body.take()).flatten() {
             // Step 37.1: Let _bodyWithType_ be the result of `extracting` _init_["`body`"], with
             //     `_keepalive_` set to _request_’s `keepalive`.
             let keepalive = self.data().request.keepalive;
@@ -776,7 +782,10 @@ impl Request {
         Ok(Self {
             request: record,
             body: BodyStorage {
-                host: body,
+                host: body.map(|body| HostBody {
+                    body,
+                    codings: Vec::new(),
+                }),
                 ..BodyStorage::new(body_record, None)
             },
             headers: Heap::from(headers),
@@ -1019,13 +1028,13 @@ impl Request {
 impl Request<'_> {
     /// Build the [`platform::http::Request`] for sending this request.
     ///
-    /// An in-memory byte source is sent as its bytes; an unread host body (an incoming server
-    /// request's forwarded body) is handed straight through; a `ReadableStream` body goes through
-    /// [`crate::outgoing_body::outgoing_body_from_stream`].
+    /// An in-memory byte source is sent as its bytes. An unread host body, which an incoming server
+    /// request has, is passed on unread. A `ReadableStream` body is pumped.
     pub(crate) fn platform_request(&self, scope: &Scope<'_>) -> platform::http::Request {
         let method = self.data().request.method.clone();
         let url = self.data().request.current_url().to_string();
         let mut has_accept = false;
+        let mut has_user_agent = false;
         let mut has_content_length = false;
 
         let request_headers = self.data().headers.get(scope);
@@ -1036,6 +1045,8 @@ impl Request<'_> {
             .map(|(name, value)| {
                 if name.eq_ignore_ascii_case("accept") {
                     has_accept = true;
+                } else if name.eq_ignore_ascii_case("user-agent") {
+                    has_user_agent = true;
                 } else if name.eq_ignore_ascii_case("content-length") {
                     has_content_length = true;
                 }
@@ -1048,6 +1059,12 @@ impl Request<'_> {
         // [inlined fetch] Step 12.4: `Append` (`Accept`, _value_) to _request_'s `header list`.
         if !has_accept {
             headers.push(("Accept".to_string(), "*/*".to_string()));
+        }
+        // [inlined `HTTP-network-or-cache fetch`](https://fetch.spec.whatwg.org/#concept-http-network-or-cache-fetch):
+        // if the `header list` `does not contain` `User-Agent`, then `append` (`User-Agent`, `default
+        // User-Agent value`).
+        if !has_user_agent {
+            headers.push(("User-Agent".to_string(), USER_AGENT.to_string()));
         }
         // [inlined `HTTP-network-or-cache fetch`](https://fetch.spec.whatwg.org/#concept-http-network-or-cache-fetch):
         // if the body is null and the method is `POST` or `PUT`,
@@ -1087,6 +1104,10 @@ impl BodyMixin for Request<'_> {
     const UNUSABLE_MESSAGE: &'static std::ffi::CStr = c"Request body is unusable";
     const TEXT_STREAM_UNSUPPORTED: &'static std::ffi::CStr =
         c"Request.textStream() is not yet supported";
+
+    fn headers_object<'r>(&self, scope: &'r Scope<'_>) -> Headers<'r> {
+        self.headers(scope)
+    }
 }
 
 impl HostBackedBodyOwner for Request<'_> {
@@ -1104,7 +1125,7 @@ impl HostBackedBodyOwner for Request<'_> {
 pub struct RequestInit<'a> {
     pub method: Option<String>,
     pub headers: Option<HeadersInit>,
-    pub body: Option<BodyInit<'a>>,
+    pub body: Option<Option<BodyInit<'a>>>,
     pub referrer: Option<String>,
     pub referrer_policy: Option<ReferrerPolicy>,
     pub mode: Option<RequestMode>,

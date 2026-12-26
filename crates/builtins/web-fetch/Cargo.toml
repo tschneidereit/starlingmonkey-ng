@@ -16,9 +16,12 @@ debugmozjs = ["js/debugmozjs", "libstarling/debugmozjs"]
 
 [dependencies]
 bytes.workspace = true
+compression.workspace = true
 core-runtime.workspace = true
 data-url.workspace = true
 js.workspace = true
+memchr.workspace = true
+percent-encoding.workspace = true
 platform.workspace = true
 smallvec.workspace = true
 url.workspace = true

@@ -278,7 +278,7 @@ fn take_untouched_handle(
     // Every `stream<u8>` type has the same canonical ABI representation, so a
     // `stream<u8>` of any type, or a `fetch` body, is passed on as it is.
     if elem_is_u8(wit_stream(index as usize).ty()) {
-        let bytes = take_untouched_reader::<IncomingBody>(scope, stream)?;
+        let bytes = take_untouched_reader::<IncomingBody>(scope, stream, |_| true)?;
         return Some(bytes.into_stream().take_handle());
     }
     let state = stream.native_source(scope)?.cast::<IncomingStream>().ok()?;

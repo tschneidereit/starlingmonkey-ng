@@ -27,24 +27,22 @@ use js::value;
 use js::{Function, Promise, Uint8Array};
 
 /// The completion of a read-all-bytes drain (the caller's `successSteps`):
-/// receives the payload value given to [`read_all_bytes`] and the assembled
-/// bytes, and returns the value the result promise resolves with (or throws to
-/// reject it).
+/// receives the assembled bytes, and returns the value the result promise
+/// resolves with (or throws to reject it). It isn't traced, so it must not hold
+/// GC things.
 pub type ReadAllBytesComplete =
-    for<'r> fn(&'r Scope<'r>, HandleValue<'_>, Vec<u8>) -> Result<HandleValue<'r>, ExnThrown>;
+    Box<dyn for<'r> FnOnce(&'r Scope<'r>, Vec<u8>) -> Result<HandleValue<'r>, ExnThrown>>;
 
 /// State threaded through the read loop: the reader being drained, the bytes
-/// accumulated so far, the promise to settle, and the native success callback
-/// (plus its payload value) to run on the complete byte sequence once the
-/// stream closes. The stream erroring rejects the result promise directly with
-/// the stream's error.
+/// accumulated so far, the promise to settle, and the native success callback to
+/// run on the complete byte sequence once the stream closes. The stream erroring
+/// rejects the result promise directly with the stream's error.
 #[jsclass(hidden)]
 pub(crate) struct ReadAllBytesState {
     reader: Heap<DefaultReaderImpl>,
     promise: Heap<js::promise::Promise>,
     #[no_trace]
     on_complete: Option<ReadAllBytesComplete>,
-    payload: Heap<Value>,
     #[no_trace]
     bytes: Vec<u8>,
     /// The deferred-read callback (payload = this state object), allocated in
@@ -57,17 +55,11 @@ pub(crate) struct ReadAllBytesState {
 
 #[jsmethods]
 impl ReadAllBytesState {
-    fn new(
-        reader: DefaultReader,
-        promise: Promise,
-        on_complete: ReadAllBytesComplete,
-        payload: HandleValue,
-    ) -> Self {
+    fn new(reader: DefaultReader, promise: Promise, on_complete: ReadAllBytesComplete) -> Self {
         Self {
             reader: Heap::from(reader),
             promise: Heap::from(promise),
             on_complete: Some(on_complete),
-            payload: Heap::from(payload.get()),
             bytes: Vec::new(),
             read_next_fn: None,
         }
@@ -77,17 +69,16 @@ impl ReadAllBytesState {
 /// `Read all bytes` from a default reader for `stream`, returning a promise that
 /// settles with the result of `on_complete` applied to the assembled bytes (or
 /// rejects if the stream errors, a chunk is not a `Uint8Array`, or `on_complete`
-/// throws). `payload` is handed back to `on_complete` unchanged.
+/// throws).
 pub fn read_all_bytes<'r>(
     scope: &'r Scope<'_>,
     stream: ReadableStream<'_>,
     on_complete: ReadAllBytesComplete,
-    payload: HandleValue<'_>,
 ) -> Result<Promise<'r>, ExnThrown> {
     let promise = Promise::new_pending(scope)?;
     // The reader is never released, so the stream stays locked afterwards.
     let reader = acquire_readable_stream_default_reader(scope, &stream)?;
-    let state = ReadAllBytesState::new(scope, reader, promise, on_complete, payload)?;
+    let state = ReadAllBytesState::new(scope, reader, promise, on_complete)?;
     let read_next_fn = Function::new_callback(scope, c"", 0, read_next_microtask, state)?;
     state.data_mut().read_next_fn.set(read_next_fn);
     read_next(scope, state);
@@ -174,11 +165,11 @@ pub(crate) fn read_all_bytes_close_steps(
     let bytes = std::mem::take(&mut state.data_mut().bytes);
     let promise = state.data().promise.get(scope);
     let on_complete = state
-        .data()
+        .data_mut()
         .on_complete
-        .expect("state is always created with a completion");
-    let payload = state.data().payload.get(scope);
-    match on_complete(scope, payload, bytes) {
+        .take()
+        .expect("the stream closes once");
+    match on_complete(scope, bytes) {
         Ok(value) => promise.resolve(scope, value),
         Err(_) => promise.reject_with_pending(scope),
     }

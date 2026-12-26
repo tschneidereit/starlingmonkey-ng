@@ -22,16 +22,22 @@ exclude = ["crown"]
 resolver = "2"
 
 [workspace.dependencies]
+aes = "0.9"
 async-task = "4.7.1"
 bitflags = "2"
 brotli = { version = "8", default-features = false, features = ["std"] }
 bytes = "1"
+cbc = "0.2"
+cipher = "0.5"
 clap = { version = "4.5.60", features = ["derive"] }
 compression = { path = "crates/compression" }
 core-runtime = { path = "crates/core-runtime" }
+ctr = "0.10"
 dap-framing = { path = "crates/dap-framing" }
 data-url = "0.3"
+digest = { version = "0.11", features = ["alloc"] }
 debugger = { path = "crates/debugger" }
+ed25519-dalek = { version = "3", default-features = false, features = ["fast", "zeroize"] }
 encoding_rs = "0.8"
 event-listener = "5"
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
@@ -40,24 +46,43 @@ futures-channel = "0.3"
 futures-lite = "2"
 futures-util = "0.3"
 getrandom = "0.4"
+ghash = "0.6"
 heck = "0.5"
+hkdf = { version = "0.13", default-features = false }
+hmac = { version = "0.13", default-features = false }
 http = "1"
 http-body = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 js = { path = "crates/js" }
+k256 = { version = "0.14", default-features = false, features = ["alloc", "ecdh", "ecdsa", "precomputed-tables"] }
 libstarling = { path = "crates/libstarling" }
+memchr = "2.7"
 oxc_resolver = "11"
+p256 = { version = "0.14", default-features = false, features = ["alloc", "ecdh", "ecdsa", "precomputed-tables"] }
+p384 = { version = "0.14", default-features = false, features = ["alloc", "ecdh", "ecdsa", "precomputed-tables"] }
+# 0.14.0 allowed `ecdsa` 0.17.0, whose P-521 signatures of long digests reused nonces.
+p521 = { version = "0.14.1", default-features = false, features = ["alloc", "ecdh", "ecdsa", "precomputed-tables"] }
+pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
 percent-encoding = "2"
+pkcs1 = { version = "0.8", default-features = false, features = ["alloc"] }
+pkcs8 = { version = "0.11", default-features = false, features = ["alloc"] }
 platform = { path = "crates/platform" }
+# The `precomputed-tables` of the curve crates need `std`. Their own `std` features would also add
+# `getrandom`, which doesn't support wasm32-wasip3.
+primeorder = { version = "0.14", default-features = false, features = ["std"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
+rsa = { version = "0.10", default-features = false, features = ["hazmat", "pkcs1v15"] }
 ruzstd = "0.9"
 # Native TLS uses aws-lc-rs, the provider reqwest already builds. See `platform::tls`.
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
+sec1 = { version = "0.8", default-features = false, features = ["alloc", "der"] }
 semver = "1.0.28"
 serde_json = "1.0.151"
 serve-test-support = { path = "crates/serve-test-support" }
+sha1 = "0.11"
+sha2 = "0.11"
 slab = "0.4.12"
 smallvec = "1.16"
 starling-macro = { path = "crates/starling-macro" }
@@ -75,6 +100,7 @@ wit-bindgen = { version = "0.64.0", default-features = false, features = ["macro
 wit-bridge = { path = "crates/wit-bridge" }
 wit-name-mapping = { path = "crates/wit-name-mapping" }
 wpt-support = { path = "crates/wpt-support" }
+x25519-dalek = { version = "3", default-features = false, features = ["zeroize"] }
 
 # Builtins
 fetch-event = { path = "crates/builtins/fetch-event" }
@@ -103,6 +129,56 @@ lto = false
 # `mozjs_sys` picks its prebuilt `debugmozjs` archive by opt-level, and only `-O3` archives are
 # published. Any other level falls back to building SpiderMonkey from source.
 [profile.dev.package.mozjs_sys]
+opt-level = 3
+
+# Key derivation runs these hash functions hundreds of thousands of times.
+[profile.dev.package.sha1]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+# AES-GCM runs these for every block of a message.
+[profile.dev.package.aes]
+opt-level = 3
+
+[profile.dev.package.polyval]
+opt-level = 3
+
+# The arithmetic of RSA and of the elliptic curves.
+[profile.dev.package.crypto-bigint]
+opt-level = 3
+
+[profile.dev.package.crypto-primes]
+opt-level = 3
+
+[profile.dev.package.rsa]
+opt-level = 3
+
+[profile.dev.package.primeorder]
+opt-level = 3
+
+[profile.dev.package.primefield]
+opt-level = 3
+
+[profile.dev.package.p256]
+opt-level = 3
+
+[profile.dev.package.p384]
+opt-level = 3
+
+[profile.dev.package.p521]
+opt-level = 3
+
+[profile.dev.package.k256]
+opt-level = 3
+
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+
+# The generic code of the key derivations and of the modes of AES is instantiated in this crate. It
+# takes most of the time of an operation if it isn't optimized.
+[profile.dev.package.web-globals]
 opt-level = 3
 
 # A `]` in the hostname of a pattern without an earlier `[` makes the crate's unsigned bracket depth

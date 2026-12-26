@@ -1,0 +1,8 @@
+{
+  "CryptoKey.algorithm getter returns cached object": {
+    "status": "PASS"
+  },
+  "CryptoKey.usages getter returns cached object": {
+    "status": "PASS"
+  }
+}

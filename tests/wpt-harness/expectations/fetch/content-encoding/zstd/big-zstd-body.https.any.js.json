@@ -1,0 +1,8 @@
+{
+  "large zstd data should be decompressed successfully": {
+    "status": "PASS"
+  },
+  "large zstd data should be decompressed successfully with byte stream": {
+    "status": "PASS"
+  }
+}

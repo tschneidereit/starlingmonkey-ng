@@ -1,0 +1,11 @@
+{
+  "Consume empty response.formData() as FormData": {
+    "status": "PASS"
+  },
+  "Consume empty request.formData() as FormData": {
+    "status": "PASS"
+  },
+  "Consume multipart/form-data headers case-insensitively": {
+    "status": "PASS"
+  }
+}

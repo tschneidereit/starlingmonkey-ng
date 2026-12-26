@@ -1,0 +1,11 @@
+{
+  "Non-secure context window does not have access to crypto.subtle": {
+    "status": "FAIL"
+  },
+  "Non-secure context window does not have access to SubtleCrypto": {
+    "status": "FAIL"
+  },
+  "Non-secure context window does not have access to CryptoKey": {
+    "status": "FAIL"
+  }
+}

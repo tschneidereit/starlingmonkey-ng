@@ -1004,3 +1004,156 @@ fn header_values_are_isomorphic_decoded_from_the_wire() {
     ));
     assert_eq!(out, "62,e6,74,65");
 }
+
+/// `"hello "` 20 times, compressed with gzip.
+const GZIP_HELLO: &[u8] =
+    b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\xcb\x48\xcd\xc9\xc9\x57\xc8\xa0\
+    \x3b\x09\x00\x2f\xfa\xf8\x48\x78\x00\x00\x00";
+
+/// Start a server that replies to the first request with [`GZIP_HELLO`] with a `Content-Encoding`
+/// of gzip, and to the second one with `ok`. Returns its URL, and a receiver of the head and the
+/// decoded chunked body of the second request.
+fn start_gzip_then_capture_server() -> (String, std::sync::mpsc::Receiver<(String, Vec<u8>)>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let _ = stream.read(&mut [0u8; 4096]);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                GZIP_HELLO.len()
+            );
+            let _ = stream.write_all(&[head.as_bytes(), GZIP_HELLO].concat());
+        }
+        if let Ok((mut stream, _)) = listener.accept() {
+            // Note: long timeout because GC_ZEAL can make things real slow.
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                .ok();
+            let mut request = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !request.ends_with(b"0\r\n\r\n") {
+                match stream.read(&mut buf) {
+                    Ok(count) if count > 0 => request.extend_from_slice(&buf[..count]),
+                    _ => break,
+                }
+            }
+            let end = request
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .unwrap_or(0)
+                + 4;
+            let head = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+            let _ = tx.send((head, decode_chunked(&request[end..])));
+            let _ = stream.write_all(&ok("ok"));
+        }
+    });
+    (format!("http://127.0.0.1:{port}/"), rx)
+}
+
+#[test]
+fn a_response_body_is_decoded_and_keeps_its_headers() {
+    let (url, _rx) = start_gzip_then_capture_server();
+    let out = run_and_get_out(&format!(
+        r#"
+        (async () => {{
+            const response = await fetch("{url}");
+            const {{ headers }} = response;
+            const text = await response.clone().text();
+            const bytes = await response.bytes();
+            globalThis.__out = [text === "hello ".repeat(20), bytes.length,
+                headers.get("content-encoding"), headers.get("content-length")].join();
+        }})().catch(e => {{ globalThis.__out = "error:" + e; }});
+        "#
+    ));
+    assert_eq!(out, format!("true,120,gzip,{}", GZIP_HELLO.len()));
+}
+
+#[test]
+fn an_untouched_encoded_body_is_forwarded_as_received_with_its_coding() {
+    let (url, rx) = start_gzip_then_capture_server();
+    let out = run_and_get_out(&format!(
+        r#"
+        (async () => {{
+            const {{ body }} = await fetch("{url}");
+            const response = await fetch("{url}", {{ method: "POST", body, duplex: "half",
+                headers: {{ "Content-Encoding": "gzip" }} }});
+            globalThis.__out = await response.text();
+        }})().catch(e => {{ globalThis.__out = "error:" + e; }});
+        "#
+    ));
+    assert_eq!(out, "ok");
+    let (head, body) = rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+    assert!(head.contains("content-encoding: gzip"), "{head}");
+    assert_eq!(body, GZIP_HELLO);
+}
+
+#[test]
+fn an_encoded_body_is_forwarded_decoded_without_its_coding() {
+    let (url, rx) = start_gzip_then_capture_server();
+    let out = run_and_get_out(&format!(
+        r#"
+        (async () => {{
+            const {{ body }} = await fetch("{url}");
+            const response = await fetch("{url}", {{ method: "POST", body, duplex: "half" }});
+            globalThis.__out = await response.text();
+        }})().catch(e => {{ globalThis.__out = "error:" + e; }});
+        "#
+    ));
+    assert_eq!(out, "ok");
+    let (_, body) = rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+    assert_eq!(body, "hello ".repeat(20).as_bytes());
+}
+
+#[test]
+fn a_form_data_body_round_trips() {
+    let out = run_and_get_out(
+        r#"
+        (async () => {
+            const form = new FormData();
+            form.append("a\n\"b", "1\n2");
+            form.append("file", new Blob(["\u00ff\r\n--x"], { type: "text/x-test" }), "n\u00e4me.txt");
+            const request = new Request("http://localhost/", { method: "POST", body: form });
+            const type = request.headers.get("content-type");
+            const parsed = await request.formData();
+            const file = parsed.get("file");
+            globalThis.__out = JSON.stringify([type.startsWith("multipart/form-data; boundary="),
+                parsed.get("a\r\n\"b"), file.name, file.type, await file.text()]);
+        })().catch(e => { globalThis.__out = "error:" + e; });
+        "#,
+    );
+    assert_eq!(
+        out,
+        r#"[true,"1\r\n2","näme.txt","text/x-test","ÿ\r\n--x"]"#
+    );
+}
+
+#[test]
+fn a_user_agent_is_sent_unless_the_request_has_one() {
+    for (init, expected) in [
+        ("{}", "\r\nuser-agent: starlingmonkey\r\n"),
+        (
+            r#"{ headers: { "User-Agent": "own" } }"#,
+            "\r\nuser-agent: own\r\n",
+        ),
+    ] {
+        let (url, rx) = start_byte_capture_server(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+        );
+        let out = run_and_get_out(&format!(
+            r#"
+            globalThis.__out = "pending";
+            fetch("{url}", {init})
+                .then(r => r.text())
+                .then(t => {{ globalThis.__out = t; }})
+                .catch(e => {{ globalThis.__out = "error:" + e; }});
+            "#
+        ));
+        assert_eq!(out, "ok");
+        let request = rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+        let request = String::from_utf8_lossy(&request).to_ascii_lowercase();
+        assert!(request.contains(expected), "{request}");
+        assert_eq!(request.matches("user-agent").count(), 1, "{request}");
+    }
+}

@@ -5,6 +5,9 @@
 //! The `Body` interface mixin, which both `Request` and `Response` include.
 
 use crate::algorithms::{self, Body, BodySource, ConsumeType};
+use crate::content_coding::{Coding, HostBody};
+use crate::form_data::FormData;
+use crate::headers::Headers;
 use crate::incoming_body::{consume_host_body, materialize_host_body, HostBackedBodyOwner};
 use core_runtime::webidl_union;
 use js::error::{throw_type_error, ExnThrown};
@@ -12,7 +15,6 @@ use js::gc::handle::Heap;
 use js::gc::scope::Scope;
 use js::prelude::HandleValue;
 use js::{ArrayBuffer, ArrayBufferView, Promise};
-use platform::http::IncomingBody;
 use std::ffi::CStr;
 use web_streams::readable::native_byte_source::NativeByteSourceImpl;
 use web_streams::readable::readable_stream::ReadableStream;
@@ -31,7 +33,11 @@ pub(crate) struct BodyStorage {
     pub(crate) stream: Option<Heap<ReadableStreamImpl>>,
     /// The body as received from the host, until the first of `consume`/`.body` takes it.
     #[no_trace]
-    pub(crate) host: Option<IncomingBody>,
+    pub(crate) host: Option<HostBody>,
+    /// The content codings that are decoded when the body is read, if it was received by `fetch`.
+    /// A clone has the codings of the original, whose decoded bytes it shares.
+    #[no_trace]
+    pub(crate) codings: Vec<Coding>,
     /// The `.body` stream's native host source, kept so an abort can cancel an in-flight host
     /// read. Set when `.body` materializes a host-backed stream.
     pub(crate) source: Option<Heap<NativeByteSourceImpl>>,
@@ -72,7 +78,7 @@ pub enum BodyInit<'a> {
     Blob(web_files::blob::Blob<'a>),
     ArrayBuffer(ArrayBuffer<'a>),
     ArrayBufferView(ArrayBufferView<'a>),
-    // FormData, // Not yet supported.
+    FormData(FormData<'a>),
     URLSearchParams(URLSearchParams<'a>),
     USVString(String),
 }
@@ -88,6 +94,9 @@ pub(crate) trait BodyMixin: HostBackedBodyOwner + Sized {
 
     /// The `TypeError` message for the not-yet-supported `textStream()`.
     const TEXT_STREAM_UNSUPPORTED: &'static CStr;
+
+    /// The `Headers` object of this object.
+    fn headers_object<'r>(&self, scope: &'r Scope<'_>) -> Headers<'r>;
 
     /// Mark the body's byte source as read — the `disturbed` of the stream it
     /// would have materialized into.
@@ -150,7 +159,7 @@ pub(crate) trait BodyMixin: HostBackedBodyOwner + Sized {
             // fully read by `text()`/…; a fresh full-content stream here would let the body be
             // read twice.
             BodySource::Bytes(_) if body.source_disturbed => ReadableStream::new_consumed(scope)?,
-            BodySource::Bytes(bytes) => ReadableStream::from_bytes(scope, bytes)?,
+            BodySource::Bytes(bytes) => ReadableStream::from_bytes_with_byte_reading(scope, bytes)?,
             // No stream and a null source: `extract a body` never produces this, so there is no
             // body to expose.
             BodySource::Null => return Ok(None),
@@ -211,7 +220,8 @@ pub(crate) trait BodyMixin: HostBackedBodyOwner + Sized {
         // Step 1: Return the result of running `consume body` with `this` and the following step
         //     given a `byte sequence` _bytes_: return a `Blob` whose contents are _bytes_ and
         //     whose `type` attribute is the result of `get the MIME type` with `this`.
-        self.consume(scope, ConsumeType::Blob)
+        let mime_type = algorithms::get_the_mime_type(scope, self);
+        self.consume(scope, ConsumeType::Blob(mime_type))
     }
 
     /// <https://fetch.spec.whatwg.org/#dom-body-bytes>
@@ -225,25 +235,10 @@ pub(crate) trait BodyMixin: HostBackedBodyOwner + Sized {
 
     /// <https://fetch.spec.whatwg.org/#dom-body-formdata>
     fn form_data<'r>(&self, scope: &'r Scope<'_>) -> Result<Promise<'r>, ExnThrown> {
-        // Step 1: Let _mimeType_ be the result of `get the MIME type` with `this`.
-        // Step 2: If _mimeType_ is non-null, then switch on _mimeType_’s `essence` and run the
-        //     corresponding steps:
-        // Step 2 "`multipart/form-data`".1: Parse _bytes_, using the value of the `boundary`
-        //     parameter from _mimeType_, per the rules set forth in Returning Values from Forms:
-        //     multipart/form-data. `[RFC7578]` ...
-        // Step 2 "`multipart/form-data`".2: If that fails for some reason, then `throw` a
-        //     `TypeError`.
-        // Step 2 "`multipart/form-data`".3: Return a new `FormData`` object, appending each
-        //     `entry`, resulting from the parsing operation, to its `entry list`.
-        // Step 2 "`application/x-www-form-urlencoded`".1: Let _entries_ be the result of `parsing`
-        //     _bytes_.
-        // Step 2 "`application/x-www-form-urlencoded`".2: Return a new ``FormData`` object whose
-        //     `entry list` is _entries_.
-        // Step 3: `Throw` a ``TypeError``.
-        // ``FormData`` is not yet available in this runtime; the body is still consumed (disturbing
-        // it) per `consume body`, then the conversion rejects. The full `multipart/form-data`
-        // parsing rules land with it.
-        self.consume(scope, ConsumeType::FormData)
+        // The `formData()` method steps are to return the result of running `consume body` with
+        //     `this` and the steps in [`FormData::from_body`] given a `byte sequence` _bytes_.
+        let mime_type = algorithms::get_the_mime_type(scope, self);
+        self.consume(scope, ConsumeType::FormData(mime_type))
     }
 
     /// <https://fetch.spec.whatwg.org/#dom-body-json>

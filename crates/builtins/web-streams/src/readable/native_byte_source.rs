@@ -176,6 +176,17 @@ impl NativeByteSource<'_> {
         self.settle_deferred_pull(scope, CloseStream::No);
     }
 
+    /// Whether no read has started and the reader is an `R` for which `accept` returns `true`.
+    fn has_untouched_reader<R: ByteReader>(&self, accept: impl FnOnce(&R) -> bool) -> bool {
+        let data = self.data();
+        !data.pulled
+            && data
+                .reader
+                .as_ref()
+                .and_then(|reader| reader.as_any().downcast_ref::<R>())
+                .is_some_and(accept)
+    }
+
     /// Resolve a deferred pull, if there is one, and close the stream if `close` is
     /// [`CloseStream::Yes`].
     fn settle_deferred_pull(&self, scope: &Scope<'_>, close: CloseStream) {
@@ -190,8 +201,16 @@ impl NativeByteSource<'_> {
     }
 }
 
+/// Whether [`take_untouched_reader`] can take a reader of `stream` that is an `R`.
+pub fn has_untouched_reader<R: ByteReader>(scope: &Scope<'_>, stream: &ReadableStream<'_>) -> bool {
+    stream
+        .native_source(scope)
+        .and_then(|source| source.cast::<NativeByteSource>().ok())
+        .is_some_and(|source| source.has_untouched_reader::<R>(|_| true))
+}
+
 /// Take the reader of the [`NativeByteSource`] of `stream` if no read has started and the reader
-/// is an `R`.
+/// is an `R` for which `accept` returns `true`.
 ///
 /// `stream` is the source's own stream, or the readable end of an identity `TransformStream` to
 /// which that stream is piped. The source's stream closes right away if a pull is waiting for
@@ -200,19 +219,16 @@ impl NativeByteSource<'_> {
 pub fn take_untouched_reader<R: ByteReader>(
     scope: &Scope<'_>,
     stream: &ReadableStream<'_>,
+    accept: impl FnOnce(&R) -> bool,
 ) -> Option<R> {
     let source = stream
         .native_source(scope)?
         .cast::<NativeByteSource>()
         .ok()?;
-    if source.data().pulled {
+    if !source.has_untouched_reader(accept) {
         return None;
     }
     let reader = source.data_mut().reader.take()?;
-    if !reader.as_any().is::<R>() {
-        source.data_mut().reader = Some(reader);
-        return None;
-    }
     let reader = *reader
         .into_any()
         .downcast::<R>()

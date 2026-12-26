@@ -1,10 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0-WITH-LLVM-exception
 
-//! The `crypto` global's random number generation: `getRandomValues` and `randomUUID`.
-//!
-//! <https://w3c.github.io/webcrypto/#crypto-interface>. `subtle` isn't implemented.
+//! The `crypto` global. <https://w3c.github.io/webcrypto/#crypto-interface>
+
+pub mod aes;
+pub mod asymmetric;
+pub mod digest;
+pub mod ec;
+mod key;
+pub mod rsa;
+mod subtle;
 
 use core_runtime::{webidl_interface, webidl_methods};
+use js::error::TypeError;
 use js::gc::scope::Scope;
 use js::Object;
 
@@ -15,6 +22,13 @@ pub struct Crypto {}
 
 #[webidl_methods]
 impl Crypto {
+    /// <https://w3c.github.io/webcrypto/#Crypto-attribute-subtle>
+    #[getter]
+    fn subtle<'r>(&self, scope: &'r Scope<'_>) -> Result<Object<'r>, TypeError> {
+        js::class::realm_object::<SubtleCryptoInstance>(scope)
+            .ok_or_else(|| TypeError("crypto.subtle isn't registered".into()))
+    }
+
     /// <https://w3c.github.io/webcrypto/#Crypto-method-getRandomValues>
     #[method]
     fn get_random_values(
@@ -54,9 +68,20 @@ impl Crypto {
     }
 }
 
-/// Register the `Crypto` class on `global` and install the `crypto` instance on it.
+/// The realm object marker of `crypto.subtle`.
+struct SubtleCryptoInstance;
+
+/// Register the `Crypto`, `SubtleCrypto` and `CryptoKey` classes on `global` and install the
+/// `crypto` instance on it.
 pub fn add_to_global<'s>(scope: &'s Scope<'_>, global: Object<'s>) {
     Crypto::add_to_global(scope, global);
+    key::CryptoKey::add_to_global(scope, global);
+    subtle::SubtleCrypto::add_to_global(scope, global);
+    let subtle = js::class::create_instance_with::<subtle::SubtleCryptoImpl>(scope, |_| {
+        subtle::SubtleCryptoImpl {}
+    })
+    .expect("failed to allocate the crypto.subtle object");
+    js::class::register_realm_object::<SubtleCryptoInstance>(scope, *subtle);
     let crypto = js::class::create_instance_with::<CryptoImpl>(scope, |_| CryptoImpl {})
         .expect("failed to allocate the crypto object");
     global

@@ -15,13 +15,35 @@ test = false
 debugmozjs = ["js/debugmozjs", "libstarling/debugmozjs"]
 
 [dependencies]
+aes.workspace = true
 bitflags.workspace = true
+cbc.workspace = true
+cipher.workspace = true
 core-runtime.workspace = true
+ctr.workspace = true
 data-url.workspace = true
+digest.workspace = true
+ed25519-dalek.workspace = true
+ghash.workspace = true
+hkdf.workspace = true
+hmac.workspace = true
 js.workspace = true
+k256.workspace = true
+p256.workspace = true
+p384.workspace = true
+p521.workspace = true
+pbkdf2.workspace = true
+pkcs1.workspace = true
+pkcs8.workspace = true
 platform.workspace = true
+primeorder.workspace = true
+rsa.workspace = true
+sec1.workspace = true
+sha1.workspace = true
+sha2.workspace = true
 smallvec.workspace = true
 url.workspace = true
+x25519-dalek.workspace = true
 
 [dev-dependencies]
 libstarling.workspace = true

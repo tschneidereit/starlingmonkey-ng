@@ -2,6 +2,7 @@
 
 //! <https://w3c.github.io/FileAPI/#file-section>
 
+use bytes::Bytes;
 use core_runtime::{webidl_dictionary, webidl_interface, webidl_methods};
 use js::error::ExnThrown;
 use js::gc::scope::Scope;
@@ -18,12 +19,30 @@ pub struct FilePropertyBag {
 /// <https://w3c.github.io/FileAPI/#file-section>
 #[webidl_interface(extends = Blob)]
 pub struct File {
-    parent: BlobImpl,
+    pub parent: BlobImpl,
     /// <https://w3c.github.io/FileAPI/#dfn-name>
     #[no_trace]
-    name: String,
+    pub name: String,
     /// <https://w3c.github.io/FileAPI/#dfn-lastModified>
-    last_modified: i64,
+    pub last_modified: i64,
+}
+
+impl File<'_> {
+    /// A new `File` object of `bytes`, named `name`, whose type is `file_type`. It was last
+    /// modified at `last_modified`, in milliseconds since the Unix Epoch, or now if that is `None`.
+    pub fn create<'r>(
+        scope: &'r Scope<'_>,
+        bytes: Bytes,
+        file_type: String,
+        name: String,
+        last_modified: Option<i64>,
+    ) -> Result<File<'r>, ExnThrown> {
+        js::class::create_instance_with::<FileImpl>(scope, |_| FileImpl {
+            parent: BlobImpl::with_bytes(bytes, file_type),
+            name,
+            last_modified: last_modified.unwrap_or_else(now_ms),
+        })
+    }
 }
 
 #[webidl_methods]

@@ -7,12 +7,12 @@
 
 use crate::algorithms::{convert_owned_bytes_to_js_value, Body, BodySource, ConsumeType};
 use crate::body_mixin::BodyStorage;
+use crate::content_coding::{DecodingReader, HostBody};
 use js::error::ExnThrown;
 use js::gc::handle::{Heap, OptionHeapExt};
 use js::gc::scope::Scope;
 use js::promise::{PromiseFuture, PromiseOutcome};
 use js::Promise;
-use platform::http::IncomingBody;
 use web_streams::readable::default_reader::DefaultReader;
 use web_streams::readable::native_byte_source::NativeByteSource;
 use web_streams::readable::readable_stream::ReadableStream;
@@ -45,7 +45,7 @@ pub fn array_buffer_from_body_bytes<'r>(
 /// settle the returned promise with the converted value, bypassing `ReadableStream`.
 pub(crate) fn consume_host_body<'r>(
     scope: &'r Scope<'_>,
-    host_body: IncomingBody,
+    host_body: HostBody,
     conversion: ConsumeType,
 ) -> Result<Promise<'r>, ExnThrown> {
     let promise = Promise::new_pending(scope)?;
@@ -60,7 +60,7 @@ pub(crate) fn consume_host_body<'r>(
                 // it directly (no copy when aligned).
                 convert_owned_bytes_to_js_value(scope, bytes, conversion)
             })),
-            Err(error) => PromiseOutcome::Reject(format!("the body could not be read: {error}")),
+            Err(message) => PromiseOutcome::Reject(message),
         }
     };
     promise.spawn(PromiseFuture::new(future));
@@ -91,7 +91,7 @@ pub(crate) trait HostBackedBodyOwner {
 
     /// Take the host body, but only while it is still unread — once a `.body`
     /// stream exists it owns the body, and the caller has nothing to do.
-    fn take_unread_host_body(&self) -> Option<IncomingBody> {
+    fn take_unread_host_body(&self) -> Option<HostBody> {
         self.with_body(|body| body.stream.is_none().then(|| body.host.take())?)
     }
 
@@ -129,7 +129,7 @@ pub(crate) trait HostBackedBodyOwner {
 
     /// Take the host body whether or not a stream exists (the outgoing path,
     /// which hands it straight to the transport).
-    fn take_host_body(&self) -> Option<IncomingBody> {
+    fn take_host_body(&self) -> Option<HostBody> {
         self.with_body(|body| body.host.take())
     }
 
@@ -190,12 +190,16 @@ pub(crate) fn materialize_host_body(
     Ok(())
 }
 
-/// Build the `.body` `ReadableStream` for a host-backed body: a byte stream that reads the host
-/// body when a reader asks for data, so streaming or unbounded bodies are delivered
+/// Build the `.body` `ReadableStream` for a host-backed body: a byte stream that reads and decodes
+/// the host body when a reader asks for data, so streaming or unbounded bodies are delivered
 /// progressively.
 pub(crate) fn host_body_stream<'r>(
     scope: &'r Scope<'_>,
-    host_body: IncomingBody,
+    host_body: HostBody,
 ) -> Result<(ReadableStream<'r>, NativeByteSource<'r>), ExnThrown> {
-    NativeByteSource::create_stream(scope, host_body)
+    if host_body.codings.is_empty() {
+        NativeByteSource::create_stream(scope, host_body.body)
+    } else {
+        NativeByteSource::create_stream(scope, DecodingReader::new(host_body))
+    }
 }

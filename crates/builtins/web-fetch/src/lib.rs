@@ -6,9 +6,12 @@ pub mod body_mixin;
 pub mod body_proxy;
 pub mod byte_string;
 pub mod consume;
+mod content_coding;
+pub mod form_data;
 pub mod globals;
 pub mod headers;
 pub mod incoming_body;
+mod multipart;
 pub mod outgoing_body;
 pub mod request;
 pub mod response;
@@ -18,6 +21,7 @@ use js::gc::scope::Scope;
 use js::Object;
 
 pub fn add_to_global(scope: &Scope<'_>, global: Object<'_>) {
+    form_data::add_to_global(scope, global);
     headers::add_to_global(scope, global);
     request::Request::add_to_global(scope, global);
     response::Response::add_to_global(scope, global);

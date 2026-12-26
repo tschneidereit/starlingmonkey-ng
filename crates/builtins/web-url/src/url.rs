@@ -66,7 +66,7 @@ impl URL<'_> {
             // Step 6: If _query_ is non-null, then set `this`’s `query object`’s `list` to the
             //         result of `parsing` _query_.
             if let Some(query) = query {
-                query_object.data_mut().list = algorithms::urlencoded_parse(query);
+                query_object.data_mut().list = algorithms::urlencoded_parse(query.as_bytes());
             }
         }
 
@@ -293,7 +293,7 @@ impl URL<'_> {
             if value.is_empty() {
                 query_object.data_mut().list.clear();
             } else {
-                query_object.data_mut().list = algorithms::urlencoded_parse(input);
+                query_object.data_mut().list = algorithms::urlencoded_parse(input.as_bytes());
             }
         }
         Ok(())
@@ -387,7 +387,7 @@ impl URL<'_> {
         url_record: url::Url,
     ) -> Result<(), ExnThrown> {
         let query = url_record.query().unwrap_or("");
-        let query_list: Vec<(String, String)> = algorithms::urlencoded_parse(query);
+        let query_list: Vec<(String, String)> = algorithms::urlencoded_parse(query.as_bytes());
 
         let query_object = js::class::create_instance_with::<
             crate::url_search_params::URLSearchParamsImpl,

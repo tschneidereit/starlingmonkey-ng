@@ -32,7 +32,9 @@ use web_streams::readable::native_pump::{
 use web_streams::readable::native_read::acquire_native_reader;
 use web_streams::readable::readable_stream::ReadableStream;
 
-use crate::incoming_body::HostBackedBodyOwner;
+use crate::algorithms;
+use crate::body_mixin::BodyMixin;
+use crate::content_coding::DecodingReader;
 
 /// Counts of how outgoing bodies reached the transport, for tests.
 ///
@@ -101,7 +103,7 @@ pub mod paths_taken {
 /// would call its underlying source's `pull()` method.
 pub(crate) fn consume_outgoing_body(
     scope: &Scope<'_>,
-    object: &impl HostBackedBodyOwner,
+    object: &impl BodyMixin,
     start_reading: bool,
 ) -> OutgoingBody {
     let body = outgoing_body_inner(scope, object, start_reading);
@@ -111,36 +113,42 @@ pub(crate) fn consume_outgoing_body(
 
 fn outgoing_body_inner(
     scope: &Scope<'_>,
-    object: &impl HostBackedBodyOwner,
+    object: &impl BodyMixin,
     start_reading: bool,
 ) -> OutgoingBody {
     if let Some(bytes) = object.take_byte_source() {
         return OutgoingBody::Bytes(bytes);
     }
     if let Some(host_body) = object.take_host_body() {
-        return OutgoingBody::Host(host_body);
+        // The header list of a `Response` received by `fetch` is immutable, so it still describes
+        // the encoded bytes.
+        return OutgoingBody::Host(host_body.body);
     }
     match object.body_stream(scope) {
         Some(stream) => {
             let reader = object.take_send_reader(scope);
-            outgoing_body_from_stream(scope, stream, reader, start_reading)
+            outgoing_body_from_stream(scope, object, stream, reader, start_reading)
         }
         None => OutgoingBody::Bytes(bytes::Bytes::new()),
     }
 }
 
-/// Turn a body's materialized `ReadableStream` into a [`OutgoingBody`].
+/// Turn `stream`, the materialized `ReadableStream` of `object`'s body, into an
+/// [`OutgoingBody`].
 ///
-/// A host body that has never been read is handed straight through; anything
-/// else is pumped through a `DefaultReader`, or cancelled unsent if
-/// `start_reading` is false. The pump reads through `reader` when the caller
-/// already locked the stream with one, and acquires its own otherwise.
+/// A host body that has never been read is handed straight through. If it has
+/// content codings, that requires the headers of `object` to declare the same
+/// ones, since the bytes are sent encoded. Anything else is pumped through a
+/// `DefaultReader`, or cancelled unsent if `start_reading` is false. The pump
+/// reads through `reader` when the caller already locked the stream with one,
+/// and acquires its own otherwise.
 ///
 /// By this point the request/response is committed to being sent, so a failure
 /// to start reading cannot be thrown to the caller. It becomes a body that
 /// fails when the transport reads it, which fails the send.
-pub(crate) fn outgoing_body_from_stream(
+fn outgoing_body_from_stream(
     scope: &Scope<'_>,
+    object: &impl BodyMixin,
     stream: ReadableStream<'_>,
     reader: Option<DefaultReader<'_>>,
     start_reading: bool,
@@ -151,7 +159,12 @@ pub(crate) fn outgoing_body_from_stream(
     // _asked_ for a chunk does not count: that pull is deferred without touching the host body
     // (see `NativeByteSource`). Taking the host body leaves the stream locked and disturbed, as
     // the pump would: author code can no longer read it and `bodyUsed` reports true.
-    let host_body = take_untouched_reader::<IncomingBody>(scope, &stream);
+    let host_body = take_untouched_reader::<IncomingBody>(scope, &stream, |_| true).or_else(|| {
+        take_untouched_reader(scope, &stream, |reader: &DecodingReader| {
+            reader.has_codings(&algorithms::content_codings(scope, object))
+        })
+        .map(DecodingReader::into_encoded)
+    });
     match host_body {
         Some(host_body) => OutgoingBody::Host(host_body),
         // Cancelled rather than left alone: nothing will read this stream now, and cancelling is

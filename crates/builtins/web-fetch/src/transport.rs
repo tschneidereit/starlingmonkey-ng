@@ -13,6 +13,7 @@
 //! (see [`apply_main_fetch_switch`]), run per hop as the spec's recursion
 //! through `main fetch` would. CORS itself and referrer taint are out of scope.
 
+use percent_encoding::AsciiSet;
 use platform::http::{Error, OutgoingBody, Request, Response};
 use url::Url;
 
@@ -344,23 +345,9 @@ pub(crate) async fn send_following_redirects(
 ///
 /// <https://github.com/whatwg/fetch/issues/883>, tested by
 /// `redirect-location-escape.tentative.any.js`.
-fn percent_encode_location_bytes(location: &str) -> std::borrow::Cow<'_, str> {
-    use std::fmt::Write;
-
-    if location.is_ascii() {
-        return std::borrow::Cow::Borrowed(location);
-    }
-    let mut encoded = String::with_capacity(location.len());
-    for ch in location.chars() {
-        match u8::try_from(ch as u32) {
-            // The value came from an isomorphic decode, so every code unit is one byte.
-            Ok(byte) if !ch.is_ascii() => {
-                write!(encoded, "%{byte:02X}").expect("writing to a String cannot fail");
-            }
-            _ => encoded.push(ch),
-        }
-    }
-    std::borrow::Cow::Owned(encoded)
+fn percent_encode_location_bytes(location: &str) -> String {
+    let bytes = platform::http::isomorphic_encode(location);
+    percent_encoding::percent_encode(&bytes, &AsciiSet::EMPTY).to_string()
 }
 
 /// A `request-body header name`: removed when a redirect drops the request body.

@@ -5,7 +5,7 @@
 //! ## Globals
 //!
 //! - `btoa` and `atob`: [WHATWG Forgiving Base64] encoding/decoding
-//! - `crypto`: [Web Crypto]'s `getRandomValues` and `randomUUID`
+//! - `crypto`: [Web Crypto]'s `getRandomValues`, `randomUUID` and `subtle`
 //! - `DOMException`: [WebIDL DOMException] interface
 //!
 //! [WHATWG Forgiving Base64]: https://infra.spec.whatwg.org/#forgiving-base64

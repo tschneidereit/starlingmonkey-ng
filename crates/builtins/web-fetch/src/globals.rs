@@ -10,7 +10,7 @@ pub mod globals {
     use crate::response::response_from_platform;
     use js::conversion::ToJSVal;
     use js::error::ExnThrown;
-    use js::error::{throw_type_error, ThrowException, TypeError};
+    use js::error::{ThrowException, TypeError};
     use js::gc::handle::RootedHeap;
     use js::gc::scope::Scope;
     use js::prelude::HandleValue;
@@ -119,9 +119,9 @@ pub mod globals {
             // _processResponse_: If _response_ is a `network error`, then `reject` _p_ with a
             // `TypeError` and abort these steps. Throw one to set the pending exception, then
             // take it as the rejection value.
-            crate::algorithms::FetchOutcome::NetworkError => {
+            crate::algorithms::FetchOutcome::NetworkError(message) => {
                 abort_state.detach(scope);
-                throw_type_error(scope, c"Failed to fetch");
+                TypeError(format!("Failed to fetch: {message}")).throw(scope);
                 p.reject_with_pending(scope)?;
                 return Ok(p);
             }
