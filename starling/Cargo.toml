@@ -27,7 +27,7 @@ test = false
 debugmozjs = ['libstarling/debugmozjs']
 profilemozjs = ['js/profilemozjs']
 jitspew = ['js/jitspew']
-intl = ['js/intl']
+no-intl = ['js/no-intl']
 # Route Rust's allocations through wasi-libc's `malloc`, the allocator SpiderMonkey uses, so
 # both sides allocate from one heap.
 libc-alloc = ['dep:libc']
@@ -35,7 +35,7 @@ libc-alloc = ['dep:libc']
 [dependencies]
 # `core-runtime` and `js` carry no direct use in `lib.rs` or `main.rs`: the former is needed by the
 # `examples/` (whose `#[jsmodule]` expansions name it), the latter backs the
-# `profilemozjs`/`jitspew`/`intl` features above.
+# `profilemozjs`/`jitspew`/`no-intl` features above.
 core-runtime.workspace = true
 js.workspace = true
 libstarling.workspace = true

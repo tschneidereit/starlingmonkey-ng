@@ -1716,6 +1716,29 @@ level has to settle and leave no work other than timers behind, such as a `fetch
 resource the script keeps without pending work, such as the body of a `fetch` response it did not
 read, is not detected. Its handle is not valid in an instance resumed from the snapshot.
 
+#### Building without `Intl`
+
+The `no-intl` feature leaves out `Intl`, `Temporal` and their locale data. That makes the release
+component 11 MB smaller, 29 MB instead of 40 MB, and 3.6 MB smaller when compressed with gzip:
+
+```bash
+./scripts/build-runtime.sh --no-intl
+cargo build --release --features no-intl     # the native binary
+```
+
+Regular expressions and case conversion still support all of Unicode, including `\p{…}`, and so does
+`String.prototype.normalize`. What changes besides the missing globals:
+
+- `toLocaleString` and its variants ignore the locale and options. Numbers have no grouping, and dates
+  have a fixed format.
+- `localeCompare` compares UTF-16 code units, so `Z` comes before `a`.
+- `toLocaleLowerCase` and `toLocaleUpperCase` ignore the locale.
+- Components always use UTC, whatever `TZ` contains. The native binary uses the system's time zones.
+
+The build compiles SpiderMonkey from source unless a prebuilt engine without `Intl` is available for
+the target. `scripts/build-runtime.sh` writes the component to the same path with and without
+`--no-intl`.
+
 ### The componentizer
 
 `componentize` is a Cargo workspace of its own, so its recipes run cargo from its directory.

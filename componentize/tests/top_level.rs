@@ -256,13 +256,15 @@ async fn math_random_differs_between_instances() -> anyhow::Result<()> {
 }
 
 /// An instance uses the time zone of its own `TZ` environment variable, even if the top level of the
-/// application used a `Date`.
+/// application used a `Date`. A runtime built without `Intl` always uses UTC.
 #[tokio::test]
 async fn the_time_zone_is_that_of_the_instance() -> anyhow::Result<()> {
     let component = build(
         "const hour = () => new Date(1.7e12).getHours();\nhour();\n\
          export const greeting = () =>\n\
-           `${hour()} ${new Intl.DateTimeFormat('en').resolvedOptions().timeZone}`;",
+           typeof Intl === 'undefined'\n\
+             ? `without Intl: ${hour()}`\n\
+             : `${hour()} ${new Intl.DateTimeFormat('en').resolvedOptions().timeZone}`;",
     )
     .await?;
     for (zone, expected) in [
@@ -272,7 +274,11 @@ async fn the_time_zone_is_that_of_the_instance() -> anyhow::Result<()> {
         let wasi = shared::Wasi::from_builder(WasiCtxBuilder::new().env("TZ", zone));
         let store = Store::new(&ENGINE, shared::Ctx { wasi });
         let (mut store, instance) = instantiate_in(store, &component).await?;
-        assert_eq!(instance.call_greeting(&mut store).await?, expected);
+        let greeting = instance.call_greeting(&mut store).await?;
+        assert!(
+            greeting == expected || greeting == "without Intl: 22",
+            "{zone}: {greeting}"
+        );
     }
     Ok(())
 }

@@ -15,7 +15,9 @@ crown = ['mozjs/crown']
 debugmozjs = ['mozjs/debugmozjs']
 jitspew = ['mozjs/jitspew']
 profilemozjs = ['mozjs/profilemozjs']
-intl = ['mozjs/intl']
+# Builds the engine without the Intl API and Temporal, for a smaller binary. It's an opt-out because
+# features only add up, and every crate depends on this one.
+no-intl = ['mozjs/no-intl']
 
 [lints]
 workspace = true

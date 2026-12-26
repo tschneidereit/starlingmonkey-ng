@@ -10,6 +10,9 @@
 #   ./scripts/build-runtime.sh          # the release runtime, which releases ship
 #   ./scripts/build-runtime.sh --debug  # a debug build with `debugmozjs`, for the tests
 #
+# `--no-intl` as the last argument builds either without `Intl` and `Temporal`, which makes the
+# release runtime 11 MB smaller. The output has the same path as the build with them.
+#
 # The release runtime goes to `target/<target>/release/starling.wasm`, and the debug one to
 # `target/<target>/debug/starling.wasm`. `RUNTIME_TARGET` picks the wasm target: `p2`, `p3`, or
 # a full triple. Defaults to wasm32-wasip3.
@@ -18,11 +21,21 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 . scripts/wasm-target.sh
 
-case "${1:-}" in
-    "") PROFILE=release; PROFILE_ARGS=(--release) ;;
-    --debug) PROFILE=debug; PROFILE_ARGS=(--features debugmozjs) ;;
-    *) echo "usage: $0 [--debug]" >&2; exit 1 ;;
-esac
+PROFILE=release
+PROFILE_ARGS=(--release)
+if [ "${1:-}" = --debug ]; then
+    PROFILE=debug
+    PROFILE_ARGS=(--features debugmozjs)
+    shift
+fi
+if [ "${1:-}" = --no-intl ]; then
+    PROFILE_ARGS+=(--features no-intl)
+    shift
+fi
+if [ $# -gt 0 ]; then
+    echo "usage: $0 [--debug] [--no-intl]" >&2
+    exit 1
+fi
 
 TARGET="$(wasm_target "${RUNTIME_TARGET:-p3}")"
 

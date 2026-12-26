@@ -139,6 +139,9 @@ pub mod watchdog;
 pub mod weak_ref;
 pub mod webidl_enum;
 
+/// Whether the engine has `Intl` and `Temporal`. Builds with the `no-intl` feature don't.
+pub const HAS_INTL: bool = !cfg!(feature = "no-intl");
+
 // ---------------------------------------------------------------------------
 // Re-exports of SpiderMonkey types that have no safe wrapper
 // ---------------------------------------------------------------------------
